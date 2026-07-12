@@ -1,0 +1,101 @@
+load test_helper
+
+setup() {
+  setup_mock_bin
+  export AP_HOME="$BATS_TEST_TMPDIR/aphome"
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"github_token":"ghp_x","anthropic_auth_mode":"oauth","anthropic_token":"sk_x"}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  export AP_CONFIG="$BATS_TEST_TMPDIR/config.json"
+  chmod_all() { chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"; }
+}
+
+@test "poll dispatches first aidd:run issue when idle" {
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--label aidd:run"*) echo "12" ;;
+  *"--label aidd:needs-info"*) : ;;
+  *"--json labels"*) echo "aidd:run" ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$1" = "run" ] && echo "cid-12"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  [ -f "$AP_HOME/state/o_r__12.json" ]
+}
+
+@test "poll does not dispatch while a task is in flight" {
+  mkdir -p "$AP_HOME/state"
+  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"/l",started_at:'"$(date +%s)"'}' \
+    > "$AP_HOME/state/o_r__9.json"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--label aidd:run"*) echo "12" ;;
+  *"--json labels"*) echo "aidd:running" ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$2" = "-f" ] || [ "$1" = "inspect" ] && echo "true"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  ! grep -q "run -d" "$MOCK_LOG"
+}
+
+@test "poll reaps crashed container as blocked" {
+  mkdir -p "$AP_HOME/state"
+  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"/l",started_at:'"$(date +%s)"'}' \
+    > "$AP_HOME/state/o_r__9.json"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--json labels"*) echo "aidd:running" ;;
+  *"--label"*) : ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$1" = "inspect" ] && echo "false"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
+  [ ! -f "$AP_HOME/state/o_r__9.json" ]
+}
+
+@test "poll resumes needs-info issue with human reply" {
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--label aidd:needs-info"*) echo "7" ;;
+  *"--label aidd:run "*|*"--label aidd:run"*) : ;;
+  *"--json comments"*) echo "here is my answer" ;;
+  *"--json labels"*) echo "aidd:needs-info" ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  grep -q -- "--add-label aidd:run" "$MOCK_LOG"
+}
