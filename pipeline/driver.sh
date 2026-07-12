@@ -12,7 +12,7 @@ BRANCH="aidd/issue-$AP_ISSUE"
 finalize_blocked_on_error() {
   local code=$?
   [ -f "$ART/FINALIZED" ] && exit "$code"
-  ap_log "driver failed (exit $code); finalizing as blocked"
+  ap_log "driver failed (exit $code); finalizing as blocked" || true
   if [ -d "$AP_WORKDIR/.git" ] && (cd "$AP_WORKDIR" && [ -n "$(git log origin/HEAD..HEAD 2>/dev/null || true)" ]); then
     (cd "$AP_WORKDIR" && git push -u origin "$BRANCH" 2>/dev/null) || true
   fi
