@@ -99,3 +99,43 @@ EOF
   [ "$status" -eq 0 ]
   grep -q -- "--add-label aidd:run" "$MOCK_LOG"
 }
+
+@test "poll keeps state file when gh is unreachable during reap" {
+  mkdir -p "$AP_HOME/state"
+  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"/l",started_at:'"$(date +%s)"'}' \
+    > "$AP_HOME/state/o_r__9.json"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+exit 1
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$1" = "inspect" ] && echo "false"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  [ -f "$AP_HOME/state/o_r__9.json" ]
+  ! grep -q -- "--add-label" "$MOCK_LOG"
+}
+
+@test "poll survives gh failure during dispatch" {
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--label aidd:needs-info"*) : ;;
+  *"--label aidd:run"*) exit 1 ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  ! grep -q "run -d" "$MOCK_LOG"
+}

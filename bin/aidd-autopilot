@@ -65,6 +65,11 @@ _reap_task() {
   local f="$1" reason="$2" repo num
   repo=$(state_get "$f" repo)
   num=$(state_get "$f" issue)
+  # If the label query itself fails (network/token), keep the state file so
+  # the next poll cycle retries instead of silently orphaning the task.
+  if ! _gh_labels "$repo" "$num" > /dev/null; then
+    return 0
+  fi
   if [ "$(gh_state_label "$repo" "$num")" = "aidd:running" ]; then
     gh_transition "$repo" "$num" "aidd:blocked"
     gh_comment "$repo" "$num" "$reason
@@ -107,7 +112,7 @@ cmd_poll() {
   # 3. Dispatch one new task if idle (Phase 1: max concurrency = 1).
   if [ -z "$(state_all)" ]; then
     for repo in $AP_REPOS; do
-      num=$(gh_issues_with_label "$repo" "aidd:run" | head -1)
+      num=$(gh_issues_with_label "$repo" "aidd:run" | head -1 || true)
       if [ -n "$num" ]; then
         cmd_run "$repo" "$num"
         break
