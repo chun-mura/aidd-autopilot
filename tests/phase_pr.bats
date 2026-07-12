@@ -47,3 +47,11 @@ EOF
   grep -q "tests green" "$BATS_TEST_TMPDIR/prbody.txt"
   [ "$(cat "$ART/FINALIZED")" = "aidd:done" ]
 }
+
+@test "phase_review_and_pr fails before push when summary.md is missing" {
+  rm -f "$ART/summary.md"
+  run phase_review_and_pr
+  [ "$status" -ne 0 ]
+  ! grep -q "git push" "$MOCK_LOG"
+  ! grep -q "pr create" "$MOCK_LOG"
+}
