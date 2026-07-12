@@ -16,6 +16,19 @@ phase_design() {
   jq -e '.status == "approved"' "$ART/design_result.json" > /dev/null \
     || { ap_log "design was not approved: $(jq -r '.reason // "no reason"' "$ART/design_result.json")"; return 1; }
 }
-phase_implement()     { echo "phase_implement: not implemented" >&2; return 1; }
-phase_verify()        { echo "phase_verify: not implemented" >&2; return 1; }
+phase_implement() {
+  ap_claude implement "$AP_PIPE/prompts/implement.md" 200
+}
+
+phase_verify() {
+  local attempt
+  for attempt in 1 2 3; do
+    ap_claude "verify-$attempt" "$AP_PIPE/prompts/verify.md" 120
+    if jq -e '.status == "pass"' "$ART/verify_result.json" > /dev/null; then
+      return 0
+    fi
+    ap_log "verify attempt $attempt failed: $(jq -r '.details' "$ART/verify_result.json")"
+  done
+  return 1
+}
 phase_review_and_pr() { echo "phase_review_and_pr: not implemented" >&2; return 1; }
