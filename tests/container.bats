@@ -1,0 +1,35 @@
+load test_helper
+
+setup() {
+  setup_mock_bin
+  export AP_RUNTIME=docker AP_IMAGE="img:latest" AP_MAX_USD=10
+  export AP_GH_TOKEN=ghp_x AP_ANTHROPIC_MODE=oauth AP_ANTHROPIC_TOKEN=sk_x
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$1" in
+  run) echo "cid-abc" ;;
+  inspect) echo "true" ;;
+esac
+EOF
+  chmod +x "$MOCK_BIN/docker"
+  source "$REPO_ROOT/lib/container.sh"
+}
+
+@test "container_start passes env and mounts, prints cid" {
+  cid=$(container_start "o/r" 5 "/tmp/logs/5")
+  [ "$cid" = "cid-abc" ]
+  grep -q -- "-e CLAUDE_CODE_OAUTH_TOKEN=sk_x" "$MOCK_LOG"
+  grep -q -- "-v /tmp/logs/5:/work/artifacts" "$MOCK_LOG"
+  grep -q -- "-e AP_REPO=o/r" "$MOCK_LOG"
+}
+
+@test "container_start uses api key env in api_key mode" {
+  export AP_ANTHROPIC_MODE=api_key
+  container_start "o/r" 5 "/tmp/l" > /dev/null
+  grep -q -- "-e ANTHROPIC_API_KEY=sk_x" "$MOCK_LOG"
+}
+
+@test "container_running reflects docker inspect" {
+  container_running "cid-abc"
+}
