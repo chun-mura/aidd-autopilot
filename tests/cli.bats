@@ -36,6 +36,8 @@ EOF
   [ "$status" -eq 0 ]
   ! grep -q -- "--add-label" "$MOCK_LOG"
   [ ! -f "$AP_HOME/state/o_r__5.json" ]
+  grep -q -- "run --rm" "$MOCK_LOG"
+  ! grep -q -- "run -d" "$MOCK_LOG"
 }
 
 @test "init-repo creates all labels" {
