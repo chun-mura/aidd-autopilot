@@ -1,0 +1,90 @@
+#!/bin/bash
+set -euo pipefail
+
+AP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$AP_ROOT/lib/config.sh"
+source "$AP_ROOT/lib/github.sh"
+source "$AP_ROOT/lib/state.sh"
+source "$AP_ROOT/lib/container.sh"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: aidd-autopilot <command>
+  poll                       run one watcher cycle (used by launchd)
+  run <repo> <issue> [--dry-run]   start one task container
+  status                     list in-flight tasks
+  init-repo <repo>           create aidd:* labels on the repo
+EOF
+  exit 1
+}
+
+cmd_run() {
+  local repo="$1" num="$2" dry="${3:-}"
+  local ts log_dir
+  ts=$(date +%Y%m%d-%H%M%S)
+  log_dir="$AP_HOME/logs/$(echo "$repo" | tr '/' '_')/${num}-${ts}"
+  mkdir -p "$log_dir"
+  export GH_TOKEN="$AP_GH_TOKEN"
+  if [ "$dry" = "--dry-run" ]; then
+    AP_DRY_RUN=1 container_start_fg "$repo" "$num" "$log_dir"
+    return
+  fi
+  gh_transition "$repo" "$num" "aidd:running"
+  local cid
+  cid=$(container_start "$repo" "$num" "$log_dir")
+  state_write "$repo" "$num" "$cid" "$log_dir"
+  echo "started: $repo#$num container=$cid logs=$log_dir"
+}
+
+# Foreground variant for dry runs: same env, --rm, no detach.
+container_start_fg() {
+  local repo="$1" num="$2" log_dir="$3" auth_env
+  if [ "$AP_ANTHROPIC_MODE" = "oauth" ]; then
+    auth_env="CLAUDE_CODE_OAUTH_TOKEN=$AP_ANTHROPIC_TOKEN"
+  else
+    auth_env="ANTHROPIC_API_KEY=$AP_ANTHROPIC_TOKEN"
+  fi
+  "$AP_RUNTIME" run --rm \
+    -e "AP_REPO=$repo" -e "AP_ISSUE=$num" -e "AP_MAX_USD=$AP_MAX_USD" \
+    -e "AP_DRY_RUN=1" -e "GH_TOKEN=$AP_GH_TOKEN" -e "$auth_env" \
+    -v "$log_dir:/work/artifacts" "$AP_IMAGE"
+}
+
+cmd_status() {
+  local f
+  for f in $(state_all); do
+    printf '%s#%s  container=%s  started=%s  logs=%s\n' \
+      "$(state_get "$f" repo)" "$(state_get "$f" issue)" \
+      "$(state_get "$f" container_id)" \
+      "$(date -r "$(state_get "$f" started_at)" '+%H:%M:%S' 2>/dev/null || true)" \
+      "$(state_get "$f" log_dir)"
+  done
+}
+
+cmd_init_repo() {
+  local repo="$1"
+  export GH_TOKEN="$AP_GH_TOKEN"
+  gh label create "aidd:run"        -R "$repo" --color 0E8A16 --description "queued for autopilot" --force
+  gh label create "aidd:running"    -R "$repo" --color FBCA04 --description "autopilot in progress" --force
+  gh label create "aidd:needs-info" -R "$repo" --color 1D76DB --description "autopilot asked questions" --force
+  gh label create "aidd:blocked"    -R "$repo" --color B60205 --description "autopilot gave up, human needed" --force
+  gh label create "aidd:done"       -R "$repo" --color 5319E7 --description "autopilot created a PR" --force
+  gh label create "aidd:size-S"     -R "$repo" --color BFDADC --description "size override: small" --force
+  gh label create "aidd:size-M"     -R "$repo" --color BFDADC --description "size override: medium" --force
+  gh label create "aidd:size-L"     -R "$repo" --color BFDADC --description "size override: large" --force
+}
+
+main() {
+  local cmd="${1:-}"
+  shift || true
+  config_load "${AP_CONFIG:-}"
+  case "$cmd" in
+    run)       cmd_run "$@" ;;
+    status)    cmd_status ;;
+    init-repo) cmd_init_repo "$@" ;;
+    poll)      echo "poll: not implemented" >&2; exit 1 ;;
+    *)         usage ;;
+  esac
+}
+
+main "$@"
