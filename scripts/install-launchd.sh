@@ -7,8 +7,12 @@ AP_HOME="${AP_HOME:-$HOME/.aidd-autopilot}"
 PLIST="$HOME/Library/LaunchAgents/com.aidd-autopilot.watcher.plist"
 
 mkdir -p "$AP_HOME" "$HOME/Library/LaunchAgents"
-sed -e "s|__AP_ROOT__|$AP_ROOT|g" -e "s|__AP_HOME__|$AP_HOME|g" \
-  "$AP_ROOT/launchd/com.aidd-autopilot.watcher.plist.template" > "$PLIST"
+AP_ROOT="$AP_ROOT" AP_HOME="$AP_HOME" python3 -c '
+import os, sys
+tpl = sys.stdin.read()
+tpl = tpl.replace("__AP_ROOT__", os.environ["AP_ROOT"]).replace("__AP_HOME__", os.environ["AP_HOME"])
+sys.stdout.write(tpl)
+' < "$AP_ROOT/launchd/com.aidd-autopilot.watcher.plist.template" > "$PLIST"
 
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
