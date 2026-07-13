@@ -27,6 +27,7 @@ trap finalize_blocked_on_error ERR
 
 clone_and_branch() {
   [ "${AP_SKIP_CLONE:-0}" = "1" ] && { cd "$AP_WORKDIR"; return; }
+  gh auth setup-git
   gh repo clone "$AP_REPO" "$AP_WORKDIR" -- --quiet
   cd "$AP_WORKDIR"
   git config user.name "aidd-autopilot"
