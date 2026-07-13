@@ -17,7 +17,11 @@ finalize_blocked_on_error() {
     (cd "$AP_WORKDIR" && git push -u origin "$BRANCH" 2>/dev/null) || true
   fi
   local reason="パイプラインが異常終了しました (exit $code)。"
-  [ "$code" -eq 42 ] && reason="トークン予算 (\$$AP_MAX_USD) を超過したため停止しました。"
+  if [ "$code" -eq 42 ]; then
+    reason="トークン予算 (\$$AP_MAX_USD) を超過したため停止しました。"
+  elif [ "$(jq -r '.status' "$ART/design_result.json" 2>/dev/null)" = "rejected" ]; then
+    reason="設計レビューで却下されました: $(jq -r '.reason // "詳細不明"' "$ART/design_result.json")"
+  fi
   ap_finish "aidd:blocked" "$reason
 
 進捗はブランチ \`$BRANCH\` とアーティファクト (usage.json / driver.log) を確認してください。" || true
