@@ -33,6 +33,14 @@ EOF
   [[ "$output" == *"600"* ]]
 }
 
+@test "config_load provides container resource defaults" {
+  make_config "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$AP_MEMORY" = "4g" ]
+  [ "$AP_PIDS_LIMIT" = "512" ]
+}
+
 @test "config_load rejects missing github_token" {
   echo '{"repos":["o/r"],"anthropic_auth_mode":"oauth","anthropic_token":"x"}' > "$BATS_TEST_TMPDIR/config.json"
   chmod 600 "$BATS_TEST_TMPDIR/config.json"

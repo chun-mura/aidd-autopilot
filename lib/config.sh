@@ -27,6 +27,8 @@ config_load() {
   AP_IMAGE=$(jq -r '.image // "aidd-autopilot-runner:latest"' "$path")
   AP_MAX_WALL_MIN=$(jq -r '.max_wall_clock_minutes // 120' "$path")
   AP_MAX_USD=$(jq -r '.max_usd_per_task // 10' "$path")
+  AP_MEMORY=$(jq -r '.container_memory // "4g"' "$path")
+  AP_PIDS_LIMIT=$(jq -r '.container_pids_limit // 512' "$path")
 
   local field
   for field in AP_REPOS AP_GH_TOKEN AP_ANTHROPIC_MODE AP_ANTHROPIC_TOKEN; do

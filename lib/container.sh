@@ -15,6 +15,9 @@ container_start() {
     auth_var="ANTHROPIC_API_KEY"
   fi
   "$AP_RUNTIME" run -d \
+    --security-opt no-new-privileges \
+    --memory "$AP_MEMORY" \
+    --pids-limit "$AP_PIDS_LIMIT" \
     -e "AP_REPO=$repo" \
     -e "AP_ISSUE=$num" \
     -e "AP_MAX_USD=$AP_MAX_USD" \

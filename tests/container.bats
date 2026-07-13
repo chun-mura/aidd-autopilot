@@ -4,6 +4,7 @@ setup() {
   setup_mock_bin
   export AP_RUNTIME=docker AP_IMAGE="img:latest" AP_MAX_USD=10
   export AP_GH_TOKEN=ghp_x AP_ANTHROPIC_MODE=oauth AP_ANTHROPIC_TOKEN=sk_x
+  export AP_MEMORY=4g AP_PIDS_LIMIT=512
   cat > "$MOCK_BIN/docker" <<'EOF'
 #!/bin/bash
 echo "$*" >> "$MOCK_LOG"
@@ -26,6 +27,9 @@ EOF
   run grep -q "ghp_x" "$MOCK_LOG"; [ "$status" -ne 0 ]
   grep -q -- "-v /tmp/logs/5:/work/artifacts" "$MOCK_LOG"
   grep -q -- "-e AP_REPO=o/r" "$MOCK_LOG"
+  grep -q -- "--security-opt no-new-privileges" "$MOCK_LOG"
+  grep -q -- "--memory 4g" "$MOCK_LOG"
+  grep -q -- "--pids-limit 512" "$MOCK_LOG"
 }
 
 @test "container_start uses api key env name in api_key mode" {
