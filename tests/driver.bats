@@ -101,3 +101,35 @@ EOF
   [ "$(cat "$ART/FINALIZED")" = "aidd:blocked" ]
   grep -q "重大指摘が解消しませんでした" "$BATS_TEST_TMPDIR/body.txt"
 }
+
+@test "budget exceeded exit 42 reports the budget message" {
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--json labels"*) echo "aidd:running" ;;
+  "issue comment"*) cat > "$BATS_TEST_TMPDIR/body.txt" ;;
+esac
+EOF
+  chmod +x "$MOCK_BIN/gh"
+  cat > "$BATS_TEST_TMPDIR/phases.sh" <<'EOF'
+phase_triage() { echo '{"ambiguous":false,"questions":[],"size":"S","summary":"s"}' > "$ART/triage.json"; }
+phase_implement() { return 42; }
+EOF
+  export AP_PHASES_OVERRIDE="$BATS_TEST_TMPDIR/phases.sh"
+  run_driver
+  [ "$status" -eq 42 ]
+  [ "$(cat "$ART/FINALIZED")" = "aidd:blocked" ]
+  grep -q "トークン予算" "$BATS_TEST_TMPDIR/body.txt"
+}
+
+@test "claude nonzero exit finalizes blocked through the real phases" {
+  cat > "$MOCK_BIN/claude" <<'EOF'
+#!/bin/bash
+exit 3
+EOF
+  chmod +x "$MOCK_BIN/claude"
+  run_driver
+  [ "$status" -ne 0 ]
+  [ "$(cat "$ART/FINALIZED")" = "aidd:blocked" ]
+}
