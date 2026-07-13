@@ -81,10 +81,39 @@ _reap_task() {
   rm -f "$f"
 }
 
+# A poll cycle finishes in seconds, so a lock is stale when its recorded
+# owner died (SIGKILL, reboot) or, with no live-owner evidence, when the
+# lock is older than 15 minutes.
+_poll_lock_stale() {
+  local lock="$1" pid mtime
+  pid=$(cat "$lock/pid" 2>/dev/null || true)
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  mtime=$(stat -f %m "$lock" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null) || return 1
+  [ $(( $(date +%s) - mtime )) -gt 900 ]
+}
+
+_poll_lock_acquire() {
+  local lock="$AP_HOME/poll.lock"
+  if mkdir "$lock" 2>/dev/null; then
+    echo $$ > "$lock/pid"
+    return 0
+  fi
+  if _poll_lock_stale "$lock"; then
+    echo "poll: taking over stale lock" >&2
+    rm -rf "$lock"
+    mkdir "$lock" 2>/dev/null || return 1
+    echo $$ > "$lock/pid"
+    return 0
+  fi
+  return 1
+}
+
 cmd_poll() {
   mkdir -p "$AP_HOME"
-  mkdir "$AP_HOME/poll.lock" 2>/dev/null || exit 0
-  trap 'rmdir "$AP_HOME/poll.lock"' EXIT
+  _poll_lock_acquire || exit 0
+  trap 'rm -rf "$AP_HOME/poll.lock"' EXIT
   export GH_TOKEN="$AP_GH_TOKEN"
   local f repo num
 

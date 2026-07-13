@@ -173,3 +173,59 @@ EOF
   grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
   [ ! -f "$AP_HOME/state/o_r__9.json" ]
 }
+
+@test "poll takes over a lock whose owner is dead" {
+  bash -c 'exit 0' & dead_pid=$!
+  wait "$dead_pid" || true
+  mkdir -p "$AP_HOME/poll.lock"
+  echo "$dead_pid" > "$AP_HOME/poll.lock/pid"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  grep -q -- "--label aidd:needs-info" "$MOCK_LOG"
+  [ ! -d "$AP_HOME/poll.lock" ]
+}
+
+@test "poll exits quietly while the lock owner is alive" {
+  mkdir -p "$AP_HOME/poll.lock"
+  echo $$ > "$AP_HOME/poll.lock/pid"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+EOF
+  chmod +x "$MOCK_BIN/gh"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  [ ! -s "$MOCK_LOG" ]
+  [ -d "$AP_HOME/poll.lock" ]
+}
+
+@test "poll takes over a pid-less lock only after it goes stale" {
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  # Fresh pid-less lock: must NOT be stolen.
+  mkdir -p "$AP_HOME/poll.lock"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  [ ! -s "$MOCK_LOG" ]
+  # Aged beyond 15 minutes: must be stolen.
+  touch -t 202601010000 "$AP_HOME/poll.lock"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  grep -q -- "--label aidd:needs-info" "$MOCK_LOG"
+}
