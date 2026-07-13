@@ -26,7 +26,7 @@ cmd_run() {
   mkdir -p "$log_dir"
   export GH_TOKEN="$AP_GH_TOKEN"
   if [ "$dry" = "--dry-run" ]; then
-    AP_DRY_RUN=1 container_start_fg "$repo" "$num" "$log_dir"
+    container_start_fg "$repo" "$num" "$log_dir"
     return
   fi
   gh_transition "$repo" "$num" "aidd:running"
@@ -34,25 +34,6 @@ cmd_run() {
   cid=$(container_start "$repo" "$num" "$log_dir")
   state_write "$repo" "$num" "$cid" "$log_dir"
   echo "started: $repo#$num container=$cid logs=$log_dir"
-}
-
-# Foreground variant for dry runs: same env, --rm, no detach.
-container_start_fg() {
-  local repo="$1" num="$2" log_dir="$3" auth_var
-  # Same argv-secret-avoidance as container_start: export under the real
-  # name and pass a value-less `-e NAME` for docker to inherit.
-  export GH_TOKEN="$AP_GH_TOKEN"
-  if [ "$AP_ANTHROPIC_MODE" = "oauth" ]; then
-    export CLAUDE_CODE_OAUTH_TOKEN="$AP_ANTHROPIC_TOKEN"
-    auth_var="CLAUDE_CODE_OAUTH_TOKEN"
-  else
-    export ANTHROPIC_API_KEY="$AP_ANTHROPIC_TOKEN"
-    auth_var="ANTHROPIC_API_KEY"
-  fi
-  "$AP_RUNTIME" run --rm \
-    -e "AP_REPO=$repo" -e "AP_ISSUE=$num" -e "AP_MAX_USD=$AP_MAX_USD" \
-    -e "AP_DRY_RUN=1" -e GH_TOKEN -e "$auth_var" \
-    -v "$log_dir:/work/artifacts" "$AP_IMAGE"
 }
 
 cmd_status() {

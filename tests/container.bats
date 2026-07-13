@@ -42,3 +42,14 @@ EOF
 @test "container_running reflects docker inspect" {
   container_running "cid-abc"
 }
+
+@test "container_start_fg shares env wiring and resource limits" {
+  container_start_fg "o/r" 5 "/tmp/logs/5" > /dev/null
+  grep -q "run --rm" "$MOCK_LOG"
+  grep -q -- "-e GH_TOKEN" "$MOCK_LOG"
+  run grep -q "ghp_x" "$MOCK_LOG"; [ "$status" -ne 0 ]
+  grep -q -- "-e CLAUDE_CODE_OAUTH_TOKEN" "$MOCK_LOG"
+  grep -q -- "-e AP_DRY_RUN=1" "$MOCK_LOG"
+  grep -q -- "--pids-limit 512" "$MOCK_LOG"
+  grep -q -- "-v /tmp/logs/5:/work/artifacts" "$MOCK_LOG"
+}
