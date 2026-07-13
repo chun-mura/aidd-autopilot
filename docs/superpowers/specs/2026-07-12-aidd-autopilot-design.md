@@ -185,13 +185,13 @@ Phase 1 実装完了後に脅威を洗い出した (Docker のカーネル影響
 最も効いている防御線は不変条件の **「main 直 push 禁止 + マージは人間ゲート」** で、
 これがプロンプトインジェクション成立時でも「未マージのブランチ/PR まで」に被害を封じている。
 
-### 即対応 (計画: `docs/superpowers/plans/2026-07-13-security-hardening.md`)
+### 即対応 (計画: `docs/superpowers/plans/2026-07-13-security-hardening.md`、**対応済み 2026-07-13**)
 
 「今の環境 (macOS/Phase 1) で効果があり、低コストで、Phase 2 インフラや設計変更に依存しない」もの:
 
-1. **argv シークレット露出** — `-e "GH_TOKEN=$AP_GH_TOKEN"` は `ps`/`docker inspect .Args` からトークンが読める。値なし `-e GH_TOKEN` パススルーに変更
-2. **コンテナリソース上限 + no-new-privileges** — `--memory`/`--pids-limit` は macOS の Docker VM でも資源枯渇 DoS を防ぐ。`no-new-privileges` は無料の多層防御。`--cap-drop`/seccomp は必要権限のテストが要るため下記「後日」へ
-3. **サプライチェーンのバージョン pin** — base image (digest) と claude-code (version) を固定。plugin marketplace は pin 機構がないため残存リスクとして明記
+1. **argv シークレット露出** — `-e "GH_TOKEN=$AP_GH_TOKEN"` は `ps`/`docker inspect .Args` からトークンが読める。値なし `-e GH_TOKEN` パススルーに変更 → 対応済み (`container_start`/`container_start_fg`)
+2. **コンテナリソース上限 + no-new-privileges** — `--memory`/`--pids-limit` は macOS の Docker VM でも資源枯渇 DoS を防ぐ。`no-new-privileges` は無料の多層防御。`--cap-drop`/seccomp は必要権限のテストが要るため下記「後日」へ → 対応済み (config キー `container_memory`/`container_pids_limit` で上書き可)
+3. **サプライチェーンのバージョン pin** — base image (digest) と claude-code (version) を固定。plugin marketplace は pin 機構がないため残存リスクとして明記 → 対応済み (plugin の残存リスクは Dockerfile コメントに記録)
 
 ### 後日対応 (理由付き)
 

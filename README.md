@@ -59,3 +59,5 @@ triage→設計→実装→検証→PR作成まで自動で行う。マージ判
 | image | aidd-autopilot-runner:latest | Runner イメージ |
 | max_wall_clock_minutes | 120 | タスクの実行時間上限 |
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
+| container_memory | 4g | コンテナのメモリ上限 (docker `--memory`) |
+| container_pids_limit | 512 | コンテナのプロセス数上限 (docker `--pids-limit`) |

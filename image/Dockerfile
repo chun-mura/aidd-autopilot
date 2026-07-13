@@ -1,3 +1,5 @@
+# node:22-bookworm digest resolved 2026-07-13. Bump by re-pulling the tag and
+# updating this digest; keep the date so the previous pin is traceable.
 FROM node:22-bookworm@sha256:a25c9934ff6382cd4f08b6bc26c82bf4ea69b1e6f8dabfb2ead457374127c365
 
 # Base tooling: git, gh, jq, ripgrep, python3 (aidd hooks use python3).
