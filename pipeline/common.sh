@@ -26,11 +26,11 @@ ap_claude() {
   local cost total
   cost=$(jq -r '.total_cost_usd // 0' "$out")
   total=$(jq -r '.total_usd // 0' "$ART/usage.json" 2>/dev/null || echo 0)
-  total=$(echo "$total + $cost" | bc)
+  total=$(jq -n --argjson a "$total" --argjson b "$cost" '$a + $b')
   jq -n --argjson t "$total" '{total_usd: ($t + 0)}' > "$ART/usage.json"
   ap_log "phase $phase: done (cost=\$$cost, total=\$$total)"
 
-  if [ "$(echo "$total > $AP_MAX_USD" | bc)" = "1" ]; then
+  if [ "$(jq -n --argjson t "$total" --argjson m "$AP_MAX_USD" '$t > $m')" = "true" ]; then
     ap_log "budget exceeded: \$$total > \$$AP_MAX_USD"
     return 42
   fi
