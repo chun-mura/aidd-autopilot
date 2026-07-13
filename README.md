@@ -8,10 +8,13 @@ triage→設計→実装→検証→PR作成まで自動で行う。マージ判
 ## 前提
 
 - macOS + Docker (または OrbStack)
-- `gh` `jq` `bats` (`brew install gh jq bats-core`)
+- `gh` `jq` `bats` `python3` (`brew install gh jq bats-core`; python3 は scripts/install-launchd.sh が使用)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
 - GitHub: fine-grained PAT (対象リポジトリの contents / pull requests / issues の Read+Write のみ)
 - 対象リポジトリの main にブランチ保護 (直 push 禁止) を設定しておくこと
+- 本ツールはプライベートリポジトリ、または issue コメント投稿者を全員信頼できるリポジトリでのみ使用すること
+  (issue・コメント本文は自動承認されたエージェントセッションにそのまま渡され、
+  needs-info 状態のタスクは誰のコメントでも再開できてしまうため)
 
 ## セットアップ
 
