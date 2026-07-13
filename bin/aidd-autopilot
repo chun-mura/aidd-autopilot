@@ -29,10 +29,21 @@ cmd_run() {
     container_start_fg "$repo" "$num" "$log_dir"
     return
   fi
-  gh_transition "$repo" "$num" "aidd:running"
+  # Order matters: start the container, record state, then flip the label.
+  # Any failure before the flip leaves the issue on aidd:run for a clean
+  # retry next cycle. A started container without a state record would be
+  # re-dispatched every cycle, so kill it if state_write fails.
   local cid
   cid=$(container_start "$repo" "$num" "$log_dir")
-  state_write "$repo" "$num" "$cid" "$log_dir"
+  if ! state_write "$repo" "$num" "$cid" "$log_dir"; then
+    container_kill "$cid"
+    container_remove "$cid"
+    echo "cmd_run: state_write failed; killed container $cid" >&2
+    return 1
+  fi
+  # Label-only failure is tolerable: the state file prevents double
+  # dispatch and the driver's terminal transition corrects the label.
+  gh_transition "$repo" "$num" "aidd:running" || true
   echo "started: $repo#$num container=$cid logs=$log_dir"
 }
 

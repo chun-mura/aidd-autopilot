@@ -47,3 +47,29 @@ EOF
   [ "$status" -eq 0 ]
   [ "$(grep -c "label create" "$MOCK_LOG")" = "8" ]
 }
+
+@test "run kills the container and leaves labels/state untouched when state_write fails" {
+  # A regular file where the state dir should be makes state_write fail.
+  mkdir -p "$AP_HOME"
+  touch "$AP_HOME/state"
+  run "$REPO_ROOT/bin/aidd-autopilot" run o/r 5
+  [ "$status" -ne 0 ]
+  grep -q "kill cid-run" "$MOCK_LOG"
+  grep -q "rm -f cid-run" "$MOCK_LOG"
+  run grep -q -- "--add-label" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+}
+
+@test "run leaves the label on aidd:run when container start fails" {
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$1" = "run" ] && exit 125
+EOF
+  chmod +x "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" run o/r 5
+  [ "$status" -ne 0 ]
+  run grep -q -- "--add-label" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+  [ ! -f "$AP_HOME/state/o_r__5.json" ]
+}
