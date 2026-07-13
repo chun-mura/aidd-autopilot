@@ -251,3 +251,29 @@ EOF
   [ -d "$AP_HOME/poll.lock" ]
   [ "$(cat "$AP_HOME/poll.lock/pid")" = "424242" ]
 }
+
+@test "poll kills and blocks a task past its wall-clock deadline" {
+  mkdir -p "$AP_HOME/state" "$BATS_TEST_TMPDIR/l"
+  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"'"$BATS_TEST_TMPDIR"'/l",started_at:1000}' \
+    > "$AP_HOME/state/o_r__9.json"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--json labels"*) echo "aidd:running" ;;
+  *"--label"*) : ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$1" = "inspect" ] && echo "true"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  grep -q "kill cid9" "$MOCK_LOG"
+  grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
+  grep -q "issue comment 9" "$MOCK_LOG"
+  [ ! -f "$AP_HOME/state/o_r__9.json" ]
+}
