@@ -154,6 +154,33 @@ aidd:run ──→ aidd:running ──→ aidd:done      (PR作成成功、PRリ
 - **要件定義からの自動化**: 「曖昧な目標 Issue → 子 Issue への分解」を行う triage 上位フェーズの追加
 - **並列実行**: Watcher の同時起動コンテナ数上限を設定可能にする (Phase 1 は 1 で固定)
 
+### Phase 1 最終レビューで ship-as-is 判定になった項目
+
+いずれも Phase 1 の動作を妨げないため据え置いたが、Phase 2 着手時にまとめて解消する。
+
+**セキュリティ・堅牢性**
+- `author_association` (OWNER/MEMBER/COLLABORATOR) で needs-info 再開をフィルタ (issue JSON に author は取得済み)
+- poll.lock のステイル奪取 (PID 生存確認 or mtime 超過で奪う)。現状 SIGKILL/再起動で恒久停止し無音
+- `cmd_run`: docker 起動失敗時のラベル復旧 (起動+状態ファイル書込成功後に `aidd:running` へ遷移、または失敗時 `aidd:run` へ戻す)
+- config 型検証 (`max_usd_per_task` を文字列で書くと予算比較が常に false になる)
+- `-e GH_TOKEN=$AP_GH_TOKEN` を値なし `-e GH_TOKEN` パススルーに (コンテナランタイムの argv 経由の秘密露出を防ぐ)
+- `gh_transition`: 一時障害時に状態ラベルが2枚付く可能性 (ラベル取得の `|| true` に起因)
+
+**再現性・移植性**
+- Dockerfile のバージョン pin (base image / claude-code / plugins)
+- `.dockerignore` 追加 (ビルドコンテキスト削減)
+- Linux ホスト移植時の `/work` 所有権とバインドマウント書込確認
+
+**テスト・可観測性**
+- timeout+kill 分岐の e2e テスト
+- budget 超過 (exit 42) の trap 経路のテスト
+- claude 非ゼロ終了の経路テスト
+- 恒久的な gh 失敗 (Issue 削除等) で reap をスキップする際、watcher.err.log へ1行出す
+
+**コードクリーンアップ**
+- `container_start_fg` が `container_start` の環境変数配線を重複させている (drift の温床)
+- 設計フェーズの再レビュー上限・予算はプロンプト内の soft enforcement のみ (ハードな上限ではない)
+
 ## 検討済みの代替案
 
 - **GitHub Actions ベース**: 自前インフラ不要だが、ローカル Mac で Phase 1 という方針と合わず、実行時間上限・カスタマイズ制約がある。将来 Runner イメージを流用する1オプションとして吸収可能
