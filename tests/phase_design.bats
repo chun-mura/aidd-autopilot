@@ -5,26 +5,79 @@ setup() {
   export ART="$BATS_TEST_TMPDIR/artifacts"
   mkdir -p "$ART" "$BATS_TEST_TMPDIR/repo"
   export AP_REPO="o/r" AP_ISSUE=5 AP_MAX_USD=10 AP_WORKDIR="$BATS_TEST_TMPDIR/repo"
-  cat > "$MOCK_BIN/claude" <<'EOF'
-#!/bin/bash
-echo '{"status":"approved","doc_path":"docs/design/x.md"}' > "$ART/design_result.json"
-echo '{"result":"ok","total_cost_usd":0.2}'
-EOF
-  chmod +x "$MOCK_BIN/claude"
   source "$REPO_ROOT/lib/github.sh"
   source "$REPO_ROOT/pipeline/common.sh"
   source "$REPO_ROOT/pipeline/phases.sh"
 }
 
-@test "phase_design succeeds when review approved" {
-  phase_design
-  [ "$(jq -r '.status' "$ART/design_result.json")" = "approved" ]
-}
-
-@test "phase_design fails when review rejected" {
+# Mock claude that dispatches on the step marker it reads from the prompt
+# on stdin. Reviews numbered strictly below CRITICAL_UNTIL report critical.
+install_claude_mock() {
   cat > "$MOCK_BIN/claude" <<'EOF'
 #!/bin/bash
-echo '{"status":"rejected","doc_path":"docs/design/x.md","reason":"broken"}' > "$ART/design_result.json"
+input=$(cat)
+if echo "$input" | grep -q "generation step"; then
+  echo generate >> "$ART/calls"
+  echo '{"doc_path":"docs/design/x.md"}' > "$ART/design_doc.json"
+elif echo "$input" | grep -q "review step"; then
+  n=$(( $(cat "$ART/review_count" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$ART/review_count"
+  echo review >> "$ART/calls"
+  if [ "$n" -lt "${CRITICAL_UNTIL:-0}" ]; then
+    echo '{"critical":true,"findings":["f"]}' > "$ART/design_review.json"
+  else
+    echo '{"critical":false,"findings":[]}' > "$ART/design_review.json"
+  fi
+elif echo "$input" | grep -q "fix step"; then
+  echo fix >> "$ART/calls"
+fi
+echo '{"result":"ok","total_cost_usd":0.2}'
+EOF
+  chmod +x "$MOCK_BIN/claude"
+}
+
+@test "phase_design approves when the first review is clean" {
+  install_claude_mock
+  export CRITICAL_UNTIL=0
+  phase_design
+  [ "$(jq -r '.status' "$ART/design_result.json")" = "approved" ]
+  [ "$(jq -r '.doc_path' "$ART/design_result.json")" = "docs/design/x.md" ]
+  [ -f "$ART/design_review_1.json" ]
+  run grep -q fix "$ART/calls"
+  [ "$status" -ne 0 ]
+}
+
+@test "phase_design fixes and re-reviews until clean" {
+  install_claude_mock
+  export CRITICAL_UNTIL=3
+  phase_design
+  [ "$(jq -r '.status' "$ART/design_result.json")" = "approved" ]
+  [ "$(grep -c review "$ART/calls")" = "3" ]
+  [ "$(grep -c fix "$ART/calls")" = "2" ]
+  [ -f "$ART/design_review_3.json" ]
+}
+
+@test "phase_design rejects after two fix rounds" {
+  install_claude_mock
+  export CRITICAL_UNTIL=99
+  run phase_design
+  [ "$status" -ne 0 ]
+  [ "$(jq -r '.status' "$ART/design_result.json")" = "rejected" ]
+  jq -e '.reason' "$ART/design_result.json" > /dev/null
+  [ "$(grep -c review "$ART/calls")" = "3" ]
+  [ "$(grep -c fix "$ART/calls")" = "2" ]
+}
+
+@test "phase_design fails when the review artifact is malformed" {
+  install_claude_mock
+  cat > "$MOCK_BIN/claude" <<'EOF'
+#!/bin/bash
+input=$(cat)
+if echo "$input" | grep -q "generation step"; then
+  echo '{"doc_path":"docs/design/x.md"}' > "$ART/design_doc.json"
+elif echo "$input" | grep -q "review step"; then
+  echo '{"wrong":"schema"}' > "$ART/design_review.json"
+fi
 echo '{"result":"ok","total_cost_usd":0.2}'
 EOF
   chmod +x "$MOCK_BIN/claude"
