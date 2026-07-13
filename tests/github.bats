@@ -33,11 +33,21 @@ EOF
   grep -q "<!-- aidd-autopilot -->" "$BATS_TEST_TMPDIR/body.txt"
 }
 
-@test "gh_last_comment_is_human detects human reply" {
+@test "gh_last_comment_is_human detects trusted human reply" {
   install_gh_mock '
+  *"authorAssociation"*) echo "OWNER" ;;
   "issue view 5 -R o/r --json comments"*) echo "a human reply" ;;
   *) exit 0 ;;'
   gh_last_comment_is_human "o/r" 5
+}
+
+@test "gh_last_comment_is_human rejects untrusted association" {
+  install_gh_mock '
+  *"authorAssociation"*) echo "NONE" ;;
+  "issue view 5 -R o/r --json comments"*) echo "a human reply" ;;
+  *) exit 0 ;;'
+  run gh_last_comment_is_human "o/r" 5
+  [ "$status" -ne 0 ]
 }
 
 @test "gh_last_comment_is_human rejects agent comment" {

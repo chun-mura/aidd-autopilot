@@ -61,10 +61,23 @@ _gh_last_comment_body() {
     --jq 'if (.comments | length) == 0 then "" else .comments[-1].body end'
 }
 
+_gh_last_comment_assoc() {
+  gh issue view "$2" -R "$1" --json comments \
+    --jq 'if (.comments | length) == 0 then "" else .comments[-1].authorAssociation end'
+}
+
+# Resume only on replies we trust: no agent marker, and the author must be
+# OWNER/MEMBER/COLLABORATOR so drive-by comments cannot restart a task.
 gh_last_comment_is_human() {
-  local body
+  local body assoc
   body=$(_gh_last_comment_body "$1" "$2")
-  [ -n "$body" ] && [[ "$body" != *"$AP_MARKER"* ]]
+  [ -n "$body" ] || return 1
+  [[ "$body" != *"$AP_MARKER"* ]] || return 1
+  assoc=$(_gh_last_comment_assoc "$1" "$2")
+  case "$assoc" in
+    OWNER|MEMBER|COLLABORATOR) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 gh_question_rounds() {

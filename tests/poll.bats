@@ -89,6 +89,7 @@ echo "$*" >> "$MOCK_LOG"
 case "$*" in
   *"--label aidd:needs-info"*) echo "7" ;;
   *"--label aidd:run "*|*"--label aidd:run"*) : ;;
+  *"authorAssociation"*) echo "OWNER" ;;
   *"--json comments"*) echo "here is my answer" ;;
   *"--json labels"*) echo "aidd:needs-info" ;;
 esac
