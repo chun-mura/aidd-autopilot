@@ -1,4 +1,4 @@
-FROM node:22-bookworm
+FROM node:22-bookworm@sha256:a25c9934ff6382cd4f08b6bc26c82bf4ea69b1e6f8dabfb2ead457374127c365
 
 # Base tooling: git, gh, jq, ripgrep, python3 (aidd hooks use python3).
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && apt-get update && apt-get install -y gh \
  && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code
+RUN npm install -g @anthropic-ai/claude-code@2.1.207
 
 RUN useradd -m runner
 USER runner
@@ -18,6 +18,10 @@ ENV HOME=/home/runner
 
 # Bake in the plugins the pipeline depends on. Marketplaces are public repos;
 # no credentials are used or stored at build time.
+# NOTE (supply chain): the plugin CLI has no version-pinning mechanism, so
+# these marketplaces are pulled at their latest HEAD each build. A compromised
+# upstream repo would be baked into the image. Mitigation for Phase 2:
+# vendor the plugin sources at a fixed commit. Tracked in the design spec.
 RUN claude plugin marketplace add chun-mura/aidd \
  && claude plugin marketplace add obra/superpowers-marketplace \
  && claude plugin install aidd@aidd \
