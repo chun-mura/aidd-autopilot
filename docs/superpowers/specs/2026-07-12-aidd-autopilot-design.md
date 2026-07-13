@@ -163,11 +163,9 @@ aidd:run ──→ aidd:running ──→ aidd:done      (PR作成成功、PRリ
 - poll.lock のステイル奪取 (PID 生存確認 or mtime 超過で奪う)。現状 SIGKILL/再起動で恒久停止し無音
 - `cmd_run`: docker 起動失敗時のラベル復旧 (起動+状態ファイル書込成功後に `aidd:running` へ遷移、または失敗時 `aidd:run` へ戻す)
 - config 型検証 (`max_usd_per_task` を文字列で書くと予算比較が常に false になる)
-- `-e GH_TOKEN=$AP_GH_TOKEN` を値なし `-e GH_TOKEN` パススルーに (コンテナランタイムの argv 経由の秘密露出を防ぐ)
 - `gh_transition`: 一時障害時に状態ラベルが2枚付く可能性 (ラベル取得の `|| true` に起因)
 
 **再現性・移植性**
-- Dockerfile のバージョン pin (base image / claude-code / plugins)
 - `.dockerignore` 追加 (ビルドコンテキスト削減)
 - Linux ホスト移植時の `/work` 所有権とバインドマウント書込確認
 
@@ -180,6 +178,30 @@ aidd:run ──→ aidd:running ──→ aidd:done      (PR作成成功、PRリ
 **コードクリーンアップ**
 - `container_start_fg` が `container_start` の環境変数配線を重複させている (drift の温床)
 - 設計フェーズの再レビュー上限・予算はプロンプト内の soft enforcement のみ (ハードな上限ではない)
+
+## セキュリティレビュー (2026-07-13)
+
+Phase 1 実装完了後に脅威を洗い出した (Docker のカーネル影響、Issue/PR 操作、その他)。
+最も効いている防御線は不変条件の **「main 直 push 禁止 + マージは人間ゲート」** で、
+これがプロンプトインジェクション成立時でも「未マージのブランチ/PR まで」に被害を封じている。
+
+### 即対応 (計画: `docs/superpowers/plans/2026-07-13-security-hardening.md`)
+
+「今の環境 (macOS/Phase 1) で効果があり、低コストで、Phase 2 インフラや設計変更に依存しない」もの:
+
+1. **argv シークレット露出** — `-e "GH_TOKEN=$AP_GH_TOKEN"` は `ps`/`docker inspect .Args` からトークンが読める。値なし `-e GH_TOKEN` パススルーに変更
+2. **コンテナリソース上限 + no-new-privileges** — `--memory`/`--pids-limit` は macOS の Docker VM でも資源枯渇 DoS を防ぐ。`no-new-privileges` は無料の多層防御。`--cap-drop`/seccomp は必要権限のテストが要るため下記「後日」へ
+3. **サプライチェーンのバージョン pin** — base image (digest) と claude-code (version) を固定。plugin marketplace は pin 機構がないため残存リスクとして明記
+
+### 後日対応 (理由付き)
+
+- **プロンプトインジェクション (深掘り)**: Issue/コメント本文が `--dangerously-skip-permissions` の agent に直接渡る構造は設計内在。Phase 1 は人間マージゲート + private リポジトリ前提で緩和。完全な封じ込めは下記エグレス制限とセット (Phase 2)
+- **`author_association` フィルタ**: 公開/多人数リポジトリでのみ問題。Phase 1 は private/信頼コメント投稿者前提で README に明記済み。公開対応を足す段で実装
+- **`--cap-drop ALL` + seccomp/AppArmor プロファイル**: agent が必要とする capability の洗い出しとテストが要る。Linux ホスト移行時 (VM 緩衝が消える時) にまとめて。macOS Phase 1 では Docker Desktop/OrbStack の内側 VM 境界がホストカーネルを守っている
+- **エグレス allowlist プロキシ** (上表の Phase 2 セキュリティ強化に既載): インジェクション成立時のデータ持ち出しを塞ぐ。Phase 2 インフラ
+- **ログへのシークレット残留**: `container_capture_logs` が `docker logs` を丸ごと保存。agent が token を print すると平文で残る。agent の出力自体は制御不能なため、ログディレクトリの権限管理で緩和する方針 (後日)
+- **停止コンテナのシークレット残留窓**: reap での削除が次の poll サイクルまで遅延し、その間 `docker inspect` で env が読める。レビュー済み・Phase 1 では許容
+- **マーカー偽装 / `gh_question_rounds` 部分一致**: DoS (再開停止/早期 blocked) どまりで権限昇格ではない。上の堅牢性バックログに関連項目あり
 
 ## 検討済みの代替案
 
