@@ -49,7 +49,8 @@ EOF
   run_driver
   [ "$status" -eq 0 ]
   [ "$(cat "$ART/FINALIZED")" = "aidd:done" ]
-  ! grep -q design "$ART/calls"
+  run grep -q design "$ART/calls"
+  [ "$status" -ne 0 ]
   grep -q implement "$ART/calls"
 }
 
@@ -72,6 +73,7 @@ EOF
   export AP_PHASES_OVERRIDE="$BATS_TEST_TMPDIR/phases.sh"
   run_driver
   [ "$status" -eq 0 ]
-  ! grep -q -- "--add-label" "$MOCK_LOG"
+  run grep -q -- "--add-label" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
   grep -q "issue comment" "$MOCK_LOG"
 }

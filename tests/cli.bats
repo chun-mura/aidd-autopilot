@@ -34,10 +34,12 @@ EOF
 @test "run --dry-run does not touch labels or state" {
   run "$REPO_ROOT/bin/aidd-autopilot" run o/r 5 --dry-run
   [ "$status" -eq 0 ]
-  ! grep -q -- "--add-label" "$MOCK_LOG"
+  run grep -q -- "--add-label" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
   [ ! -f "$AP_HOME/state/o_r__5.json" ]
   grep -q -- "run --rm" "$MOCK_LOG"
-  ! grep -q -- "run -d" "$MOCK_LOG"
+  run grep -q -- "run -d" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
 }
 
 @test "init-repo creates all labels" {

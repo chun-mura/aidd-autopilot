@@ -52,6 +52,8 @@ EOF
   rm -f "$ART/summary.md"
   run phase_review_and_pr
   [ "$status" -ne 0 ]
-  ! grep -q "git push" "$MOCK_LOG"
-  ! grep -q "pr create" "$MOCK_LOG"
+  run grep -q "git push" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+  run grep -q "pr create" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
 }

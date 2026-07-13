@@ -52,7 +52,8 @@ EOF
   chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
   run "$REPO_ROOT/bin/aidd-autopilot" poll
   [ "$status" -eq 0 ]
-  ! grep -q "run -d" "$MOCK_LOG"
+  run grep -q "run -d" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
 }
 
 @test "poll reaps crashed container as blocked" {
@@ -120,8 +121,10 @@ EOF
   run "$REPO_ROOT/bin/aidd-autopilot" poll
   [ "$status" -eq 0 ]
   [ -f "$AP_HOME/state/o_r__9.json" ]
-  ! grep -q -- "--add-label" "$MOCK_LOG"
-  ! grep -q -- "rm -f" "$MOCK_LOG"
+  run grep -q -- "--add-label" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+  run grep -q -- "rm -f" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
 }
 
 @test "poll survives gh failure during dispatch" {
@@ -140,5 +143,6 @@ EOF
   chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
   run "$REPO_ROOT/bin/aidd-autopilot" poll
   [ "$status" -eq 0 ]
-  ! grep -q "run -d" "$MOCK_LOG"
+  run grep -q "run -d" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
 }
