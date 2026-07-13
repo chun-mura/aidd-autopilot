@@ -94,10 +94,22 @@ _poll_lock_stale() {
   [ $(( $(date +%s) - mtime )) -gt 900 ]
 }
 
+# Confirm the pid file still names us. The steal path (rm -rf -> mkdir ->
+# pid write) is four non-atomic steps, so two pollers can both pass the
+# stale check and both mkdir/write in sequence; this re-read narrows that
+# race by making the loser notice it was immediately overwritten and back
+# off instead of proceeding as if it owned the lock.
+_poll_lock_owned() {
+  local lock="$1" pid
+  pid=$(cat "$lock/pid" 2>/dev/null || true)
+  [ "$pid" = "$$" ]
+}
+
 _poll_lock_acquire() {
   local lock="$AP_HOME/poll.lock"
   if mkdir "$lock" 2>/dev/null; then
     echo $$ > "$lock/pid"
+    _poll_lock_owned "$lock" || return 1
     return 0
   fi
   if _poll_lock_stale "$lock"; then
@@ -105,15 +117,27 @@ _poll_lock_acquire() {
     rm -rf "$lock"
     mkdir "$lock" 2>/dev/null || return 1
     echo $$ > "$lock/pid"
+    _poll_lock_owned "$lock" || return 1
     return 0
   fi
   return 1
 }
 
+# The EXIT trap fires unconditionally on script exit, but if this poller
+# lost the steal race above (or was itself later stolen from), the pid
+# file no longer names it. Only remove the lock we actually still own, so
+# an ownership-blind trap can't cascade-delete a survivor's lock.
+_poll_lock_release() {
+  local lock="$AP_HOME/poll.lock"
+  if _poll_lock_owned "$lock"; then
+    rm -rf "$lock"
+  fi
+}
+
 cmd_poll() {
   mkdir -p "$AP_HOME"
   _poll_lock_acquire || exit 0
-  trap 'rm -rf "$AP_HOME/poll.lock"' EXIT
+  trap '_poll_lock_release' EXIT
   export GH_TOKEN="$AP_GH_TOKEN"
   local f repo num
 

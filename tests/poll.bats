@@ -229,3 +229,24 @@ EOF
   [ "$status" -eq 0 ]
   grep -q -- "--label aidd:needs-info" "$MOCK_LOG"
 }
+
+@test "poll release does not remove a lock stolen from it mid-run" {
+  # gh runs synchronously inside cmd_poll, so it can stand in for a
+  # concurrent poller that steals the lock while this run is still in
+  # flight (overwrites the pid file with a foreign pid). The EXIT trap
+  # must then see it no longer owns the lock and leave it alone.
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+echo 424242 > "$AP_HOME/poll.lock/pid"
+case "$*" in
+  *"--label aidd:needs-info"*) : ;;
+  *"--label aidd:run"*) : ;;
+esac
+EOF
+  chmod +x "$MOCK_BIN/gh"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  [ -d "$AP_HOME/poll.lock" ]
+  [ "$(cat "$AP_HOME/poll.lock/pid")" = "424242" ]
+}
