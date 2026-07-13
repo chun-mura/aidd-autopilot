@@ -25,12 +25,15 @@ Phase 1 最終レビューで ship-as-is 判定になった項目 (`docs/superpo
 
 - 処理順を `container_start` → `state_write` → `gh_transition(aidd:running)` に入れ替える
 - docker 起動失敗時: 何も変更されておらず Issue は `aidd:run` のまま → 次サイクルで自然再試行
+- `state_write` 失敗時: `container_kill "$cid"` して非0で返し、「何も変更されていない」状態に復元する。放置するとラベル `aidd:run` + state 無しの組合せになり、次サイクル以降60秒ごとに二重投入 (コンテナ垂れ流し) になるため
 - ラベル遷移のみ失敗時: state ファイルが存在するため二重投入はされない (poll の投入条件は state 空)。ラベルは driver の終端遷移で最終的に正しくなる
 
 **A-3. gh_transition の状態ラベル2枚付き防止**
 
 - 現状ラベル取得の `|| true` を廃止し、取得失敗時は遷移を中断して非0を返す (呼び出し側は次サイクル再試行)
-- `head -1` をやめ、既存の `aidd:` 状態ラベル (size 除く) **全て**を `--remove-label` 対象にする。既に2枚付いた状態からの自己修復が効く
+- **`gh_state_label` は変更しない** (単一値を返す契約を維持)。`_reap_task` (bin/aidd-autopilot) が単一値前提の等価比較で呼んでおり、契約を変えると2枚ラベル時にタスクがサイレント孤児化する回帰になるため
+- 代わりに `gh_transition` 専用の内部ヘルパー `_gh_state_labels_all` (size 除く `aidd:` 状態ラベルを全行返す、`head -1` なし) を新設し、`gh_transition` はその全てを `--remove-label` 対象にする。既に2枚付いた状態からの自己修復が効く
+- `_reap_task` の `gh_state_label` 呼び出しは契約不変で影響を受けない
 
 **A-4. config 型検証**
 
@@ -62,6 +65,7 @@ phase_design:
   - `design_doc.json`: `{"doc_path": "<repo-relative path>"}`
   - `design_review_$i.json`: `{"critical": true|false, "findings": ["..."]}`
   - `design_result.json`: 既存スキーマ (`{"status": "approved"|"rejected", "doc_path", "reason?"}`) を維持し、driver が書く。`phase_review_and_pr` の PR 本文構築は無変更で動く
+- 却下時の可観測性: `finalize_blocked_on_error` に「`design_result.json` が存在し `status == "rejected"` なら `.reason` を blocked コメント本文に含める」分岐を追加する。現状は汎用の「異常終了 (exit 1)」しか Issue に載らず、生成済みの却下理由が driver.log を掘らないと見えない
 - 効果: 回数上限がコードで保証される。レビューごとの verdict とコストがアーティファクトに残る
 
 ### C. 再現性・移植性
@@ -80,6 +84,8 @@ phase_design:
 - **D-2**: budget 超過 (exit 42) が ERR trap 経由で「予算超過」文言の blocked コメントになる経路の bats テスト
 - **D-3**: claude 非ゼロ終了がフェーズ失敗 → ERR trap → blocked になる経路の bats テスト
 - **D-4**: 恒久的 gh 失敗 (Issue 削除等) で reap をスキップする際、stderr (→ watcher.err.log) へ1行出力
+- **D-5**: 状態ラベルが2枚付いた Issue に対し、`_reap_task` が正しく `aidd:blocked` へ遷移させ、`gh_transition` が両方の状態ラベルを除去する bats テスト (A-3 の回帰固定)
+- **D-6**: `cmd_run` で `state_write` が失敗した場合にコンテナが kill され、ラベル・state が変更されないことの bats テスト (A-2 の回帰固定)
 
 ### E. コードクリーンアップ
 
@@ -97,4 +103,6 @@ phase_design:
 
 - 既存43テストを緑のまま維持。各項目 red → green の TDD
 - B のフェーズ分割は既存の `AP_PHASES_OVERRIDE` フックとモック claude で駆動テスト
-- イメージ (Dockerfile / .dockerignore) に触るため、完了時に `docs/e2e-smoke.md` シナリオ1を実機ゲートとして実行する (Phase 1 の教訓)
+- 実機ゲート (マージ前必須):
+  - イメージ (Dockerfile / .dockerignore) に触るため `docs/e2e-smoke.md` シナリオ1を実行する (Phase 1 の教訓)
+  - A グループのラベル遷移はモック `gh` では実 API 挙動 (ラベル未存在時のエラー形式・2枚付き状態・競合) を再現できないため、実リポジトリで「2枚ラベル状態からの遷移」と「poll 2重起動での stale lock 奪取」を手動確認する
