@@ -16,18 +16,23 @@ EOF
   source "$REPO_ROOT/lib/container.sh"
 }
 
-@test "container_start passes env and mounts, prints cid" {
+@test "container_start passes secrets by name, not value, in argv" {
   cid=$(container_start "o/r" 5 "/tmp/logs/5")
   [ "$cid" = "cid-abc" ]
-  grep -q -- "-e CLAUDE_CODE_OAUTH_TOKEN=sk_x" "$MOCK_LOG"
+  # secret name is passed for passthrough, value is NOT in argv
+  grep -q -- "-e CLAUDE_CODE_OAUTH_TOKEN" "$MOCK_LOG"
+  run grep -q "sk_x" "$MOCK_LOG"; [ "$status" -ne 0 ]
+  grep -q -- "-e GH_TOKEN" "$MOCK_LOG"
+  run grep -q "ghp_x" "$MOCK_LOG"; [ "$status" -ne 0 ]
   grep -q -- "-v /tmp/logs/5:/work/artifacts" "$MOCK_LOG"
   grep -q -- "-e AP_REPO=o/r" "$MOCK_LOG"
 }
 
-@test "container_start uses api key env in api_key mode" {
+@test "container_start uses api key env name in api_key mode" {
   export AP_ANTHROPIC_MODE=api_key
   container_start "o/r" 5 "/tmp/l" > /dev/null
-  grep -q -- "-e ANTHROPIC_API_KEY=sk_x" "$MOCK_LOG"
+  grep -q -- "-e ANTHROPIC_API_KEY" "$MOCK_LOG"
+  run grep -q "sk_x" "$MOCK_LOG"; [ "$status" -ne 0 ]
 }
 
 @test "container_running reflects docker inspect" {

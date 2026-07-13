@@ -2,20 +2,25 @@
 # Swapping to a VM-based runtime later means replacing these three functions.
 
 container_start() {
-  local repo="$1" num="$2" log_dir="$3"
-  local auth_env
+  local repo="$1" num="$2" log_dir="$3" auth_var
+  # Export secrets under their target names so docker inherits them via a
+  # value-less `-e NAME`, keeping tokens out of argv (visible via ps /
+  # docker inspect .Args).
+  export GH_TOKEN="$AP_GH_TOKEN"
   if [ "$AP_ANTHROPIC_MODE" = "oauth" ]; then
-    auth_env="CLAUDE_CODE_OAUTH_TOKEN=$AP_ANTHROPIC_TOKEN"
+    export CLAUDE_CODE_OAUTH_TOKEN="$AP_ANTHROPIC_TOKEN"
+    auth_var="CLAUDE_CODE_OAUTH_TOKEN"
   else
-    auth_env="ANTHROPIC_API_KEY=$AP_ANTHROPIC_TOKEN"
+    export ANTHROPIC_API_KEY="$AP_ANTHROPIC_TOKEN"
+    auth_var="ANTHROPIC_API_KEY"
   fi
   "$AP_RUNTIME" run -d \
     -e "AP_REPO=$repo" \
     -e "AP_ISSUE=$num" \
     -e "AP_MAX_USD=$AP_MAX_USD" \
     -e "AP_DRY_RUN=${AP_DRY_RUN:-0}" \
-    -e "GH_TOKEN=$AP_GH_TOKEN" \
-    -e "$auth_env" \
+    -e GH_TOKEN \
+    -e "$auth_var" \
     -v "$log_dir:/work/artifacts" \
     "$AP_IMAGE"
 }

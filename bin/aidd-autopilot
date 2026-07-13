@@ -38,15 +38,20 @@ cmd_run() {
 
 # Foreground variant for dry runs: same env, --rm, no detach.
 container_start_fg() {
-  local repo="$1" num="$2" log_dir="$3" auth_env
+  local repo="$1" num="$2" log_dir="$3" auth_var
+  # Same argv-secret-avoidance as container_start: export under the real
+  # name and pass a value-less `-e NAME` for docker to inherit.
+  export GH_TOKEN="$AP_GH_TOKEN"
   if [ "$AP_ANTHROPIC_MODE" = "oauth" ]; then
-    auth_env="CLAUDE_CODE_OAUTH_TOKEN=$AP_ANTHROPIC_TOKEN"
+    export CLAUDE_CODE_OAUTH_TOKEN="$AP_ANTHROPIC_TOKEN"
+    auth_var="CLAUDE_CODE_OAUTH_TOKEN"
   else
-    auth_env="ANTHROPIC_API_KEY=$AP_ANTHROPIC_TOKEN"
+    export ANTHROPIC_API_KEY="$AP_ANTHROPIC_TOKEN"
+    auth_var="ANTHROPIC_API_KEY"
   fi
   "$AP_RUNTIME" run --rm \
     -e "AP_REPO=$repo" -e "AP_ISSUE=$num" -e "AP_MAX_USD=$AP_MAX_USD" \
-    -e "AP_DRY_RUN=1" -e "GH_TOKEN=$AP_GH_TOKEN" -e "$auth_env" \
+    -e "AP_DRY_RUN=1" -e GH_TOKEN -e "$auth_var" \
     -v "$log_dir:/work/artifacts" "$AP_IMAGE"
 }
 
