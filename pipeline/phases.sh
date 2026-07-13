@@ -16,7 +16,7 @@ phase_triage() {
 # 2 fix sessions. The driver, not the agent, writes design_result.json.
 phase_design() {
   ap_claude design-generate "$AP_PIPE/prompts/design-generate.md" 120
-  jq -e '(.doc_path | type) == "string"' "$ART/design_doc.json" > /dev/null \
+  jq -e '(.doc_path | type) == "string"' "$ART/design_doc.json" > /dev/null 2>&1 \
     || { ap_log "design_doc.json failed schema validation"; return 1; }
 
   local i doc_path
