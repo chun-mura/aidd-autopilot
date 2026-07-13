@@ -1,0 +1,35 @@
+load test_helper
+
+setup() {
+  setup_mock_bin
+  export AP_HOME="$BATS_TEST_TMPDIR/aphome"
+  export AP_MAX_WALL_MIN=120
+  source "$REPO_ROOT/lib/state.sh"
+}
+
+@test "state_write and state_get roundtrip" {
+  state_write "o/r" 5 "cid123" "/tmp/logs/5"
+  f=$(state_path "o/r" 5)
+  [ "$(state_get "$f" container_id)" = "cid123" ]
+  [ "$(state_get "$f" repo)" = "o/r" ]
+  [ "$(state_get "$f" issue)" = "5" ]
+}
+
+@test "state_deadline_exceeded false for fresh task" {
+  state_write "o/r" 5 "cid" "/tmp/l"
+  run state_deadline_exceeded "$(state_path "o/r" 5)"
+  [ "$status" -eq 1 ]
+}
+
+@test "state_deadline_exceeded true for old task" {
+  state_write "o/r" 5 "cid" "/tmp/l"
+  f=$(state_path "o/r" 5)
+  jq '.started_at = 1000' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  state_deadline_exceeded "$f"
+}
+
+@test "state_all lists state files" {
+  state_write "o/r" 5 "c" "/l"
+  state_write "o/r" 6 "c" "/l"
+  [ "$(state_all | wc -l | tr -d ' ')" = "2" ]
+}
