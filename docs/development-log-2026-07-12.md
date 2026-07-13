@@ -77,7 +77,8 @@ per-task レビューと最終レビューが、単なる指摘でなく実質�
 
 ## 現状と残作業
 
-- HEAD = `9c42214` (branch `feature/phase1`)、bats 42/42 green
+- branch `feature/phase1` (main 未マージ)。bc/push認証の Critical 修正時点 (`9c42214`) 以降、Phase 2 バックログ整理とこのログ自体の追加コミットが乗っている。正確な HEAD は本文のSHAを信用せず `git log --oneline` で確認すること
+- bats 42/42 green (継続して確認しながら進めること — この記述自体もいずれ古くなる)
 - 最終レビュー判定は **「Yes — with one human gate」**
 - **マージ前の唯一の残作業**: 実トークン環境で `docs/e2e-smoke.md` シナリオ1を1回実行し、git push 成功とPR作成を確認する。ダミートークンではコンテナ内経路を実行できないため。以後、イメージ変更時は e2e シナリオ1を必須ゲートにすることを推奨
 - Phase 2 の残課題は `PHASE2-BACKLOG.md`
