@@ -1,0 +1,58 @@
+# aidd-autopilot
+
+GitHub Issue にラベルを付けると、隔離コンテナ内のヘッドレス Claude Code が
+triage→設計→実装→検証→PR作成まで自動で行う。マージ判断は人間が行う。
+
+設計書: `docs/superpowers/specs/2026-07-12-aidd-autopilot-design.md`
+
+## 前提
+
+- macOS + Docker (または OrbStack)
+- `gh` `jq` `bats` (`brew install gh jq bats-core`)
+- Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
+- GitHub: fine-grained PAT (対象リポジトリの contents / pull requests / issues の Read+Write のみ)
+- 対象リポジトリの main にブランチ保護 (直 push 禁止) を設定しておくこと
+
+## セットアップ
+
+1. 設定ファイルを作る:
+
+   ```bash
+   mkdir -p ~/.aidd-autopilot
+   cat > ~/.aidd-autopilot/config.json <<'EOF'
+   {
+     "repos": ["<owner>/<repo>"],
+     "github_token": "<fine-grained PAT>",
+     "anthropic_auth_mode": "oauth",
+     "anthropic_token": "<claude setup-token の出力>"
+   }
+   EOF
+   chmod 600 ~/.aidd-autopilot/config.json
+   ```
+
+2. イメージをビルド: `scripts/build-image.sh`
+3. 対象リポジトリにラベルを作成: `bin/aidd-autopilot init-repo <owner>/<repo>`
+4. Watcher を常駐させる: `scripts/install-launchd.sh`
+
+## 使い方
+
+- Issue に `aidd:run` ラベルを付けると自動で着手される
+- 規模を指定したい場合は `aidd:size-S/M/L` ラベルを併用 (無指定なら自動判定)
+- エージェントが質問した場合 (`aidd:needs-info`) はコメントで回答すると自動再開
+- 詰まった場合 (`aidd:blocked`) は報告コメントとログ (`~/.aidd-autopilot/logs/`) を確認し、
+  対処後に `aidd:run` を付け直す
+- 安全確認だけしたい場合: `bin/aidd-autopilot run <repo> <issue> --dry-run`
+- 状況確認: `bin/aidd-autopilot status`
+
+## 設定項目 (config.json)
+
+| キー | デフォルト | 説明 |
+|------|-----------|------|
+| repos | (必須) | 監視対象リポジトリの配列 |
+| github_token | (必須) | fine-grained PAT |
+| anthropic_auth_mode | (必須) | `oauth` または `api_key` |
+| anthropic_token | (必須) | OAuth トークンまたは API キー |
+| container_runtime | docker | コンテナランタイムコマンド |
+| image | aidd-autopilot-runner:latest | Runner イメージ |
+| max_wall_clock_minutes | 120 | タスクの実行時間上限 |
+| max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
