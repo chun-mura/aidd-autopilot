@@ -65,6 +65,7 @@ _reap_task() {
   # If the label query itself fails (network/token), keep the state file so
   # the next poll cycle retries instead of silently orphaning the task.
   if ! _gh_labels "$repo" "$num" > /dev/null; then
+    echo "reap: gh unreachable for $repo#$num; keeping state for retry" >&2
     return 0
   fi
   if [ "$(gh_state_label "$repo" "$num")" = "aidd:running" ]; then

@@ -122,6 +122,7 @@ EOF
   run "$REPO_ROOT/bin/aidd-autopilot" poll
   [ "$status" -eq 0 ]
   [ -f "$AP_HOME/state/o_r__9.json" ]
+  [[ "$output" == *"keeping state"* ]]
   run grep -q -- "--add-label" "$MOCK_LOG"
   [ "$status" -ne 0 ]
   run grep -q -- "rm -f" "$MOCK_LOG"
