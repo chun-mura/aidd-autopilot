@@ -146,3 +146,29 @@ EOF
   run grep -q "run -d" "$MOCK_LOG"
   [ "$status" -ne 0 ]
 }
+
+@test "poll reap self-heals an issue wearing two state labels" {
+  mkdir -p "$AP_HOME/state" "$BATS_TEST_TMPDIR/l"
+  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"'"$BATS_TEST_TMPDIR"'/l",started_at:'"$(date +%s)"'}' \
+    > "$AP_HOME/state/o_r__9.json"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--json labels"*) printf "aidd:running\naidd:needs-info\n" ;;
+  *"--label"*) : ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$1" = "inspect" ] && echo "false"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  grep -q -- "--remove-label aidd:running" "$MOCK_LOG"
+  grep -q -- "--remove-label aidd:needs-info" "$MOCK_LOG"
+  grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
+  [ ! -f "$AP_HOME/state/o_r__9.json" ]
+}

@@ -54,3 +54,35 @@ EOF
   *) exit 0 ;;'
   [ "$(gh_size_label "o/r" 7)" = "L" ]
 }
+
+@test "gh_transition removes all state labels when two are present" {
+  install_gh_mock '
+  "issue view 5 -R o/r --json labels --jq .labels[].name") printf "aidd:running\naidd:needs-info\naidd:size-M\n" ;;
+  *) exit 0 ;;'
+  gh_transition "o/r" 5 "aidd:blocked"
+  grep -q -- "--remove-label aidd:running" "$MOCK_LOG"
+  grep -q -- "--remove-label aidd:needs-info" "$MOCK_LOG"
+  grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
+  run grep -q -- "--remove-label aidd:size-M" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+}
+
+@test "gh_transition does not re-remove the target label" {
+  install_gh_mock '
+  "issue view 5 -R o/r --json labels --jq .labels[].name") printf "aidd:running\naidd:blocked\n" ;;
+  *) exit 0 ;;'
+  gh_transition "o/r" 5 "aidd:blocked"
+  run grep -q -- "--remove-label aidd:blocked" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+  grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
+}
+
+@test "gh_transition aborts without editing when label query fails" {
+  install_gh_mock '
+  "issue view"*) exit 1 ;;
+  *) exit 0 ;;'
+  run gh_transition "o/r" 5 "aidd:blocked"
+  [ "$status" -ne 0 ]
+  run grep -q -- "--add-label" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+}

@@ -21,10 +21,29 @@ gh_size_label() {
   _gh_labels "$1" "$2" | sed -n 's/^aidd:size-//p' | head -1 || true
 }
 
+# All aidd: state labels (size excluded), one per line. Unlike
+# gh_state_label this propagates a failed label query, and it may return
+# more than one line; gh_state_label keeps its single-value contract for
+# callers like _reap_task.
+_gh_state_labels_all() {
+  local labels
+  labels=$(_gh_labels "$1" "$2") || return 1
+  echo "$labels" | grep '^aidd:' | grep -v '^aidd:size-' || true
+}
+
 gh_transition() {
-  local repo="$1" num="$2" to="$3" current args=()
-  current=$(gh_state_label "$repo" "$num")
-  [ -n "$current" ] && [ "$current" != "$to" ] && args+=(--remove-label "$current")
+  local repo="$1" num="$2" to="$3" current args=() label
+  # Abort if we cannot read current labels: blindly adding would leave two
+  # state labels on the issue. The caller retries on the next poll cycle.
+  current=$(_gh_state_labels_all "$repo" "$num") || {
+    echo "gh_transition: failed to read labels for $repo#$num" >&2
+    return 1
+  }
+  while IFS= read -r label; do
+    if [ -n "$label" ] && [ "$label" != "$to" ]; then
+      args+=(--remove-label "$label")
+    fi
+  done <<< "$current"
   args+=(--add-label "$to")
   gh issue edit "$num" -R "$repo" "${args[@]}"
 }
