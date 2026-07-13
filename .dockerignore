@@ -1,0 +1,10 @@
+.git
+.gitignore
+.DS_Store
+*.log
+bin/
+docs/
+launchd/
+scripts/
+tests/
+README.md

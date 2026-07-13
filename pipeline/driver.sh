@@ -44,7 +44,14 @@ clone_and_branch() {
 }
 
 main() {
-  mkdir -p "$ART"
+  # Fail fast with a readable message when the bind mount is not writable
+  # (UID/GID mismatch on Linux hosts). The watcher reaps this as a crash.
+  mkdir -p "$ART" 2>/dev/null || true
+  if ! { : > "$ART/.write-check"; } 2>/dev/null; then
+    echo "driver: artifacts dir not writable: $ART (bind-mount ownership mismatch?)" >&2
+    exit 1
+  fi
+  rm -f "$ART/.write-check"
   ap_log "task start: $AP_REPO#$AP_ISSUE"
   clone_and_branch
 

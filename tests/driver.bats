@@ -133,3 +133,11 @@ EOF
   [ "$status" -ne 0 ]
   [ "$(cat "$ART/FINALIZED")" = "aidd:blocked" ]
 }
+
+@test "driver exits early with a clear error when artifacts dir is unwritable" {
+  chmod 555 "$ART"
+  run_driver
+  chmod 755 "$ART"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not writable"* ]]
+}
