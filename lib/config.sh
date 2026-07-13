@@ -19,6 +19,22 @@ config_load() {
     return 1
   fi
 
+  # Type-check before extraction: a string where a number is expected makes
+  # later comparisons silently false (e.g. an unlimited budget).
+  local type_errors
+  type_errors=$(jq -r '
+    def bad(name; cond): if cond then name else empty end;
+    [ bad("repos"; (.repos | type) != "array"),
+      bad("max_wall_clock_minutes"; ((.max_wall_clock_minutes // 120) | type) != "number"),
+      bad("max_usd_per_task"; ((.max_usd_per_task // 10) | type) != "number"),
+      bad("container_pids_limit"; ((.container_pids_limit // 512) | type) != "number"),
+      bad("container_memory"; ((.container_memory // "4g") | type) != "string")
+    ] | join(", ")' "$path")
+  if [ -n "$type_errors" ]; then
+    echo "aidd-autopilot: config fields have wrong types: $type_errors" >&2
+    return 1
+  fi
+
   AP_REPOS=$(jq -r '.repos[]' "$path")
   AP_GH_TOKEN=$(jq -r '.github_token // empty' "$path")
   AP_ANTHROPIC_MODE=$(jq -r '.anthropic_auth_mode // empty' "$path")

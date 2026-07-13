@@ -48,3 +48,36 @@ EOF
   run config_load "$BATS_TEST_TMPDIR/config.json"
   [ "$status" -eq 1 ]
 }
+
+@test "config_load rejects string max_usd_per_task" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s","max_usd_per_task":"10"}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  run config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"max_usd_per_task"* ]]
+}
+
+@test "config_load rejects numeric container_memory" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s","container_memory":4}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  run config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"container_memory"* ]]
+}
+
+@test "config_load rejects non-array repos" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":"o/r","github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s"}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  run config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"repos"* ]]
+}
