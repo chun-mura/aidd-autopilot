@@ -27,3 +27,13 @@ container_running() {
 container_kill() {
   "$AP_RUNTIME" kill "$1" > /dev/null 2>&1 || true
 }
+
+# Save container stdout/stderr to the task's log dir for post-mortem review.
+container_capture_logs() {
+  "$AP_RUNTIME" logs "$1" > "$2/container.log" 2>&1 || true
+}
+
+# Remove the (exited) container so it doesn't linger with injected secrets.
+container_remove() {
+  "$AP_RUNTIME" rm -f "$1" > /dev/null 2>&1 || true
+}

@@ -76,6 +76,11 @@ _reap_task() {
 
 ログ: \`$(state_get "$f" log_dir)\` を確認してください。対処後に \`aidd:run\` ラベルで再投入できます。"
   fi
+  local cid log_dir
+  cid=$(state_get "$f" container_id)
+  log_dir=$(state_get "$f" log_dir)
+  container_capture_logs "$cid" "$log_dir"
+  container_remove "$cid"
   rm -f "$f"
 }
 

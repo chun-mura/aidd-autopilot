@@ -56,8 +56,8 @@ EOF
 }
 
 @test "poll reaps crashed container as blocked" {
-  mkdir -p "$AP_HOME/state"
-  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"/l",started_at:'"$(date +%s)"'}' \
+  mkdir -p "$AP_HOME/state" "$BATS_TEST_TMPDIR/l"
+  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"'"$BATS_TEST_TMPDIR"'/l",started_at:'"$(date +%s)"'}' \
     > "$AP_HOME/state/o_r__9.json"
   cat > "$MOCK_BIN/gh" <<'EOF'
 #!/bin/bash
@@ -77,6 +77,8 @@ EOF
   [ "$status" -eq 0 ]
   grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
   [ ! -f "$AP_HOME/state/o_r__9.json" ]
+  grep -q "logs cid9" "$MOCK_LOG"
+  grep -q "rm -f cid9" "$MOCK_LOG"
 }
 
 @test "poll resumes needs-info issue with human reply" {
@@ -119,6 +121,7 @@ EOF
   [ "$status" -eq 0 ]
   [ -f "$AP_HOME/state/o_r__9.json" ]
   ! grep -q -- "--add-label" "$MOCK_LOG"
+  ! grep -q -- "rm -f" "$MOCK_LOG"
 }
 
 @test "poll survives gh failure during dispatch" {
