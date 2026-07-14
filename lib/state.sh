@@ -7,15 +7,23 @@ state_path() {
 }
 
 state_write() {
-  local repo="$1" num="$2" cid="$3" log_dir="$4"
+  local repo="$1" num="$2" cid="$3" log_dir="$4" path tmp
   # State files name repos, issue numbers, and container ids; keep them
   # out of reach of other local users.
   mkdir -p "$(state_dir)"
   chmod 700 "$(state_dir)"
-  jq -n --arg repo "$repo" --arg issue "$num" --arg cid "$cid" \
+  path=$(state_path "$repo" "$num")
+  # Write via temp + rename so a concurrent reader never sees a partial
+  # record and a failed write leaves nothing behind.
+  tmp="$path.tmp.$$"
+  if ! jq -n --arg repo "$repo" --arg issue "$num" --arg cid "$cid" \
         --arg log_dir "$log_dir" --argjson now "$(date +%s)" \
     '{repo: $repo, issue: $issue, container_id: $cid, log_dir: $log_dir, started_at: $now}' \
-    > "$(state_path "$repo" "$num")"
+    > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv "$tmp" "$path"
 }
 
 state_get() { jq -r ".$2" "$1"; }

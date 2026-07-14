@@ -34,6 +34,25 @@ setup() {
   [ "$perms" = "700" ]
 }
 
+@test "state_write leaves no state file behind when the JSON write fails" {
+  cat > "$MOCK_BIN/jq" <<'EOF'
+#!/bin/bash
+echo '{"partial":'
+exit 1
+EOF
+  chmod +x "$MOCK_BIN/jq"
+  run state_write "o/r" 5 "cid" "/l"
+  [ "$status" -ne 0 ]
+  [ ! -e "$(state_path "o/r" 5)" ]
+  [ -z "$(find "$(state_dir)" -type f 2>/dev/null)" ]
+}
+
+@test "state_write overwrites an existing record" {
+  state_write "o/r" 5 "cid-old" "/l"
+  state_write "o/r" 5 "cid-new" "/l"
+  [ "$(state_get "$(state_path "o/r" 5)" container_id)" = "cid-new" ]
+}
+
 @test "state_all lists state files" {
   state_write "o/r" 5 "c" "/l"
   state_write "o/r" 6 "c" "/l"
