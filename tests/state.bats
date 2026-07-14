@@ -28,6 +28,12 @@ setup() {
   state_deadline_exceeded "$f"
 }
 
+@test "state_write restricts the state dir to owner-only access" {
+  state_write "o/r" 5 "cid" "/l"
+  perms=$(stat -f %Lp "$AP_HOME/state" 2>/dev/null || stat -c %a "$AP_HOME/state")
+  [ "$perms" = "700" ]
+}
+
 @test "state_all lists state files" {
   state_write "o/r" 5 "c" "/l"
   state_write "o/r" 6 "c" "/l"

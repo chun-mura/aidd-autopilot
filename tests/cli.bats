@@ -42,6 +42,13 @@ EOF
   [ "$status" -ne 0 ]
 }
 
+@test "run restricts the logs dir to owner-only access" {
+  run "$REPO_ROOT/bin/aidd-autopilot" run o/r 5
+  [ "$status" -eq 0 ]
+  perms=$(stat -f %Lp "$AP_HOME/logs" 2>/dev/null || stat -c %a "$AP_HOME/logs")
+  [ "$perms" = "700" ]
+}
+
 @test "init-repo creates all labels" {
   run "$REPO_ROOT/bin/aidd-autopilot" init-repo o/r
   [ "$status" -eq 0 ]
