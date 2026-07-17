@@ -1,6 +1,46 @@
 # Container runtime abstraction. AP_RUNTIME is the runtime command (docker).
 # Swapping to a VM-based runtime later means replacing these three functions.
 
+# Egress restriction (AP_EGRESS=allowlist): the runner joins an --internal
+# network with no route out; its only egress is a squid sidecar connected
+# to both that network and the default bridge, which admits CONNECT/HTTP
+# solely to the domains below (plus config egress_allowlist). Non-proxy
+# traffic is blocked by the network itself, so the default is deny.
+# Defaults cover the pipeline's own needs (Anthropic API/auth, GitHub) and
+# the package registries the verify phase hits when target repos install
+# dependencies.
+AP_EGRESS_DEFAULT_DOMAINS="${AP_EGRESS_DEFAULT_DOMAINS:-api.anthropic.com console.anthropic.com claude.ai statsig.anthropic.com github.com api.github.com codeload.github.com objects.githubusercontent.com raw.githubusercontent.com registry.npmjs.org registry.yarnpkg.com pypi.org files.pythonhosted.org crates.io static.crates.io index.crates.io proxy.golang.org sum.golang.org repo.maven.apache.org rubygems.org}"
+
+AP_EGRESS_NET="aidd-autopilot-egress"
+AP_EGRESS_PROXY="aidd-autopilot-proxy"
+
+_egress_domains() {
+  printf '%s' "$AP_EGRESS_DEFAULT_DOMAINS${AP_EGRESS_EXTRA:+ $AP_EGRESS_EXTRA}"
+}
+
+# Make sure the internal network and a proxy with the current allowlist
+# exist before a runner starts. Recreates the proxy when the domain set
+# changed. Failures propagate: if the restriction cannot be set up, the
+# task must not start unrestricted.
+container_ensure_egress() {
+  [ "${AP_EGRESS:-}" = "allowlist" ] || return 0
+  "$AP_RUNTIME" network inspect "$AP_EGRESS_NET" > /dev/null 2>&1 \
+    || "$AP_RUNTIME" network create --internal "$AP_EGRESS_NET" > /dev/null
+  local domains current running
+  domains=$(_egress_domains)
+  current=$("$AP_RUNTIME" inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \
+    "$AP_EGRESS_PROXY" 2>/dev/null | sed -n 's/^AP_EGRESS_DOMAINS=//p')
+  running=$("$AP_RUNTIME" inspect -f '{{.State.Running}}' "$AP_EGRESS_PROXY" 2>/dev/null)
+  if [ "$current" = "$domains" ] && [ "$running" = "true" ]; then
+    return 0
+  fi
+  "$AP_RUNTIME" rm -f "$AP_EGRESS_PROXY" > /dev/null 2>&1 || true
+  "$AP_RUNTIME" run -d --name "$AP_EGRESS_PROXY" --restart unless-stopped \
+    --security-opt no-new-privileges \
+    -e "AP_EGRESS_DOMAINS=$domains" "$AP_PROXY_IMAGE" > /dev/null
+  "$AP_RUNTIME" network connect "$AP_EGRESS_NET" "$AP_EGRESS_PROXY"
+}
+
 # Build the shared `docker run` argument list into CONTAINER_RUN_ARGS and
 # export secrets under their target names so docker inherits them via a
 # value-less `-e NAME`, keeping tokens out of argv (visible via ps /
@@ -28,9 +68,19 @@ _container_build_run_args() {
     -e "$auth_var"
     -v "$log_dir:/work/artifacts"
   )
+  if [ "${AP_EGRESS:-}" = "allowlist" ]; then
+    local proxy_url="http://$AP_EGRESS_PROXY:3128"
+    CONTAINER_RUN_ARGS+=(
+      --network "$AP_EGRESS_NET"
+      -e "HTTP_PROXY=$proxy_url"  -e "http_proxy=$proxy_url"
+      -e "HTTPS_PROXY=$proxy_url" -e "https_proxy=$proxy_url"
+      -e "NO_PROXY=localhost,127.0.0.1" -e "no_proxy=localhost,127.0.0.1"
+    )
+  fi
 }
 
 container_start() {
+  container_ensure_egress
   _container_build_run_args "$1" "$2" "$3"
   "$AP_RUNTIME" run -d "${CONTAINER_RUN_ARGS[@]}" "$AP_IMAGE"
 }
@@ -38,6 +88,7 @@ container_start() {
 # Foreground variant for dry runs: same wiring, --rm, no detach.
 container_start_fg() {
   local AP_DRY_RUN=1
+  container_ensure_egress
   _container_build_run_args "$1" "$2" "$3"
   "$AP_RUNTIME" run --rm "${CONTAINER_RUN_ARGS[@]}" "$AP_IMAGE"
 }

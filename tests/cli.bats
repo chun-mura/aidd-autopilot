@@ -18,7 +18,10 @@ EOF
   cat > "$MOCK_BIN/docker" <<'EOF'
 #!/bin/bash
 echo "$*" >> "$MOCK_LOG"
-[ "$1" = "run" ] && echo "cid-run"
+case "$1" in
+  run) echo "cid-run" ;;
+  inspect) echo "true" ;;
+esac
 EOF
   chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
 }
@@ -38,7 +41,8 @@ EOF
   [ "$status" -ne 0 ]
   [ ! -f "$AP_HOME/state/o_r__5.json" ]
   grep -q -- "run --rm" "$MOCK_LOG"
-  run grep -q -- "run -d" "$MOCK_LOG"
+  # the egress proxy sidecar is the only legitimate detached run here
+  run bash -c 'grep -- "run -d" "$MOCK_LOG" | grep -v aidd-autopilot-proxy'
   [ "$status" -ne 0 ]
 }
 

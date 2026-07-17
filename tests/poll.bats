@@ -24,7 +24,10 @@ EOF
   cat > "$MOCK_BIN/docker" <<'EOF'
 #!/bin/bash
 echo "$*" >> "$MOCK_LOG"
-[ "$1" = "run" ] && echo "cid-12"
+case "$1" in
+  run) echo "cid-12" ;;
+  inspect) echo "true" ;;
+esac
 EOF
   chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
   run "$REPO_ROOT/bin/aidd-autopilot" poll
