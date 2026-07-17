@@ -45,7 +45,8 @@ triage→設計→実装→検証→PR作成まで自動で行う。マージ判
 - 詰まった場合 (`aidd:blocked`) は報告コメントとログ (`~/.aidd-autopilot/logs/`) を確認し、
   対処後に `aidd:run` を付け直す
 - 安全確認だけしたい場合: `bin/aidd-autopilot run <repo> <issue> --dry-run`
-- 状況確認: `bin/aidd-autopilot status`
+- 状況確認: `bin/aidd-autopilot status` (過去の実行履歴の集計も表示。
+  1タスク=1行の記録は `~/.aidd-autopilot/history.jsonl`)
 
 ## 設定項目 (config.json)
 

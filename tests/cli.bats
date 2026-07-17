@@ -49,6 +49,27 @@ EOF
   [ "$perms" = "700" ]
 }
 
+@test "status summarizes history when present" {
+  mkdir -p "$AP_HOME"
+  cat > "$AP_HOME/history.jsonl" <<'EOF'
+{"repo":"o/r","issue":"1","outcome":"done","total_usd":1.5,"duration_sec":600,"finished_at":1}
+{"repo":"o/r","issue":"2","outcome":"blocked","total_usd":0.5,"duration_sec":1800,"finished_at":2}
+EOF
+  run "$REPO_ROOT/bin/aidd-autopilot" status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2 runs"* ]]
+  [[ "$output" == *"done=1"* ]]
+  [[ "$output" == *"blocked=1"* ]]
+  [[ "$output" == *'total=$2'* ]]
+  [[ "$output" == *"avg=20m"* ]]
+}
+
+@test "status stays silent without history" {
+  run "$REPO_ROOT/bin/aidd-autopilot" status
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
 @test "init-repo creates all labels" {
   run "$REPO_ROOT/bin/aidd-autopilot" init-repo o/r
   [ "$status" -eq 0 ]
