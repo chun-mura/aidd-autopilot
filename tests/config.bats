@@ -41,6 +41,49 @@ EOF
   [ "$AP_PIDS_LIMIT" = "512" ]
 }
 
+@test "config_load defaults egress to allowlist with no extra domains" {
+  make_config "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$AP_EGRESS" = "allowlist" ]
+  [ "$AP_PROXY_IMAGE" = "aidd-autopilot-proxy:latest" ]
+  [ -z "$AP_EGRESS_EXTRA" ]
+}
+
+@test "config_load joins egress_allowlist into AP_EGRESS_EXTRA" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s",
+ "egress":"open","egress_allowlist":["internal.example.com","mirror.example.org"]}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$AP_EGRESS" = "open" ]
+  [ "$AP_EGRESS_EXTRA" = "internal.example.com mirror.example.org" ]
+}
+
+@test "config_load rejects unknown egress mode" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s","egress":"off"}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  run config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"egress"* ]]
+}
+
+@test "config_load rejects non-array egress_allowlist" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s","egress_allowlist":"internal.example.com"}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  run config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"egress_allowlist"* ]]
+}
+
 @test "config_load rejects missing github_token" {
   echo '{"repos":["o/r"],"anthropic_auth_mode":"oauth","anthropic_token":"x"}' > "$BATS_TEST_TMPDIR/config.json"
   chmod 600 "$BATS_TEST_TMPDIR/config.json"

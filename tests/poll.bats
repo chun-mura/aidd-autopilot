@@ -24,7 +24,10 @@ EOF
   cat > "$MOCK_BIN/docker" <<'EOF'
 #!/bin/bash
 echo "$*" >> "$MOCK_LOG"
-[ "$1" = "run" ] && echo "cid-12"
+case "$1" in
+  run) echo "cid-12" ;;
+  inspect) echo "true" ;;
+esac
 EOF
   chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
   run "$REPO_ROOT/bin/aidd-autopilot" poll
@@ -80,6 +83,40 @@ EOF
   [ ! -f "$AP_HOME/state/o_r__9.json" ]
   grep -q "logs cid9" "$MOCK_LOG"
   grep -q "rm -f cid9" "$MOCK_LOG"
+  [ "$(jq -r '.outcome' "$AP_HOME/history.jsonl")" = "crashed" ]
+}
+
+@test "poll reap records outcome, cost and duration for a finalized task" {
+  mkdir -p "$AP_HOME/state" "$BATS_TEST_TMPDIR/l"
+  echo "aidd:done" > "$BATS_TEST_TMPDIR/l/FINALIZED"
+  echo '{"total_usd": 1.5}' > "$BATS_TEST_TMPDIR/l/usage.json"
+  jq -n '{repo:"o/r",issue:"9",container_id:"cid9",log_dir:"'"$BATS_TEST_TMPDIR"'/l",started_at:'"$(( $(date +%s) - 120 ))"'}' \
+    > "$AP_HOME/state/o_r__9.json"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--json labels"*) echo "aidd:done" ;;
+esac
+EOF
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+[ "$1" = "inspect" ] && echo "false"
+EOF
+  chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
+  run "$REPO_ROOT/bin/aidd-autopilot" poll
+  [ "$status" -eq 0 ]
+  [ ! -f "$AP_HOME/state/o_r__9.json" ]
+  local rec
+  rec=$(cat "$AP_HOME/history.jsonl")
+  [ "$(jq -r '.repo' <<< "$rec")" = "o/r" ]
+  [ "$(jq -r '.issue' <<< "$rec")" = "9" ]
+  [ "$(jq -r '.outcome' <<< "$rec")" = "done" ]
+  [ "$(jq -r '.total_usd' <<< "$rec")" = "1.5" ]
+  [ "$(jq '.duration_sec >= 120' <<< "$rec")" = "true" ]
+  perms=$(stat -f %Lp "$AP_HOME/history.jsonl" 2>/dev/null || stat -c %a "$AP_HOME/history.jsonl")
+  [ "$perms" = "600" ]
 }
 
 @test "poll resumes needs-info issue with human reply" {
@@ -122,6 +159,7 @@ EOF
   run "$REPO_ROOT/bin/aidd-autopilot" poll
   [ "$status" -eq 0 ]
   [ -f "$AP_HOME/state/o_r__9.json" ]
+  [ ! -f "$AP_HOME/history.jsonl" ]
   [[ "$output" == *"keeping state"* ]]
   run grep -q -- "--add-label" "$MOCK_LOG"
   [ "$status" -ne 0 ]
@@ -276,4 +314,5 @@ EOF
   grep -q -- "--add-label aidd:blocked" "$MOCK_LOG"
   grep -q "issue comment 9" "$MOCK_LOG"
   [ ! -f "$AP_HOME/state/o_r__9.json" ]
+  [ "$(jq -r '.outcome' "$AP_HOME/history.jsonl")" = "timeout" ]
 }

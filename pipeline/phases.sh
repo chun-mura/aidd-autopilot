@@ -21,6 +21,10 @@ phase_design() {
 
   local i doc_path
   doc_path=$(jq -r '.doc_path' "$ART/design_doc.json")
+  # The agent reports the path; verify the doc actually exists so review
+  # sessions do not run against a file that was never written.
+  [ -n "$doc_path" ] && [ -f "$AP_WORKDIR/$doc_path" ] \
+    || { ap_log "design doc missing at doc_path: $doc_path"; return 1; }
   for i in 1 2 3; do
     rm -f "$ART/design_review.json"
     ap_claude "design-review-$i" "$AP_PIPE/prompts/design-review.md" 120

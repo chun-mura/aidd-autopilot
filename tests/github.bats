@@ -17,6 +17,39 @@ EOF
   chmod +x "$MOCK_BIN/gh"
 }
 
+# Install a gh mock that evaluates the --jq filter (last argument) with
+# real jq against a fixture, so tests exercise the actual filter strings.
+install_gh_jq_mock() {
+  echo "$1" > "$BATS_TEST_TMPDIR/issue.json"
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+jq -r "${@: -1}" "$BATS_TEST_TMPDIR/issue.json"
+EOF
+  chmod +x "$MOCK_BIN/gh"
+}
+
+@test "gh_question_rounds counts only question-marked comments" {
+  install_gh_jq_mock '{"comments":[
+    {"body":"q1 <!-- aidd-autopilot --> <!-- aidd-autopilot:question -->"},
+    {"body":"a human answer"},
+    {"body":"q2 <!-- aidd-autopilot --> <!-- aidd-autopilot:question -->"}]}'
+  [ "$(gh_question_rounds "o/r" 5)" = "2" ]
+}
+
+@test "gh_question_rounds returns 0 when there are no comments" {
+  install_gh_jq_mock '{"comments":[]}'
+  [ "$(gh_question_rounds "o/r" 5)" = "0" ]
+}
+
+@test "gh_issue_context returns title, body, and flattened comments" {
+  install_gh_jq_mock '{"title":"t","body":"b","comments":[
+    {"author":{"login":"alice"},"body":"hi","extra":"dropped"}]}'
+  gh_issue_context "o/r" 5 | jq -e '
+    .title == "t" and .body == "b"
+    and .comments == [{"author":"alice","body":"hi"}]' > /dev/null
+}
+
 @test "gh_transition removes current state label and adds new one" {
   install_gh_mock '
   "issue view 5 -R o/r --json labels --jq .labels[].name") printf "aidd:running\naidd:size-M\n" ;;
