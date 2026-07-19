@@ -18,7 +18,10 @@ install_claude_mock() {
 input=$(cat)
 if echo "$input" | grep -q "generation step"; then
   echo generate >> "$ART/calls"
-  echo '{"doc_path":"docs/design/x.md"}' > "$ART/design_doc.json"
+  if [ -z "${SKIP_DOC_FILE:-}" ]; then
+    mkdir -p docs/design && touch docs/design/x.md
+  fi
+  echo "{\"doc_path\":${DOC_PATH_OVERRIDE:-\"docs/design/x.md\"}}" > "$ART/design_doc.json"
 elif echo "$input" | grep -q "review step"; then
   n=$(( $(cat "$ART/review_count" 2>/dev/null || echo 0) + 1 ))
   echo "$n" > "$ART/review_count"
@@ -66,6 +69,23 @@ EOF
   jq -e '.reason' "$ART/design_result.json" > /dev/null
   [ "$(grep -c review "$ART/calls")" = "3" ]
   [ "$(grep -c fix "$ART/calls")" = "2" ]
+}
+
+@test "phase_design fails when doc_path points to a missing file" {
+  install_claude_mock
+  export SKIP_DOC_FILE=1
+  export CRITICAL_UNTIL=0
+  run phase_design
+  [ "$status" -ne 0 ]
+  grep -q "doc_path" "$ART/driver.log"
+}
+
+@test "phase_design fails when doc_path is empty" {
+  install_claude_mock
+  export DOC_PATH_OVERRIDE='""'
+  export CRITICAL_UNTIL=0
+  run phase_design
+  [ "$status" -ne 0 ]
 }
 
 @test "phase_design fails when the review artifact is malformed" {

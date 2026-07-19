@@ -18,7 +18,10 @@ EOF
   cat > "$MOCK_BIN/docker" <<'EOF'
 #!/bin/bash
 echo "$*" >> "$MOCK_LOG"
-[ "$1" = "run" ] && echo "cid-run"
+case "$1" in
+  run) echo "cid-run" ;;
+  inspect) echo "true" ;;
+esac
 EOF
   chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"
 }
@@ -38,8 +41,37 @@ EOF
   [ "$status" -ne 0 ]
   [ ! -f "$AP_HOME/state/o_r__5.json" ]
   grep -q -- "run --rm" "$MOCK_LOG"
-  run grep -q -- "run -d" "$MOCK_LOG"
+  # the egress proxy sidecar is the only legitimate detached run here
+  run bash -c 'grep -- "run -d" "$MOCK_LOG" | grep -v aidd-autopilot-proxy'
   [ "$status" -ne 0 ]
+}
+
+@test "run restricts the logs dir to owner-only access" {
+  run "$REPO_ROOT/bin/aidd-autopilot" run o/r 5
+  [ "$status" -eq 0 ]
+  perms=$(stat -f %Lp "$AP_HOME/logs" 2>/dev/null || stat -c %a "$AP_HOME/logs")
+  [ "$perms" = "700" ]
+}
+
+@test "status summarizes history when present" {
+  mkdir -p "$AP_HOME"
+  cat > "$AP_HOME/history.jsonl" <<'EOF'
+{"repo":"o/r","issue":"1","outcome":"done","total_usd":1.5,"duration_sec":600,"finished_at":1}
+{"repo":"o/r","issue":"2","outcome":"blocked","total_usd":0.5,"duration_sec":1800,"finished_at":2}
+EOF
+  run "$REPO_ROOT/bin/aidd-autopilot" status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2 runs"* ]]
+  [[ "$output" == *"done=1"* ]]
+  [[ "$output" == *"blocked=1"* ]]
+  [[ "$output" == *'total=$2'* ]]
+  [[ "$output" == *"avg=20m"* ]]
+}
+
+@test "status stays silent without history" {
+  run "$REPO_ROOT/bin/aidd-autopilot" status
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
 }
 
 @test "init-repo creates all labels" {

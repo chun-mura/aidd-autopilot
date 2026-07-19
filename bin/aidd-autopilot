@@ -23,7 +23,10 @@ cmd_run() {
   local ts log_dir
   ts=$(date +%Y%m%d-%H%M%S)
   log_dir="$AP_HOME/logs/$(echo "$repo" | tr '/' '_')/${num}-${ts}"
+  # Agent output can leak fragments of tokens or private code; the logs
+  # root at 700 blocks traversal by other local users.
   mkdir -p "$log_dir"
+  chmod 700 "$AP_HOME/logs"
   export GH_TOKEN="$AP_GH_TOKEN"
   if [ "$dry" = "--dry-run" ]; then
     container_start_fg "$repo" "$num" "$log_dir"
@@ -56,10 +59,11 @@ cmd_status() {
       "$(date -r "$(state_get "$f" started_at)" '+%H:%M:%S' 2>/dev/null || true)" \
       "$(state_get "$f" log_dir)"
   done
+  history_summary
 }
 
 _reap_task() {
-  local f="$1" reason="$2" repo num
+  local f="$1" reason="$2" fallback_outcome="${3:-crashed}" repo num
   repo=$(state_get "$f" repo)
   num=$(state_get "$f" issue)
   # If the label query itself fails (network/token), keep the state file so
@@ -79,6 +83,7 @@ _reap_task() {
   log_dir=$(state_get "$f" log_dir)
   container_capture_logs "$cid" "$log_dir"
   container_remove "$cid"
+  history_append "$repo" "$num" "$log_dir" "$(state_get "$f" started_at)" "$fallback_outcome"
   rm -f "$f"
 }
 
@@ -149,7 +154,7 @@ cmd_poll() {
     if container_running "$cid"; then
       if state_deadline_exceeded "$f"; then
         container_kill "$cid"
-        _reap_task "$f" "実行時間の上限 (${AP_MAX_WALL_MIN}分) を超えたため停止しました。"
+        _reap_task "$f" "実行時間の上限 (${AP_MAX_WALL_MIN}分) を超えたため停止しました。" timeout
       fi
     else
       _reap_task "$f" "コンテナが終端遷移せずに終了しました (クラッシュまたは認証エラーの可能性)。"

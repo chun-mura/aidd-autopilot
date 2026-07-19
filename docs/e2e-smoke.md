@@ -32,6 +32,22 @@ fixture リポジトリを使い、3経路 (done / needs-info / blocked) を実�
 3. 確認: 検証リトライの後 `aidd:blocked` になり、WIP ブランチと
    報告コメント (何に詰まったか) が残ること
 
+## シナリオ 4: egress allowlist が実際に機能するか (squid 実結合)
+
+bats は mock docker で config/container の配線のみ検証しており、生成した
+squid.conf が実際に CONNECT を許可/拒否するかは未検証。`scripts/build-image.sh`
+でイメージをビルドした環境で以下を確認する。
+
+1. シナリオ1などで通常タスクを1件実行し、`aidd:done` まで到達すること
+   (許可ドメイン: Anthropic API・GitHub・npm への疎通が塞がれていないことの確認)
+2. 実行中のコンテナ内 (または同ネットワークの適当なコンテナ) から
+   `curl -x http://aidd-autopilot-proxy:3128 https://example.com` を叩き、
+   squid が 403 (Forbidden) を返すこと (許可外ドメインが遮断される確認)
+3. `docker logs aidd-autopilot-proxy` に許可/拒否のアクセスログが出ていること
+4. `config.json` に `"egress_allowlist": ["example.com"]` を追加して
+   `aidd-autopilot run` を再実行し、同じ `curl` が通ること
+   (プロキシが新しい allowlist で再作成されることの確認)
+
 ## 各シナリオ共通の確認
 
 - `usage.json` にコストが記録されている
