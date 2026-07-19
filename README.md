@@ -45,7 +45,8 @@ triage→設計→実装→検証→PR作成まで自動で行う。マージ判
 - 詰まった場合 (`aidd:blocked`) は報告コメントとログ (`~/.aidd-autopilot/logs/`) を確認し、
   対処後に `aidd:run` を付け直す
 - 安全確認だけしたい場合: `bin/aidd-autopilot run <repo> <issue> --dry-run`
-- 状況確認: `bin/aidd-autopilot status`
+- 状況確認: `bin/aidd-autopilot status` (過去の実行履歴の集計も表示。
+  1タスク=1行の記録は `~/.aidd-autopilot/history.jsonl`)
 
 ## 設定項目 (config.json)
 
@@ -61,3 +62,18 @@ triage→設計→実装→検証→PR作成まで自動で行う。マージ判
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | container_memory | 4g | コンテナのメモリ上限 (docker `--memory`) |
 | container_pids_limit | 512 | コンテナのプロセス数上限 (docker `--pids-limit`) |
+| egress | allowlist | `allowlist`: 許可ドメイン以外への外部通信を遮断 / `open`: 制限なし |
+| egress_allowlist | [] | 許可ドメインの追加分 (サブドメインも許可される)。社内APIや追加レジストリ用 |
+| proxy_image | aidd-autopilot-proxy:latest | Egress プロキシのイメージ |
+
+## Egress 制限
+
+デフォルト (`egress: "allowlist"`) では、runner コンテナは外部への経路を持たない
+internal ネットワークに置かれ、squid サイドカー経由でのみ通信できる。
+許可されるのは Anthropic API・GitHub・主要パッケージレジストリ
+(npm / PyPI / crates.io / Go / Maven / RubyGems) のみで、それ以外は
+プロンプトインジェクション等による持ち出し対策として遮断される
+(拒否ログはプロキシコンテナ `aidd-autopilot-proxy` の docker logs で確認可能)。
+
+対象リポジトリが他のドメインへ通信する場合 (社内API、その他のレジストリ等) は
+`egress_allowlist` に追加するか、`egress: "open"` で制限を無効化する。
