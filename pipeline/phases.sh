@@ -11,10 +11,40 @@ phase_triage() {
          and (.summary | type) == "string"' "$ART/triage.json" > /dev/null \
     || { ap_log "triage.json failed schema validation"; return 1; }
 }
+# Design runs as generate -> (review -> fix)* with the retry cap enforced
+# here, not in the prompt: at most 3 reviews (initial + 2 re-reviews) and
+# 2 fix sessions. The driver, not the agent, writes design_result.json.
 phase_design() {
-  ap_claude design "$AP_PIPE/prompts/design.md" 120
-  jq -e '.status == "approved"' "$ART/design_result.json" > /dev/null \
-    || { ap_log "design was not approved: $(jq -r '.reason // "no reason"' "$ART/design_result.json")"; return 1; }
+  ap_claude design-generate "$AP_PIPE/prompts/design-generate.md" 120
+  jq -e '(.doc_path | type) == "string"' "$ART/design_doc.json" > /dev/null 2>&1 \
+    || { ap_log "design_doc.json failed schema validation"; return 1; }
+
+  local i doc_path
+  doc_path=$(jq -r '.doc_path' "$ART/design_doc.json")
+  # The agent reports the path; verify the doc actually exists so review
+  # sessions do not run against a file that was never written.
+  [ -n "$doc_path" ] && [ -f "$AP_WORKDIR/$doc_path" ] \
+    || { ap_log "design doc missing at doc_path: $doc_path"; return 1; }
+  for i in 1 2 3; do
+    rm -f "$ART/design_review.json"
+    ap_claude "design-review-$i" "$AP_PIPE/prompts/design-review.md" 120
+    jq -e '(.critical | type) == "boolean"' "$ART/design_review.json" > /dev/null 2>&1 \
+      || { ap_log "design_review.json failed schema validation"; return 1; }
+    cp "$ART/design_review.json" "$ART/design_review_$i.json"
+    if [ "$(jq -r '.critical' "$ART/design_review.json")" = "false" ]; then
+      jq -n --arg p "$doc_path" '{status: "approved", doc_path: $p}' \
+        > "$ART/design_result.json"
+      return 0
+    fi
+    if [ "$i" -lt 3 ]; then
+      ap_claude "design-fix-$i" "$AP_PIPE/prompts/design-fix.md" 120
+    fi
+  done
+  jq -n --arg p "$doc_path" \
+    '{status: "rejected", doc_path: $p,
+      reason: "設計レビューの重大指摘が2回の修正後も解消しませんでした"}' \
+    > "$ART/design_result.json"
+  return 1
 }
 phase_implement() {
   ap_claude implement "$AP_PIPE/prompts/implement.md" 200
