@@ -44,6 +44,8 @@ triage→設計→実装→検証→PR作成まで自動で行う。マージ判
 - エージェントが質問した場合 (`aidd:needs-info`) はリポジトリメンバーがコメントで回答すると自動再開
 - 詰まった場合 (`aidd:blocked`) は報告コメントとログ (`~/.aidd-autopilot/logs/`) を確認し、
   対処後に `aidd:run` を付け直す
+- Claude のレート上限だけはセッション内で自動再試行する (1回・既定60秒待機)。
+  認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
 - 安全確認だけしたい場合: `bin/aidd-autopilot run <repo> <issue> --dry-run`
 - 状況確認: `bin/aidd-autopilot status` (過去の実行履歴の集計も表示。
   1タスク=1行の記録は `~/.aidd-autopilot/history.jsonl`)
