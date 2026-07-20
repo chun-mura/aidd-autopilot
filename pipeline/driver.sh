@@ -19,6 +19,10 @@ finalize_blocked_on_error() {
   local reason="パイプラインが異常終了しました (exit $code)。"
   if [ "$code" -eq 42 ]; then
     reason="トークン予算 (\$$AP_MAX_USD) を超過したため停止しました。"
+  elif [ "$code" -eq 43 ]; then
+    reason="レート上限のため再試行 (1回) しましたが復旧しませんでした。時間を置いて \`aidd:run\` で再投入してください。"
+  elif [ "$code" -eq 44 ]; then
+    reason="Anthropic 認証エラーのため停止しました (自動再試行はしていません)。\`~/.aidd-autopilot/config.json\` の anthropic_token / anthropic_auth_mode を確認してください。"
   elif [ "$(jq -r '.status' "$ART/design_result.json" 2>/dev/null)" = "rejected" ]; then
     reason="設計レビューで却下されました: $(jq -r '.reason // "詳細不明"' "$ART/design_result.json")"
   fi

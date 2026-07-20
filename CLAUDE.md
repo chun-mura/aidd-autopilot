@@ -91,6 +91,11 @@ Key mechanics worth knowing before touching `driver.sh` or `phases.sh`:
   moment cumulative cost exceeds `AP_MAX_USD` — `driver.sh`'s `ERR` trap
   (`finalize_blocked_on_error`) specifically checks for that code to produce a "budget exceeded"
   message instead of a generic crash message.
+- `ap_claude` also classifies Claude failures from stdout JSON + stderr (`ap_classify_claude_failure`):
+  **rate limit** → sleep `AP_RATE_LIMIT_SLEEP_SEC` (default 60) and retry once, then exit `43` if
+  still limited; **auth** → exit `44` with no retry; anything else → original non-zero exit, no
+  retry. Do not add a watcher-level task re-dispatch for generic `blocked` — that would re-run
+  injection-suspect work. The trap maps 43/44 to distinct Issue comments.
 - `phase_design` enforces its own retry cap (generate → review → fix, up to 3 reviews / 2 fixes)
   in shell, not in the prompt — the agent cannot loop indefinitely, and the driver (not the
   agent) is the one that writes the authoritative `design_result.json`.

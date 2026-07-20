@@ -123,6 +123,48 @@ EOF
   grep -q "トークン予算" "$BATS_TEST_TMPDIR/body.txt"
 }
 
+@test "rate limit exit 43 reports the rate-limit message" {
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--json labels"*) echo "aidd:running" ;;
+  "issue comment"*) cat > "$BATS_TEST_TMPDIR/body.txt" ;;
+esac
+EOF
+  chmod +x "$MOCK_BIN/gh"
+  cat > "$BATS_TEST_TMPDIR/phases.sh" <<'EOF'
+phase_triage() { echo '{"ambiguous":false,"questions":[],"size":"S","summary":"s"}' > "$ART/triage.json"; }
+phase_implement() { return 43; }
+EOF
+  export AP_PHASES_OVERRIDE="$BATS_TEST_TMPDIR/phases.sh"
+  run_driver
+  [ "$status" -eq 43 ]
+  [ "$(cat "$ART/FINALIZED")" = "aidd:blocked" ]
+  grep -q "レート上限" "$BATS_TEST_TMPDIR/body.txt"
+}
+
+@test "auth exit 44 reports the auth message" {
+  cat > "$MOCK_BIN/gh" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"--json labels"*) echo "aidd:running" ;;
+  "issue comment"*) cat > "$BATS_TEST_TMPDIR/body.txt" ;;
+esac
+EOF
+  chmod +x "$MOCK_BIN/gh"
+  cat > "$BATS_TEST_TMPDIR/phases.sh" <<'EOF'
+phase_triage() { echo '{"ambiguous":false,"questions":[],"size":"S","summary":"s"}' > "$ART/triage.json"; }
+phase_implement() { return 44; }
+EOF
+  export AP_PHASES_OVERRIDE="$BATS_TEST_TMPDIR/phases.sh"
+  run_driver
+  [ "$status" -eq 44 ]
+  [ "$(cat "$ART/FINALIZED")" = "aidd:blocked" ]
+  grep -q "認証エラー" "$BATS_TEST_TMPDIR/body.txt"
+}
+
 @test "claude nonzero exit finalizes blocked through the real phases" {
   cat > "$MOCK_BIN/claude" <<'EOF'
 #!/bin/bash
