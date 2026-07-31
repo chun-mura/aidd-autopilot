@@ -155,6 +155,26 @@ describe("Controller", () => {
     expect(ports.runner.launches).toBe(1);
   });
 
+  it.each([
+    ["omits", {}],
+    ["contains non-JSON", { questions: "not json" }],
+    ["contains an empty array", { questions: "[]" }],
+  ])("blocks a needs_info result that %s questions", async (_description, artifacts) => {
+    const ports = makePorts({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "needs_info",
+      finished_at: "2026-07-31T00:00:00.000Z",
+      artifacts,
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
+    expect(ports.issue.questions).toEqual([]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+
   it("does not start or notify a run when GitHub fails before markRunning", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
       issue: { fetchContextError: new Error("GitHub timeout") },

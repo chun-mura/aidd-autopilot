@@ -148,7 +148,14 @@ export class Controller {
     }
 
     if (result.status === "needs_info") {
-      await this.dependencies.issue.markNeedsInfo(task, parseQuestions(requiredArtifact(result, "questions")));
+      let questions: string[];
+      try {
+        questions = parseQuestions(requiredArtifact(result, "questions"));
+      } catch (error: unknown) {
+        await this.blockCollecting(task, record, errorMessage("Invalid run result", error));
+        return;
+      }
+      await this.dependencies.issue.markNeedsInfo(task, questions);
       await this.dependencies.store.save(transition(record, {
         type: "result_received",
         status: "needs_info",
@@ -195,7 +202,7 @@ function requiredArtifact(result: RunResult, name: string): string {
 
 function parseQuestions(value: string): string[] {
   const questions: unknown = JSON.parse(value);
-  if (!Array.isArray(questions) || !questions.every((question) => typeof question === "string" && question.length > 0)) {
+  if (!Array.isArray(questions) || questions.length === 0 || !questions.every((question) => typeof question === "string" && question.length > 0)) {
     throw new Error("Invalid result artifact: questions");
   }
   return questions;
