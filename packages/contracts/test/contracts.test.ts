@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { validateRunRequest, validateRunResult } from "../src/index.js";
+import { validateRunEvent, validateRunRequest, validateRunResult } from "../src/index.js";
 
 describe("artifact contracts", () => {
   it("accepts a version 1 request", () => {
@@ -16,5 +16,24 @@ describe("artifact contracts", () => {
 
   it("rejects an unknown result status", () => {
     expect(validateRunResult({ schema_version: 1, run_id: "run-1", status: "done" }).ok).toBe(false);
+  });
+
+  it("rejects an invalid result completion timestamp", () => {
+    expect(validateRunResult({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "succeeded",
+      finished_at: "not-a-date",
+      artifacts: {},
+    }).ok).toBe(false);
+  });
+
+  it("rejects an invalid event timestamp", () => {
+    expect(validateRunEvent({
+      schema_version: 1,
+      run_id: "run-1",
+      type: "phase_started",
+      occurred_at: "not-a-date",
+    }).ok).toBe(false);
   });
 });
