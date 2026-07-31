@@ -58,7 +58,7 @@ controller は workflow の内部順序や Claude Code のコマンドを知ら�
 
 ### Runner
 
-runner は `RunRequest` を検証し、指定された workflow を隔離環境で実行して artifact と `RunResult` を原子的に確定する。runner は GitHub Issue のラベル・コメントを変更しない。PR 作成が必要な場合も、作成結果を `RunResult` に記録するだけで、完了通知と状態遷移は controller が行う。
+runner は `RunRequest` を検証し、指定された workflow を隔離環境で実行して artifact と `RunResult` を原子的に確定する。runner は GitHub Issue のラベル・コメントを変更せず、PR も作成しない。runner は push 済みブランチと PR の title / body を `RunResult` に記録し、controller が PR 作成、完了通知、状態遷移を行う。
 
 ### Workflow pack
 
@@ -95,7 +95,7 @@ runner は `RunRequest` 以外の Issue 状態を参照しない。
 
 `RunResult` の status は `succeeded`、`needs_info`、`blocked`、`failed` のいずれかである。結果には次を含める。
 
-- PR URL、ブランチ、コミット SHA などの生成物参照
+- push 済みブランチ、コミット SHA、PR の title / body などの生成物参照
 - 構造化された質問または失敗理由
 - フェーズごとの検証結果、レビュー処置、コスト、終了時刻
 - artifact 完全性を確認する manifest
@@ -150,7 +150,7 @@ GitHub adapter と launchd adapter は core の初期 adapter として開始し
 - runner image は aidd / superpowers のソースを固定コミットで取り込み、ビルド時に任意の marketplace HEAD を取得しない。
 - egress allowlist、最小権限 token、main への直 push 禁止、人間によるマージ判断を維持する。
 - `RunRequest`、`RunResult`、`RunEvent` の schema 違反は安全上の失敗として扱う。
-- runner が外部に書き込める対象は、作業ブランチ、artifact、PR 作成に必要な最小 API に限定する。
+- runner が外部に書き込める対象は、作業ブランチと artifact に限定する。Issue の状態変更と PR 作成は controller の最小権限 token だけが行う。
 
 ## テストと移行完了条件
 
