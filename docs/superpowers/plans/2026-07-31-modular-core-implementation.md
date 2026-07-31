@@ -136,7 +136,7 @@ git commit -m "feat: add versioned autopilot artifact contracts"
 - Create: `packages/core/test/file-run-store.test.ts`
 
 **Interfaces:**
-- Consumes `RunRequest`, `RunResult`, and validators from `@aidd-autopilot/contracts`.
+- Consumes the `RunRequest` and `RunResult` types from `@aidd-autopilot/contracts`.
 - Produces `RunState`, `RunRecord`, `RunStore`, `transition(record, event, now)`, and `FileRunStore`.
 - `RunState` is exactly `queued | starting | running | retry_wait | collecting | succeeded | needs_info | blocked | failed`.
 
@@ -214,6 +214,7 @@ export interface RunnerLauncher { launch(requestPath: string): Promise<LaunchedR
 ```
 
 - Produces `Controller.tick()` and `Controller.reconcile(runId)`.
+- `Controller.reconcile(runId)` validates the untrusted `unknown` value returned by `RunnerLauncher.collect()` with `validateRunResult` before it performs any external action.
 
 - [ ] **Step 1: Write controller behavior tests with in-memory ports**
 
