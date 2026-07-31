@@ -1,0 +1,10 @@
+{
+  "name": "@aidd-autopilot/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@aidd-autopilot/contracts": "0.1.0"
+  }
+}
