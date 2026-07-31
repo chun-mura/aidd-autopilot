@@ -1,0 +1,22 @@
+{
+  "name": "aidd-autopilot",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json",
+    "test": "vitest --workspace vitest.workspace.ts",
+    "test:e2e": "vitest --workspace vitest.workspace.ts --project e2e"
+  },
+  "devDependencies": {
+    "ajv": "^8.17.1",
+    "json-schema-to-ts": "^3.1.1",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.9"
+  }
+}
