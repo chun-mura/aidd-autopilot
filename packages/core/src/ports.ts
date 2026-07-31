@@ -1,0 +1,46 @@
+import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+
+export interface TaskRef {
+  provider: string;
+  repository: string;
+  issue_number: number;
+  display_name?: string;
+}
+
+export interface IssueContext {
+  title: string;
+  body: string;
+  comments: Array<{ author: string; body: string }>;
+}
+
+export interface PullRequestInput {
+  branch: string;
+  title: string;
+  body: string;
+  idempotency_key: string;
+}
+
+export interface IssueSource {
+  listQueued(): Promise<TaskRef[]>;
+  fetchContext(task: TaskRef): Promise<IssueContext>;
+  markRunning(task: TaskRef): Promise<void>;
+  markNeedsInfo(task: TaskRef, questions: string[]): Promise<void>;
+  markBlocked(task: TaskRef, message: string): Promise<void>;
+  publishPullRequest(task: TaskRef, input: PullRequestInput): Promise<string>;
+  markDone(task: TaskRef, pullRequestUrl: string): Promise<void>;
+}
+
+export interface LaunchedRun {
+  run_id: string;
+}
+
+export interface RunnerLauncher {
+  launch(requestPath: string): Promise<LaunchedRun>;
+  collect(run: LaunchedRun): Promise<unknown>;
+}
+
+export interface RunArtifacts {
+  writeRequest(request: RunRequest): Promise<string>;
+  readResult(runId: string): Promise<unknown>;
+  writeResult(result: RunResult): Promise<void>;
+}
