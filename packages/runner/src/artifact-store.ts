@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
+  lstat,
   mkdir,
   open,
-  readFile,
   readdir,
+  realpath,
   rename,
   rmdir,
   rm,
-  stat,
 } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import {
@@ -22,87 +22,162 @@ export interface ArtifactManifest {
   artifacts: Record<string, string>;
 }
 
-export class ArtifactStore {
-  private finalized = false;
+export interface ArtifactEventWriter {
+  appendEvent(event: unknown): Promise<void>;
+}
 
-  constructor(readonly artifactDirectory: string) {}
+interface RootIdentity {
+  canonicalPath: string;
+  device: number;
+  inode: number;
+}
+
+interface RunnerArtifactSession {
+  eventWriter: ArtifactEventWriter;
+  finalize(result: RunResult): Promise<ArtifactManifest>;
+}
+
+/** Public workflow-facing capability. Result finalization is deliberately absent. */
+export class ArtifactStore implements ArtifactEventWriter {
+  readonly #coordinator: ArtifactCoordinator;
+
+  constructor(readonly artifactDirectory: string) {
+    this.#coordinator = new ArtifactCoordinator(artifactDirectory);
+  }
+
+  appendEvent(event: unknown): Promise<void> {
+    return this.#coordinator.appendEvent(event);
+  }
+}
+
+/** Internal factory used by Runner; it is intentionally not re-exported by the package. */
+export async function createRunnerArtifactSession(artifactDirectory: string): Promise<RunnerArtifactSession> {
+  const coordinator = new ArtifactCoordinator(artifactDirectory);
+  await coordinator.assertOpen();
+  return {
+    eventWriter: Object.freeze({
+      appendEvent: (event: unknown) => coordinator.appendEvent(event),
+    }),
+    finalize: (result: RunResult) => coordinator.finalize(result),
+  };
+}
+
+class ArtifactCoordinator {
+  private finalized = false;
+  private rootIdentityPromise: Promise<RootIdentity> | undefined;
+  private operationTail: Promise<void> = Promise.resolve();
+
+  constructor(private readonly declaredRoot: string) {}
 
   async assertOpen(): Promise<void> {
-    if (this.finalized || await pathExists(this.path("result.json"))) {
+    const root = await this.verifiedRoot();
+    if (this.finalized || await pathExists(join(root, "result.json"))) {
       throw new Error("Run result is already finalized");
     }
-    if (await pathExists(this.path(".result.lock"))) {
+    if (await pathExists(join(root, ".result.lock"))) {
       throw new Error("Run result is already being finalized");
     }
   }
 
   async appendEvent(event: unknown): Promise<void> {
-    await this.assertOpen();
-
     const validated = validateRunEvent(event);
     if (!validated.ok) {
       throw new Error(`Invalid run event: ${validated.errors.join("; ")}`);
     }
 
-    await mkdir(this.artifactDirectory, { recursive: true });
-    const flags = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW;
-    const file = await open(this.path("events.ndjson"), flags, 0o600);
-    try {
-      await file.writeFile(`${JSON.stringify(validated.value)}\n`, "utf8");
-      await file.sync();
-    } finally {
-      await file.close();
-    }
+    await this.serialize(async () => {
+      if (this.finalized) throw new Error("Run result is already finalized");
+      const root = await this.acquireLock();
+      try {
+        if (await pathExists(join(root, "result.json"))) {
+          throw new Error("Run result is already finalized");
+        }
+
+        const flags = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW;
+        const file = await open(join(root, "events.ndjson"), flags, 0o600);
+        try {
+          await file.writeFile(`${JSON.stringify(validated.value)}\n`, "utf8");
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+      } finally {
+        await this.releaseLock(root);
+      }
+    });
   }
 
-  async writeManifest(): Promise<ArtifactManifest> {
-    await mkdir(this.artifactDirectory, { recursive: true });
-    const artifactPaths = await this.listArtifactPaths();
-    const artifacts: Record<string, string> = {};
-
-    for (const path of artifactPaths) {
-      const relativePath = relative(this.artifactDirectory, path).split(sep).join("/");
-      artifacts[relativePath] = createHash("sha256").update(await readFile(path)).digest("hex");
-    }
-
-    const manifest: ArtifactManifest = { schema_version: 1, artifacts };
-    await this.atomicWrite("manifest.json", manifest, false);
-    return manifest;
-  }
-
-  async writeResult(result: RunResult): Promise<void> {
-    if (this.finalized) throw new Error("Run result is already finalized");
-
+  async finalize(result: RunResult): Promise<ArtifactManifest> {
     const validated = validateRunResult(result);
     if (!validated.ok) {
       throw new Error(`Invalid run result: ${validated.errors.join("; ")}`);
     }
 
-    await mkdir(this.artifactDirectory, { recursive: true });
-    const lockPath = this.path(".result.lock");
+    return this.serialize(async () => {
+      if (this.finalized) throw new Error("Run result is already finalized");
+      const root = await this.acquireLock();
+      try {
+        if (await pathExists(join(root, "result.json"))) {
+          throw new Error("Run result already exists");
+        }
+
+        const manifest = await this.buildManifest(root);
+        await this.atomicWrite(root, "manifest.json", manifest, false);
+        await this.atomicWrite(root, "result.json", validated.value, true);
+        this.finalized = true;
+        return manifest;
+      } finally {
+        await this.releaseLock(root);
+      }
+    });
+  }
+
+  private async acquireLock(): Promise<string> {
+    const root = await this.verifiedRoot();
     try {
-      await mkdir(lockPath);
+      await mkdir(join(root, ".result.lock"));
     } catch (error: unknown) {
       if (isExistingFile(error)) throw new Error("Run result is already being finalized");
       throw error;
     }
-
     try {
-      if (await pathExists(this.path("result.json"))) {
-        throw new Error("Run result already exists");
-      }
-
-      await this.atomicWrite("result.json", validated.value, true);
-      this.finalized = true;
-    } finally {
-      await rmdir(lockPath);
+      await this.verifiedRoot();
+      return root;
+    } catch (error) {
+      await rmdir(join(root, ".result.lock"));
+      throw error;
     }
   }
 
-  private async atomicWrite(fileName: string, value: unknown, refuseExisting: boolean): Promise<void> {
-    const targetPath = this.path(fileName);
-    const temporaryPath = this.path(`.${fileName}.${randomUUID()}.tmp`);
-    await mkdir(this.artifactDirectory, { recursive: true });
+  private async releaseLock(root: string): Promise<void> {
+    await rmdir(join(root, ".result.lock"));
+  }
+
+  private async buildManifest(root: string): Promise<ArtifactManifest> {
+    const artifactPaths = await this.listArtifactPaths(root);
+    const artifacts: Record<string, string> = {};
+
+    for (const path of artifactPaths) {
+      const relativePath = relative(root, path).split(sep).join("/");
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        artifacts[relativePath] = createHash("sha256").update(await file.readFile()).digest("hex");
+      } finally {
+        await file.close();
+      }
+    }
+
+    return { schema_version: 1, artifacts };
+  }
+
+  private async atomicWrite(
+    root: string,
+    fileName: string,
+    value: unknown,
+    refuseExisting: boolean,
+  ): Promise<void> {
+    const targetPath = join(root, fileName);
+    const temporaryPath = join(root, `.${fileName}.${randomUUID()}.tmp`);
 
     try {
       const file = await open(temporaryPath, "wx", 0o600);
@@ -117,42 +192,77 @@ export class ArtifactStore {
         throw new Error("Run result already exists");
       }
       await rename(temporaryPath, targetPath);
-      await this.syncDirectory();
+      await this.syncDirectory(root);
     } catch (error) {
       await rm(temporaryPath, { force: true });
       throw error;
     }
   }
 
-  private async listArtifactPaths(): Promise<string[]> {
+  private async listArtifactPaths(root: string): Promise<string[]> {
     const paths: string[] = [];
-    await this.collectArtifactPaths(this.artifactDirectory, paths);
+    await this.collectArtifactPaths(root, root, paths);
     return paths.sort();
   }
 
-  private async collectArtifactPaths(directory: string, paths: string[]): Promise<void> {
+  private async collectArtifactPaths(root: string, directory: string, paths: string[]): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
-        await this.collectArtifactPaths(path, paths);
-      } else if (entry.isFile() && this.shouldInclude(path)) {
+        if (entry.name !== ".result.lock") await this.collectArtifactPaths(root, path, paths);
+      } else if (entry.isFile() && this.shouldInclude(root, path)) {
         paths.push(path);
       }
     }
   }
 
-  private shouldInclude(path: string): boolean {
-    const relativePath = relative(this.artifactDirectory, path).split(sep).join("/");
+  private shouldInclude(root: string, path: string): boolean {
+    const relativePath = relative(root, path).split(sep).join("/");
     if (relativePath === "manifest.json" || relativePath === "result.json") return false;
     return !relativePath.startsWith(".manifest.json.") && !relativePath.startsWith(".result.json.");
   }
 
-  private path(fileName: string): string {
-    return join(this.artifactDirectory, fileName);
+  private async verifiedRoot(): Promise<string> {
+    const identity = await this.rootIdentity();
+    const declared = await lstat(this.declaredRoot);
+    if (declared.isSymbolicLink()) throw new Error("Artifact root must not be a symbolic link");
+    if (!declared.isDirectory()) throw new Error("Artifact root must be a directory");
+    if (await realpath(this.declaredRoot) !== identity.canonicalPath) {
+      throw new Error("Artifact root changed during execution");
+    }
+    const current = await lstat(identity.canonicalPath);
+    if (
+      current.isSymbolicLink()
+      || !current.isDirectory()
+      || current.dev !== identity.device
+      || current.ino !== identity.inode
+    ) {
+      throw new Error("Artifact root changed during execution");
+    }
+    return identity.canonicalPath;
   }
 
-  private async syncDirectory(): Promise<void> {
-    const directory = await open(this.artifactDirectory, "r");
+  private rootIdentity(): Promise<RootIdentity> {
+    this.rootIdentityPromise ??= inspectRoot(this.declaredRoot);
+    return this.rootIdentityPromise;
+  }
+
+  private async serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.operationTail;
+    let release = (): void => undefined;
+    this.operationTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }
+
+  private async syncDirectory(root: string): Promise<void> {
+    const directory = await open(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try {
       await directory.sync();
     } finally {
@@ -161,9 +271,21 @@ export class ArtifactStore {
   }
 }
 
+async function inspectRoot(declaredRoot: string): Promise<RootIdentity> {
+  const declared = await lstat(declaredRoot);
+  if (declared.isSymbolicLink()) throw new Error("Artifact root must not be a symbolic link");
+  if (!declared.isDirectory()) throw new Error("Artifact root must be a directory");
+  const canonicalPath = await realpath(declaredRoot);
+  const canonical = await lstat(canonicalPath);
+  if (canonical.isSymbolicLink() || !canonical.isDirectory()) {
+    throw new Error("Artifact root must be a directory");
+  }
+  return { canonicalPath, device: canonical.dev, inode: canonical.ino };
+}
+
 async function pathExists(path: string): Promise<boolean> {
   try {
-    await stat(path);
+    await lstat(path);
     return true;
   } catch (error: unknown) {
     if (isMissingFile(error)) return false;

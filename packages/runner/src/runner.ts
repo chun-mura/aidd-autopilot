@@ -6,11 +6,14 @@ import {
   type RunRequest,
   type RunResult,
 } from "@aidd-autopilot/contracts";
-import { ArtifactStore } from "./artifact-store.js";
+import {
+  createRunnerArtifactSession,
+  type ArtifactEventWriter,
+} from "./artifact-store.js";
 
 export interface WorkflowContext {
   request: RunRequest;
-  artifactStore: ArtifactStore;
+  eventWriter: ArtifactEventWriter;
 }
 
 export interface Workflow {
@@ -49,9 +52,8 @@ export class Runner {
 
   async execute(requestPath: string): Promise<RunnerExecutionResult> {
     const request = await this.readRequest(requestPath);
-    const artifactStore = new ArtifactStore(request.workspace.artifact_dir);
-    await artifactStore.assertOpen();
-    const untrustedResult = await this.workflow.run({ request, artifactStore });
+    const artifactSession = await createRunnerArtifactSession(request.workspace.artifact_dir);
+    const untrustedResult = await this.workflow.run({ request, eventWriter: artifactSession.eventWriter });
     const validatedResult = validateRunResult(untrustedResult);
 
     if (!validatedResult.ok || validatedResult.value.run_id !== request.run_id) {
@@ -65,13 +67,11 @@ export class Runner {
         finished_at: this.now().toISOString(),
         artifacts: { failure_code: "invalid_workflow_result" },
       };
-      await artifactStore.writeManifest();
-      await artifactStore.writeResult(result);
+      await artifactSession.finalize(result);
       return { ...result, failure: { code: "invalid_workflow_result", errors } };
     }
 
-    await artifactStore.writeManifest();
-    await artifactStore.writeResult(validatedResult.value);
+    await artifactSession.finalize(validatedResult.value);
     return validatedResult.value;
   }
 

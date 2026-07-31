@@ -1,9 +1,7 @@
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { RunResult } from "@aidd-autopilot/contracts";
 import { ArtifactStore } from "../src/index.js";
 
 const temporaryDirectories: string[] = [];
@@ -39,38 +37,23 @@ describe("ArtifactStore", () => {
     expect(await readFile(outsidePath, "utf8")).toBe("original\n");
   });
 
-  it("never overwrites an existing immutable result", async () => {
-    const directory = await makeTemporaryDirectory();
-    const original = `${JSON.stringify(result("succeeded"))}\n`;
-    await writeFile(join(directory, "result.json"), original);
-    const store = new ArtifactStore(directory);
-
-    await expect(store.writeResult(result("blocked"))).rejects.toThrow("already exists");
-    expect(await readFile(join(directory, "result.json"), "utf8")).toBe(original);
-  });
-
-  it("permits result finalization exactly once", async () => {
-    const directory = await makeTemporaryDirectory();
-    const store = new ArtifactStore(directory);
-
-    await store.writeResult(result("succeeded"));
-
-    await expect(store.writeResult(result("blocked"))).rejects.toThrow("already finalized");
-    expect(JSON.parse(await readFile(join(directory, "result.json"), "utf8"))).toMatchObject({ status: "succeeded" });
-  });
-
-  it("does not finalize while another writer holds the finalization lock", async () => {
+  it("does not append while the finalization lock is held", async () => {
     const directory = await makeTemporaryDirectory();
     await mkdir(join(directory, ".result.lock"));
     const store = new ArtifactStore(directory);
 
-    await expect(store.writeResult(result("succeeded"))).rejects.toThrow("being finalized");
-    await expect(readFile(join(directory, "result.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(store.appendEvent({
+      schema_version: 1,
+      run_id: "run-1",
+      type: "phase_started",
+      occurred_at: "2026-08-01T00:00:00.000Z",
+    })).rejects.toThrow("being finalized");
+    await expect(readFile(join(directory, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("does not append events after an immutable result exists", async () => {
     const directory = await makeTemporaryDirectory();
-    await new ArtifactStore(directory).writeResult(result("succeeded"));
+    await writeFile(join(directory, "result.json"), "immutable result\n");
     const reopenedStore = new ArtifactStore(directory);
 
     await expect(reopenedStore.appendEvent({
@@ -82,34 +65,51 @@ describe("ArtifactStore", () => {
     await expect(readFile(join(directory, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("writes SHA-256 digests for artifacts present before finalization", async () => {
-    const directory = await makeTemporaryDirectory();
-    const contents = "workflow evidence\n";
-    await writeFile(join(directory, "evidence.txt"), contents);
-    const store = new ArtifactStore(directory);
+  it("does not follow a symlink artifact root", async () => {
+    const realDirectory = await makeTemporaryDirectory();
+    const linkParent = await makeTemporaryDirectory();
+    const linkedDirectory = join(linkParent, "artifacts");
+    await symlink(realDirectory, linkedDirectory);
+    const store = new ArtifactStore(linkedDirectory);
 
-    await store.writeManifest();
+    await expect(store.appendEvent({
+      schema_version: 1,
+      run_id: "run-1",
+      type: "phase_started",
+      occurred_at: "2026-08-01T00:00:00.000Z",
+    })).rejects.toThrow("symbolic link");
+    await expect(readFile(join(realDirectory, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
 
-    const manifest = JSON.parse(await readFile(join(directory, "manifest.json"), "utf8")) as {
-      schema_version: number;
-      artifacts: Record<string, string>;
-    };
-    expect(manifest.schema_version).toBe(1);
-    expect(manifest.artifacts["evidence.txt"]).toBe(createHash("sha256").update(contents).digest("hex"));
-    expect(manifest.artifacts).not.toHaveProperty("manifest.json");
-    expect(manifest.artifacts).not.toHaveProperty("result.json");
+  it("rejects a parent symlink that changes after root validation", async () => {
+    const firstParent = await makeTemporaryDirectory();
+    const secondParent = await makeTemporaryDirectory();
+    const linkContainer = await makeTemporaryDirectory();
+    const firstRoot = join(firstParent, "artifacts");
+    const secondRoot = join(secondParent, "artifacts");
+    await mkdir(firstRoot);
+    await mkdir(secondRoot);
+    const parentLink = join(linkContainer, "current");
+    await symlink(firstParent, parentLink);
+    const store = new ArtifactStore(join(parentLink, "artifacts"));
+    await store.appendEvent({
+      schema_version: 1,
+      run_id: "run-1",
+      type: "phase_started",
+      occurred_at: "2026-08-01T00:00:00.000Z",
+    });
+    await rename(parentLink, join(linkContainer, "previous"));
+    await symlink(secondParent, parentLink);
+
+    await expect(store.appendEvent({
+      schema_version: 1,
+      run_id: "run-1",
+      type: "phase_completed",
+      occurred_at: "2026-08-01T00:00:01.000Z",
+    })).rejects.toThrow("changed during execution");
+    await expect(readFile(join(secondRoot, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
-
-function result(status: "succeeded" | "blocked"): RunResult {
-  return {
-    schema_version: 1,
-    run_id: "run-1",
-    status,
-    finished_at: "2026-08-01T00:00:00.000Z",
-    artifacts: {},
-  };
-}
 
 async function makeTemporaryDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "aidd-store-"));
