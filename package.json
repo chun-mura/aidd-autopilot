@@ -18,5 +18,8 @@
     "json-schema-to-ts": "^3.1.1",
     "typescript": "^5.7.3",
     "vitest": "^2.1.9"
+  },
+  "dependencies": {
+    "ajv-formats": "^3.0.1"
   }
 }

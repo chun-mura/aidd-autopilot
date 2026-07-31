@@ -1,10 +1,12 @@
 import { Ajv, type ErrorObject, type ValidateFunction } from "ajv";
+import addFormatsPlugin from "ajv-formats";
 import type { RunEvent, RunRequest, RunResult } from "./schemas.js";
 import { runEventSchema, runRequestSchema, runResultSchema } from "./schemas.js";
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: string[] };
 
-const ajv = new Ajv({ allErrors: true, strict: false, validateFormats: false });
+const addFormats = addFormatsPlugin as unknown as (instance: Ajv) => Ajv;
+const ajv = addFormats(new Ajv({ allErrors: true, strict: false }));
 const validateRequest = ajv.compile<RunRequest>(runRequestSchema);
 const validateResult = ajv.compile<RunResult>(runResultSchema);
 const validateEvent = ajv.compile<RunEvent>(runEventSchema);
