@@ -1,5 +1,6 @@
 export {
   ArtifactStore,
+  type ArtifactEventWriter,
   type ArtifactManifest,
 } from "./artifact-store.js";
 export {
