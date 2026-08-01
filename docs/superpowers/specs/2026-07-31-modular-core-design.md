@@ -58,7 +58,7 @@ controller は workflow の内部順序や Claude Code のコマンドを知ら�
 
 ### Runner
 
-runner は `RunRequest` を検証し、指定された workflow を隔離環境で実行して artifact と `RunResult` を原子的に確定する。runner は GitHub Issue のラベル・コメントを変更せず、PR も作成しない。runner は push 済みブランチと PR の title / body を `RunResult` に記録し、controller が PR 作成、完了通知、状態遷移を行う。
+runner は `RunRequest` を検証し、指定された workflow を子プロセスで実行して artifact と `RunResult` を原子的に確定する。workflow 子プロセスには artifact ディレクトリを渡さず、標準入力の request と標準出力の versioned JSON event / result プロトコルだけを渡す。runner は GitHub Issue のラベル・コメントを変更せず、PR も作成しない。runner は push 済みブランチと PR の title / body を `RunResult` に記録し、controller が PR 作成、完了通知、状態遷移を行う。
 
 ### Workflow pack
 
