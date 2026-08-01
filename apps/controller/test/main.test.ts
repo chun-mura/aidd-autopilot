@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, realpath, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import type { IssueContext, IssueSource, PullRequestInput, TaskRef } from "@aidd-autopilot/core";
-import { loadConfig } from "../src/config.js";
-import { compareArtifacts, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, reconcileBeforeTick, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
+import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
+import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import { loadConfig, type ControllerConfig } from "../src/config.js";
+import { compareArtifacts, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -91,6 +93,14 @@ describe("controller configuration", () => {
 
   it("rejects an unpinned runner image", async () => {
     await expect(loadConfig(await configFile({ runner_image: "aidd-runner:latest" }))).rejects.toThrow("digest");
+  });
+
+  it("accepts the raw immutable Docker image ID emitted by the local build", async () => {
+    const imageId = `sha256:${"a".repeat(64)}`;
+
+    await expect(loadConfig(await configFile({ runner_image: imageId }))).resolves.toMatchObject({
+      runnerImage: imageId,
+    });
   });
 
   it("refuses open egress without an explicit acknowledgement", async () => {
@@ -231,6 +241,153 @@ describe("shadow and migration comparison", () => {
 
     await expect(compareArtifacts(legacy, controller)).resolves.toEqual({ equal: true, mismatches: [] });
   });
+
+  it.each([
+    ["a blocked launch", "launch" as const, 0],
+    ["a thrown collection failure", "collect" as const, 1],
+  ])("persists a canonical prediction after %s without a RunResult", async (_description, failure, expectedExitCode) => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-shadow-abnormal-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    const stateDirectory = join(directory, "shadow", "runs");
+    const artifactDirectory = join(directory, "shadow", "artifacts", "run-shadow");
+    const shadow = new ShadowIssueSource(new RecordingIssueSource());
+    const runner: RunnerLauncher = {
+      launch: async () => {
+        if (failure === "launch") throw new Error("fixture launch failure");
+        return { run_id: "run-shadow" };
+      },
+      collect: async () => { throw new Error("fixture collection failure"); },
+      cleanup: async () => undefined,
+    };
+    const controller = new Controller({
+      issue: shadow,
+      runner,
+      store: new FileRunStore(stateDirectory),
+      artifacts: new TestFileArtifacts(),
+      workflow: { id: "aidd", version: "1" },
+      runnerImageDigest: config.runnerImage,
+      adapterVersions: { issue: "shadow-test", runner: "shadow-test" },
+      limits: config.limits,
+      workspace: () => ({
+        working_dir: join(directory, "shadow", "workspace"),
+        branch: "aidd/shadow",
+        artifact_dir: artifactDirectory,
+      }),
+      createRunId: () => "run-shadow",
+    });
+
+    const exitCode = await runCli(["dry-run"], {
+      load: async () => config,
+      compose: () => ({ controller, stateDirectory, shadow }),
+      stderr: captureStream().stream,
+      stdout: captureStream().stream,
+    });
+
+    expect(exitCode).toBe(expectedExitCode);
+    expect(JSON.parse(await readFile(join(artifactDirectory, "predicted-result.json"), "utf8"))).toEqual({
+      terminal_status: "blocked",
+      pr_body: null,
+      total_cost: 0,
+      validation_summary: "blocked",
+    });
+  });
+});
+
+describe("cutover command gate", () => {
+  it("blocks new production dispatch after composition when cutover approval is missing", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-")));
+    temporaryDirectories.push(directory);
+    const stderr = captureStream();
+    let composed = false;
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => controllerConfigAt(directory),
+      compose: () => {
+        composed = true;
+        return {
+          controller: { tick: async () => { throw new Error("must not dispatch"); } } as never,
+          stateDirectory: join(directory, "production", "runs"),
+        };
+      },
+      stderr: stderr.stream,
+    });
+
+    expect(exitCode).toBe(1);
+    expect(stderr.text()).toContain("cutover approval");
+    expect(composed).toBe(true);
+  });
+
+  it("reconciles cleanup-pending runs even when cutover approval is missing", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-recovery-")));
+    temporaryDirectories.push(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await writeFile(join(stateDirectory, "run-1.json"), JSON.stringify({
+      run_id: "run-1",
+      state: "blocked",
+      state_changed_at: "2026-08-01T00:00:00.000Z",
+      runner_cleanup_completed: false,
+    }));
+    await writeFile(join(stateDirectory, "run-2.json"), JSON.stringify({
+      run_id: "run-2",
+      state: "retry_wait",
+      state_changed_at: "2026-08-01T00:00:01.000Z",
+      runner_cleanup_completed: true,
+    }));
+    const calls: string[] = [];
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => controllerConfigAt(directory),
+      compose: () => ({
+        controller: {
+          reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
+          retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+          tick: async () => { calls.push("tick"); },
+        } as never,
+        stateDirectory,
+      }),
+      stderr: captureStream().stream,
+    });
+
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual(["reconcile:run-1"]);
+  });
+
+  it("exposes the four-fixture verifier as a controller command", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-verify-cutover-")));
+    temporaryDirectories.push(directory);
+    const stdout = captureStream();
+    let invoked = false;
+
+    const exitCode = await runCli(["verify-cutover"], {
+      load: async () => controllerConfigAt(directory),
+      stdout: stdout.stream,
+      verifyCutover: async () => {
+        invoked = true;
+        return {
+          schema_version: 1 as const,
+          verifier_version: 1 as const,
+          comparison_contract_version: 1 as const,
+          runner_image: `sha256:${"a".repeat(64)}`,
+          legacy_image: `sha256:${"b".repeat(64)}`,
+          fixture_suite_sha256: `sha256:${"c".repeat(64)}`,
+          verified_at: "2026-08-01T00:00:00.000Z",
+          fixtures: [
+            { name: "clear-s" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 0 },
+            { name: "ambiguous-s" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 0 },
+            { name: "design-blocked-m" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 1 },
+            { name: "runner-crash" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 70 },
+          ],
+        };
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(invoked).toBe(true);
+    expect(JSON.parse(stdout.text())).toMatchObject({ schema_version: 1, fixtures: expect.any(Array) });
+  });
 });
 
 describe("scheduled tick locking", () => {
@@ -250,7 +407,132 @@ describe("scheduled tick locking", () => {
     expect({ firstRan, secondRan, starts }).toEqual({ firstRan: true, secondRan: false, starts: 1 });
   });
 
-  it("reconciles durable in-flight runs before dispatching a new task", async () => {
+  it("reclaims a lock whose live PID belongs to a different process incarnation", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-pid-reuse-")));
+    temporaryDirectories.push(directory);
+    const lock = join(directory, "tick.lock");
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(join(lock, "owner.json"), JSON.stringify({
+      pid: process.pid,
+      token: "stale-token",
+      created_at: "2026-08-01T00:00:00.000Z",
+      process_started_at: "old-process-start",
+      boot_id: "boot-1",
+    }), { mode: 0o600 });
+    let ran = false;
+
+    const acquired = await withTickLock(directory, async () => { ran = true; }, {
+      now: () => new Date("2026-08-01T00:00:01.000Z"),
+      processIdentity: async () => ({ process_started_at: "new-process-start", boot_id: "boot-1" }),
+      staleAfterMs: 60_000,
+    });
+
+    expect({ acquired, ran }).toEqual({ acquired: true, ran: true });
+  });
+
+  it("elects only one concurrent claimant to reclaim a stale lock", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-stale-lock-race-")));
+    temporaryDirectories.push(directory);
+    const lock = join(directory, "tick.lock");
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(join(lock, "owner.json"), JSON.stringify({
+      pid: 999_999,
+      token: "dead-token",
+      created_at: "2026-08-01T00:00:00.000Z",
+      process_started_at: "dead-process",
+    }), { mode: 0o600 });
+    let active = 0;
+    let maximumActive = 0;
+    const action = async () => {
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 20));
+      active -= 1;
+    };
+
+    const results = await Promise.all([
+      withTickLock(directory, action),
+      withTickLock(directory, action),
+      withTickLock(directory, action),
+    ]);
+
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(maximumActive).toBe(1);
+  });
+
+  it("fails closed for a live PID whose identity cannot be verified", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-lock-age-")));
+    temporaryDirectories.push(directory);
+    const options = {
+      now: () => new Date("2026-08-01T00:00:10.000Z"),
+      processIdentity: async () => undefined,
+      staleAfterMs: 5_000,
+    };
+    const recentLock = join(directory, "tick.lock");
+    await mkdir(recentLock, { mode: 0o700 });
+    await writeFile(join(recentLock, "owner.json"), JSON.stringify({
+      pid: process.pid,
+      token: "recent-token",
+      created_at: "2026-08-01T00:00:08.000Z",
+    }), { mode: 0o600 });
+
+    const recentAcquired = await withTickLock(directory, async () => undefined, options);
+    await rm(recentLock, { recursive: true, force: true });
+    await mkdir(recentLock, { mode: 0o700 });
+    await writeFile(join(recentLock, "owner.json"), JSON.stringify({
+      pid: process.pid,
+      token: "old-token",
+      created_at: "2026-08-01T00:00:00.000Z",
+    }), { mode: 0o600 });
+    let oldRan = false;
+    const oldAcquired = await withTickLock(directory, async () => { oldRan = true; }, options);
+
+    expect({ recentAcquired, oldAcquired, oldRan }).toEqual({
+      recentAcquired: false,
+      oldAcquired: false,
+      oldRan: false,
+    });
+  });
+
+  it("uses the safe-age fallback for a malformed lock with no valid PID", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-malformed-lock-age-")));
+    temporaryDirectories.push(directory);
+    const lock = join(directory, "tick.lock");
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(join(lock, "owner.json"), "not-json", { mode: 0o600 });
+    const old = new Date("2026-08-01T00:00:00.000Z");
+    await utimes(lock, old, old);
+    let ran = false;
+
+    const acquired = await withTickLock(directory, async () => { ran = true; }, {
+      now: () => new Date("2026-08-01T00:00:10.000Z"),
+      processIdentity: async () => undefined,
+      staleAfterMs: 5_000,
+    });
+
+    expect({ acquired, ran }).toEqual({ acquired: true, ran: true });
+  });
+
+  it("uses a conservative age fallback for a persisted legacy owner without identity metadata", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-legacy-lock-age-")));
+    temporaryDirectories.push(directory);
+    const lock = join(directory, "tick.lock");
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "legacy-token" }), { mode: 0o600 });
+    const old = new Date("2026-08-01T00:00:00.000Z");
+    await utimes(lock, old, old);
+    let ran = false;
+
+    const acquired = await withTickLock(directory, async () => { ran = true; }, {
+      now: () => new Date("2026-08-02T00:00:01.000Z"),
+      processIdentity: async () => undefined,
+      staleAfterMs: 24 * 60 * 60 * 1000,
+    });
+
+    expect({ acquired, ran }).toEqual({ acquired: true, ran: true });
+  });
+
+  it("separates recovery from retry and new dispatch", async () => {
     const calls: string[] = [];
     const controller = {
       reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
@@ -258,14 +540,34 @@ describe("scheduled tick locking", () => {
       tick: async () => { calls.push("tick"); },
     };
 
-    await reconcileBeforeTick(controller, [
+    await reconcileExistingRuns(controller, [
       { run_id: "run-1", state: "running" },
       { run_id: "run-2", state: "succeeded" },
       { run_id: "run-3", state: "collecting" },
       { run_id: "run-4", state: "retry_wait" },
+      { run_id: "run-5", state: "blocked", runner_cleanup_completed: false },
+      { run_id: "run-6", state: "succeeded", runner_cleanup_completed: false },
+      { run_id: "run-7", state: "failed", runner_cleanup_completed: true },
     ]);
 
-    expect(calls).toEqual(["reconcile:run-1", "reconcile:run-3", "retry:run-4", "tick"]);
+    expect(calls).toEqual([
+      "reconcile:run-1",
+      "reconcile:run-3",
+      "reconcile:run-5",
+      "reconcile:run-6",
+    ]);
+
+    await resumeRetryWaitRuns(controller, [
+      { run_id: "run-1", state: "running" },
+      { run_id: "run-4", state: "retry_wait" },
+    ]);
+    expect(calls).toEqual([
+      "reconcile:run-1",
+      "reconcile:run-3",
+      "reconcile:run-5",
+      "reconcile:run-6",
+      "retry:run-4",
+    ]);
   });
 });
 
@@ -342,4 +644,49 @@ class RecordingIssueSource implements IssueSource {
   async markBlocked(): Promise<void> { this.mutations.push("blocked"); }
   async publishPullRequest(_task: TaskRef, _input: PullRequestInput): Promise<string> { this.mutations.push("pr"); return "https://example.test/pr/1"; }
   async markDone(): Promise<void> { this.mutations.push("done"); }
+}
+
+function controllerConfigAt(dataDirectory: string): ControllerConfig {
+  return {
+    repositories: ["owner/repo"],
+    controllerGithubToken: "controller-token",
+    runnerGithubToken: "runner-token",
+    runnerModelToken: "model-token",
+    runnerModelAuthMode: "oauth",
+    runnerImage: `sha256:${"a".repeat(64)}`,
+    repositoryWorkspaces: { "owner/repo": join(dataDirectory, "source") },
+    dataDirectory,
+    egress: "allowlist",
+    egressAllowlist: [],
+    proxyImage: "proxy:latest",
+    containerRuntime: "docker",
+    containerMemory: "1g",
+    containerPidsLimit: 64,
+    limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
+  };
+}
+
+function captureStream(): { stream: Writable; text: () => string } {
+  let contents = "";
+  return {
+    stream: new Writable({ write(chunk, _encoding, done) { contents += String(chunk); done(); } }),
+    text: () => contents,
+  };
+}
+
+async function initializeMappedRepository(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true });
+  await run("git", ["init", "-q", "-b", "main", directory]);
+  await run("git", ["-C", directory, "remote", "add", "origin", "git@github.com:owner/repo.git"]);
+}
+
+class TestFileArtifacts implements RunArtifacts {
+  async writeRequest(request: RunRequest): Promise<string> {
+    await mkdir(request.workspace.artifact_dir, { recursive: true });
+    const path = join(request.workspace.artifact_dir, "request.json");
+    await writeFile(path, `${JSON.stringify(request)}\n`);
+    return path;
+  }
+  async readResult(): Promise<unknown> { return undefined; }
+  async writeResult(_result: RunResult): Promise<void> {}
 }

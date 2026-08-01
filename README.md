@@ -58,7 +58,7 @@ content-addressed manifest は確定済み run の一部として扱わない。
      "runner_github_token": "<working-branch Contents write PAT>",
      "runner_model_token": "<Claude OAuth token or API key>",
      "runner_model_auth_mode": "oauth",
-     "runner_image": "aidd-autopilot-runner@sha256:<64 hex digest>",
+     "runner_image": "sha256:<64 hex Docker image ID>",
      "repository_workspaces": {"<owner>/<repo>": "/absolute/path/to/target"},
      "data_directory": "/absolute/path/to/.aidd-autopilot",
      "egress": "allowlist",
@@ -68,9 +68,18 @@ content-addressed manifest は確定済み run の一部として扱わない。
    chmod 600 ~/.aidd-autopilot/config.json
    ```
 
-2. イメージをビルド: `scripts/build-image.sh`
+2. modular/legacy イメージをビルドし、両設定を更新:
+
+   ```bash
+   AP_CONTROLLER_CONFIG="$HOME/.aidd-autopilot/config.json" \
+   AP_LEGACY_CONFIG="$HOME/.aidd-autopilot/legacy-config.json" \
+   scripts/build-image.sh
+   ```
+
 3. controller をビルド: `npm run build --workspace @aidd-autopilot/controller`
-4. Watcher を常駐させる: `scripts/install-launchd.sh`
+4. 4 fixture を両イメージで実行し cutover approval を作成:
+   `bin/aidd-autopilot controller verify-cutover`
+5. Watcher を常駐させる: `scripts/install-launchd.sh`
 
 ## 使い方
 
@@ -84,16 +93,22 @@ content-addressed manifest は確定済み run の一部として扱わない。
 - 1回実行: `bin/aidd-autopilot controller tick`
 - 状況確認: `bin/aidd-autopilot controller status`
 - 外部更新を抑止する shadow 実行: `bin/aidd-autopilot controller dry-run`
+- 4 fixture の legacy dry-run / modular Docker shadow 検証:
+  `bin/aidd-autopilot controller verify-cutover`
 - 新旧 artifact 比較: `bin/aidd-autopilot controller compare <legacy.json> <controller.json>`
 
 shadow 実行は request、event、予測 result を owner-only artifact directory に残すが、ラベル変更、
 branch push、PR 作成は行わない。比較は terminal status、PR body、total cost の全項目が一致した場合だけ
-成功する。不一致時の終了コードは `3` である。
+成功する。不一致時の終了コードは `3` である。production `controller tick` は、全4 fixture が
+各 fixture の期待結果と一致し、かつ現在の modular/legacy 両 image、fixture、比較契約に結び付いた
+owner-only `cutover-approved.json` が存在しない限り新規 dispatch しない。承認失効中でも既存 run の回収と cleanup は継続する。
+イメージ再ビルド後は `verify-cutover` を再実行する。
 
 切り戻し時は旧形式の設定を `~/.aidd-autopilot/legacy-config.json` に保持し、旧実装を
 `bin/aidd-autopilot legacy poll` で起動できる。別の場所を使う場合は
 `AIDD_AUTOPILOT_LEGACY_CONFIG` で指定する。旧コードと Bats テストは `legacy/` に保持し、
-移行検証完了までは削除しない。
+移行検証完了までは削除しない。legacy 設定の `image` は必須で、専用 `aidd-autopilot-legacy` image の
+raw `sha256:<64 hex>` ID または registry digest のみを許容する。legacy launcher は起動前に entrypoint を検査し、modular runner image を拒否する。
 
 ## 設定項目 (config.json)
 
@@ -105,7 +120,7 @@ branch push、PR 作成は行わない。比較は terminal status、PR body、t
 | runner_model_token | (必須) | runner 専用のモデル credential |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |
 | container_runtime | docker | コンテナランタイムコマンド |
-| runner_image | (必須) | `name@sha256:<64 hex>` 形式の Runner イメージ |
+| runner_image | (必須) | `sha256:<64 hex>` のローカル immutable image ID、または `name@sha256:<64 hex>` のregistry digest |
 | repository_workspaces | (必須) | 各 repository と基準 checkout 絶対パスの対応。origin を照合し、run ごとに独立 checkout を作る |
 | data_directory | (必須) | controller state / artifact の絶対パス |
 | max_wall_clock_seconds | 7200 | タスクの実行時間上限 |

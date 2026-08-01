@@ -4,7 +4,7 @@ import { constants, readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   Controller,
@@ -21,6 +21,12 @@ import { GitHubIssueSource } from "@aidd-autopilot/adapter-github";
 import { DockerRunnerLauncher } from "@aidd-autopilot/platform-docker";
 import { EgressProxy } from "@aidd-autopilot/platform-docker/egress-proxy";
 import { loadConfig, type ControllerConfig } from "./config.js";
+import {
+  assertCutoverApproved,
+  verifyCutover as executeCutoverVerification,
+  type CutoverApproval,
+} from "./cutover-verifier.js";
+import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 
 const DEFAULT_EGRESS_DOMAINS = readFileSync(
   new URL("../../../config/egress-default-domains.txt", import.meta.url),
@@ -360,6 +366,7 @@ export interface CliDependencies {
   stderr?: NodeJS.WritableStream;
   load?: (path: string) => Promise<ControllerConfig>;
   compose?: (config: ControllerConfig, shadowMode: boolean) => ControllerSystem;
+  verifyCutover?: (config: ControllerConfig, legacyConfigPath: string) => Promise<CutoverApproval>;
 }
 
 export async function runCli(arguments_: string[], dependencies: CliDependencies = {}): Promise<number> {
@@ -379,33 +386,48 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       return 1;
     }
   }
-  if (command !== "tick" && command !== "dry-run" && command !== "status") return usage(stderr);
+  if (command !== "tick" && command !== "dry-run" && command !== "status" && command !== "verify-cutover") return usage(stderr);
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
-    if (command !== "status") {
+    const legacyConfigPath = process.env.AIDD_AUTOPILOT_LEGACY_CONFIG
+      ?? join(homedir(), ".aidd-autopilot", "legacy-config.json");
+    const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
+    if (command === "verify-cutover") {
+      const verify = dependencies.verifyCutover ?? ((input: ControllerConfig, legacyPath: string) => executeCutoverVerification(input, {
+        legacyConfigPath: legacyPath,
+        repositoryRoot,
+        compareArtifacts,
+      }));
+      stdout.write(`${JSON.stringify(await verify(config, legacyConfigPath))}\n`);
+      return 0;
+    }
+    if (command === "dry-run") {
       await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
     }
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
     if (command === "status") {
       stdout.write(`${JSON.stringify(await readStatuses(system.stateDirectory))}\n`);
     } else {
-      if (command === "tick") {
-        await withTickLock(config.dataDirectory, async () => {
-          await reconcileBeforeTick(system.controller, await readStatuses(system.stateDirectory));
-        });
-      }
-      else await system.controller.tick();
-      if (system.shadow !== undefined) {
-        const latest = (await readStatuses(system.stateDirectory)).at(-1);
-        if (latest?.result !== undefined && latest.request !== undefined) {
-          const projection = projectRunResult(latest.result);
-          await writeOwnerOnlyJson(join(latest.request.workspace.artifact_dir, "predicted-result.json"), projection);
-          stdout.write(`${JSON.stringify(projection)}\n`);
-        } else {
-          stdout.write(`${JSON.stringify(system.shadow.predictedTerminalResult())}\n`);
+      try {
+        if (command === "tick") {
+          await withTickLock(config.dataDirectory, async () => {
+            await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory));
+            await assertCutoverApproved(config, { legacyConfigPath, repositoryRoot });
+            await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
+            await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory));
+            await system.controller.tick();
+          });
         }
+        else await system.controller.tick();
+      } catch (error: unknown) {
+        if (system.shadow !== undefined) await persistShadowPrediction(system);
+        throw error;
+      }
+      if (system.shadow !== undefined) {
+        const projection = await persistShadowPrediction(system);
+        stdout.write(`${JSON.stringify(projection ?? system.shadow.predictedTerminalResult())}\n`);
       }
     }
     return 0;
@@ -413,6 +435,30 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+}
+
+async function persistShadowPrediction(system: ControllerSystem): Promise<MigrationArtifact | undefined> {
+  if (system.shadow === undefined) return undefined;
+  const latest = (await readStatuses(system.stateDirectory)).at(-1);
+  if (latest?.request === undefined) return undefined;
+  const predicted = system.shadow.predictedTerminalResult();
+  const terminalStatus = latest.result === undefined
+    ? predicted.state ?? terminalState(latest.state) ?? "blocked"
+    : undefined;
+  const projection = latest.result === undefined
+    ? {
+      terminal_status: terminalStatus ?? "blocked",
+      pr_body: predicted.pr_body ?? null,
+      total_cost: latest.consumed_usd ?? 0,
+      validation_summary: terminalStatus ?? "blocked",
+    }
+    : projectRunResult(latest.result);
+  await writeOwnerOnlyJson(join(latest.request.workspace.artifact_dir, "predicted-result.json"), projection);
+  return projection;
+}
+
+function terminalState(state: RunRecord["state"]): MigrationArtifact["terminal_status"] | undefined {
+  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" ? state : undefined;
 }
 
 export function projectRunResult(result: RunResult): MigrationArtifact {
@@ -427,7 +473,7 @@ export function projectRunResult(result: RunResult): MigrationArtifact {
   };
 }
 
-interface TickLockOwner { pid: number; token: string }
+export type TickLockOptions = ProcessLockOptions;
 
 export async function ensureControllerDataDirectory(directory: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -470,18 +516,26 @@ export async function verifyWorkspaceRepository(directory: string, repository: s
   }
 }
 
-export async function reconcileBeforeTick(
-  controller: Pick<Controller, "reconcile" | "retry" | "tick">,
-  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state">>,
+export async function reconcileExistingRuns(
+  controller: Pick<Controller, "reconcile">,
+  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed">>,
 ): Promise<void> {
   for (const record of records) {
     if (record.state === "starting" || record.state === "running" || record.state === "collecting") {
       await controller.reconcile(record.run_id);
-    } else if (record.state === "retry_wait") {
-      await controller.retry(record.run_id);
+    } else if (record.runner_cleanup_completed === false) {
+      await controller.reconcile(record.run_id);
     }
   }
-  await controller.tick();
+}
+
+export async function resumeRetryWaitRuns(
+  controller: Pick<Controller, "retry">,
+  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state">>,
+): Promise<void> {
+  for (const record of records) {
+    if (record.state === "retry_wait") await controller.retry(record.run_id);
+  }
 }
 
 function githubRepositoryFromRemote(remote: string): string | undefined {
@@ -498,82 +552,14 @@ function executeFile(command: string, arguments_: string[]): Promise<string> {
   });
 }
 
-export async function withTickLock(directory: string, action: () => Promise<void>): Promise<boolean> {
+export async function withTickLock(
+  directory: string,
+  action: () => Promise<void>,
+  options: TickLockOptions = {},
+): Promise<boolean> {
   await ensureControllerDataDirectory(directory);
-  const lockDirectory = join(directory, "tick.lock");
-  const token = randomUUID();
-  if (!await acquireTickLock(lockDirectory, { pid: process.pid, token })) return false;
-  try {
-    if (!await lockIsOwned(lockDirectory, token)) return false;
-    await action();
-    return true;
-  } finally {
-    await releaseTickLock(lockDirectory, token);
-  }
-}
-
-async function acquireTickLock(lockDirectory: string, owner: TickLockOwner): Promise<boolean> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const pendingDirectory = `${lockDirectory}.pending.${owner.token}`;
-    try {
-      await mkdir(pendingDirectory, { mode: 0o700 });
-      await writeOwnerOnlyJson(join(pendingDirectory, "owner.json"), owner);
-      await rename(pendingDirectory, lockDirectory);
-      return true;
-    } catch (error: unknown) {
-      await rm(pendingDirectory, { recursive: true, force: true });
-      if (!isErrorCode(error, "EEXIST") && !isErrorCode(error, "ENOTEMPTY")) throw error;
-      const existing = await readTickLockOwner(lockDirectory);
-      if (existing === undefined || processIsAlive(existing.pid)) return false;
-      const quarantine = `${lockDirectory}.stale.${owner.token}`;
-      try { await rename(lockDirectory, quarantine); } catch (renameError: unknown) {
-        if (isErrorCode(renameError, "ENOENT") || isErrorCode(renameError, "EEXIST")) return false;
-        throw renameError;
-      }
-      const quarantined = await readTickLockOwner(quarantine);
-      if (quarantined?.token !== existing.token) {
-        try { await rename(quarantine, lockDirectory); } catch { /* A current owner will fail closed on its ownership check. */ }
-        return false;
-      }
-      await rm(quarantine, { recursive: true });
-    }
-  }
-  return false;
-}
-
-async function releaseTickLock(lockDirectory: string, token: string): Promise<void> {
-  if (!await lockIsOwned(lockDirectory, token)) return;
-  const quarantine = `${lockDirectory}.release.${token}`;
-  try { await rename(lockDirectory, quarantine); } catch (error: unknown) {
-    if (isErrorCode(error, "ENOENT")) return;
-    throw error;
-  }
-  if ((await readTickLockOwner(quarantine))?.token === token) await rm(quarantine, { recursive: true });
-  else {
-    try { await rename(quarantine, lockDirectory); } catch { /* Preserve the unexpected owner where possible. */ }
-  }
-}
-
-async function lockIsOwned(lockDirectory: string, token: string): Promise<boolean> {
-  return (await readTickLockOwner(lockDirectory))?.token === token;
-}
-
-async function readTickLockOwner(lockDirectory: string): Promise<TickLockOwner | undefined> {
-  try {
-    const value = JSON.parse(await readFile(join(lockDirectory, "owner.json"), "utf8")) as unknown;
-    if (typeof value !== "object" || value === null) return undefined;
-    const owner = value as Record<string, unknown>;
-    return typeof owner.pid === "number" && Number.isInteger(owner.pid) && owner.pid > 0 && typeof owner.token === "string"
-      ? { pid: owner.pid, token: owner.token }
-      : undefined;
-  } catch (error: unknown) {
-    if (isErrorCode(error, "ENOENT") || error instanceof SyntaxError) return undefined;
-    throw error;
-  }
-}
-
-function processIsAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch (error: unknown) { return !isErrorCode(error, "ESRCH"); }
+  const result = await withProcessLock(directory, "tick.lock", action, options);
+  return result.acquired;
 }
 
 function isErrorCode(error: unknown, code: string): error is NodeJS.ErrnoException {
@@ -603,7 +589,7 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
 }
 
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|status|dry-run|compare LEGACY CONTROLLER>\n");
+  output.write("Usage: aidd-autopilot controller <tick|status|dry-run|verify-cutover|compare LEGACY CONTROLLER>\n");
   return 2;
 }
 

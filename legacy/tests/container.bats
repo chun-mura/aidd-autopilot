@@ -11,7 +11,12 @@ setup() {
 echo "$*" >> "$MOCK_LOG"
 case "$1" in
   run) echo "cid-abc" ;;
-  inspect) echo "true" ;;
+  inspect)
+    case "$*" in
+      *Config.Entrypoint*) echo '["/opt/aidd-autopilot/legacy/pipeline/driver.sh"]' ;;
+      *) echo "true" ;;
+    esac
+    ;;
 esac
 EOF
   chmod +x "$MOCK_BIN/docker"
@@ -31,6 +36,25 @@ EOF
   grep -q -- "--security-opt no-new-privileges" "$MOCK_LOG"
   grep -q -- "--memory 4g" "$MOCK_LOG"
   grep -q -- "--pids-limit 512" "$MOCK_LOG"
+}
+
+@test "container_start rejects the modular request entrypoint before launch" {
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  *Config.Entrypoint*) echo '["node","/opt/aidd-autopilot/runner.js"]' ;;
+  run*) echo "must-not-launch" ;;
+esac
+EOF
+  chmod +x "$MOCK_BIN/docker"
+
+  run container_start "o/r" 5 "/tmp/logs/5"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"legacy entrypoint"* ]]
+  run grep -q -- "run -d .*img:latest" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
 }
 
 @test "container_start uses api key env name in api_key mode" {
@@ -78,7 +102,8 @@ EOF
 #!/bin/bash
 echo "$*" >> "$MOCK_LOG"
 case "$*" in
-  run*) echo "cid-abc" ;;
+    *Config.Entrypoint*) echo '["/opt/aidd-autopilot/legacy/pipeline/driver.sh"]' ;;
+    run*) echo "cid-abc" ;;
   *Config.Env*) echo "AP_EGRESS_DOMAINS=only.example.com" ;;
   *State.Running*) echo "true" ;;
 esac
@@ -95,7 +120,8 @@ EOF
 #!/bin/bash
 echo "$*" >> "$MOCK_LOG"
 case "$*" in
-  run*) echo "cid-abc" ;;
+    *Config.Entrypoint*) echo '["/opt/aidd-autopilot/legacy/pipeline/driver.sh"]' ;;
+    run*) echo "cid-abc" ;;
   *Config.Env*) echo "AP_EGRESS_DOMAINS=old.example.com" ;;
   *State.Running*) echo "true" ;;
 esac

@@ -31,16 +31,23 @@ npm test                         # TypeScript unit/integration tests
 npm run test:e2e                # controller-runner fixture migration tests
 npm run typecheck               # all workspace typechecks
 bats legacy/tests/*.bats        # rollback implementation tests
-scripts/build-image.sh            # builds aidd-autopilot-runner:latest and aidd-autopilot-proxy:latest
+scripts/build-image.sh            # builds modular, legacy rollback, and proxy images
 bin/aidd-autopilot controller tick
 bin/aidd-autopilot controller status
 bin/aidd-autopilot controller dry-run
+bin/aidd-autopilot controller verify-cutover
 bin/aidd-autopilot legacy poll    # rollback only
 scripts/install-launchd.sh        # renders launchd/*.plist.template and (re)loads the watcher agent
 ```
 
-The remainder of this document describes rollback behavior under `legacy/`. There is no build
-step for that shell code; `legacy/tests/test_helper.bash`'s `setup_mock_bin` stubs `gh`,
+Production tick is fail-closed until `verify-cutover` has run all four fixtures through the real
+Docker entrypoints and written an approval bound to both immutable image IDs plus the fixture/expected-result
+comparison contract. Approval expiry blocks only new dispatch; reconciliation and terminal cleanup continue. The legacy
+pipeline is packaged in a separate `aidd-autopilot-legacy` image; its host launcher validates the
+driver entrypoint before every start and never uses the modular `--request` entrypoint.
+
+The remainder of this document describes rollback behavior under `legacy/`.
+`legacy/tests/test_helper.bash`'s `setup_mock_bin` stubs `gh`,
 `docker`, and `claude` as PATH-shadowing mock binaries logged to `MOCK_LOG`.
 
 ## Architecture
@@ -79,7 +86,7 @@ over time and drives `aidd-autopilot status`'s `history_summary`.
 
 ### Container side: driver.sh phase state machine
 
-`pipeline/driver.sh` is the image `ENTRYPOINT`. It clones the repo, checks out/creates branch
+`legacy/pipeline/driver.sh` is the rollback image `ENTRYPOINT`. It clones the repo, checks out/creates branch
 `aidd/issue-<N>`, then runs phases from `pipeline/phases.sh` sequentially:
 `phase_triage → [phase_design if size != S] → phase_implement → phase_verify →
 phase_review_and_pr`. Each phase is a **separate** headless `claude -p` invocation
@@ -135,10 +142,10 @@ default for a new repo.
 
 `config_load` type-checks every field before use — a stringly-typed number (e.g.
 `max_usd_per_task: "10"`) would otherwise silently compare `false` forever and disable the
-budget guard. Required fields: `repos`, `github_token`, `anthropic_auth_mode`
+budget guard. Required fields: `repos`, immutable `image` (raw Docker image ID or registry digest), `github_token`, `anthropic_auth_mode`
 (`oauth`|`api_key`), `anthropic_token`. See `README.md`'s config table for the full field list
 and defaults (`max_wall_clock_minutes`, `max_usd_per_task`, `container_memory`,
-`container_pids_limit`, `egress`, `egress_allowlist`, `proxy_image`, `image`,
+`container_pids_limit`, `egress`, `egress_allowlist`, `proxy_image`,
 `container_runtime`).
 
 ## Security assumptions — read before changing anything here
