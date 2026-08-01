@@ -281,7 +281,7 @@ git commit -m "feat: orchestrate runs through controller ports"
 
 ```ts
 it("returns blocked when the workflow emits an invalid result", async () => {
-  const result = await new Runner(invalidWorkflow).execute(requestPath);
+  const result = await new Runner(invalidWorkflowProcess).execute(requestPath);
   expect(result.status).toBe("blocked");
   expect(result.failure?.code).toBe("invalid_workflow_result");
 });
@@ -301,7 +301,7 @@ Expected: FAIL because the runner package does not exist.
 
 - [ ] **Step 3: Implement artifact validation and immutable finalization**
 
-The runner reads and validates `request.json`, appends schema-validated events to `events.ndjson`, runs one injected `Workflow`, validates its result, writes `manifest.json` with SHA-256 digests of all artifacts, and atomically writes `result.json`. A pre-existing `result.json` causes a hard failure; it is never overwritten.
+The runner reads and validates `request.json`, starts one workflow child process without disclosing `workspace.artifact_dir` through stdin, cwd, environment, or argv, validates its versioned JSON Lines event/result output, appends valid events to `events.ndjson`, writes `manifest.json` with SHA-256 digests of all artifacts, and atomically writes `result.json` exactly once. Non-JSON output, invalid events/results, a missing or duplicate result, output after the result, non-zero exit, and wall-clock timeout all finalize a schema-valid blocked result. A pre-existing `result.json` causes a hard failure; it is never overwritten. The artifact root is an owner-only directory created by the controller; the runner retains its `lstat`/`realpath` identity checks.
 
 - [ ] **Step 4: Add runner CLI and test its exit codes**
 
@@ -334,7 +334,7 @@ git commit -m "feat: add isolated runner artifact protocol"
 - Copy then modify: `pipeline/prompts/triage.md`, `pipeline/prompts/design-*.md`, `pipeline/prompts/implement.md`, `pipeline/prompts/verify.md`, `pipeline/prompts/review.md`
 
 **Interfaces:**
-- Consumes `Workflow` from runner and `ModelExecutor`:
+- Consumes the runner's version 1 stdin/stdout protocol and `ModelExecutor`:
 
 ```ts
 export interface ModelExecutor {
@@ -342,14 +342,14 @@ export interface ModelExecutor {
 }
 ```
 
-- Produces `aiddWorkflow: Workflow` and a `ReviewDisposition` list with `fixed | deferred | rejected` status, evidence, rationale, and optional tracking URL.
+- Produces an executable `aiddWorkflow(request, emitEvent)` plus a process entrypoint that reads one artifact-path-redacted request from stdin and emits version 1 event/result JSON Lines. Also produces a `ReviewDisposition` list with `fixed | deferred | rejected` status, evidence, rationale, and optional tracking URL.
 
 - [ ] **Step 1: Write failing workflow tests with a scripted executor**
 
 ```ts
 it("stops at needs_info without entering implementation", async () => {
   const executor = scriptedExecutor({ triage: json({ ambiguous: true, questions: ["確認事項"], size: "S", summary: "x" }) });
-  const result = await aiddWorkflow.run(context(executor));
+  const result = await aiddWorkflow(request(executor), emitEvent);
   expect(result.status).toBe("needs_info");
   expect(executor.phases).toEqual(["triage"]);
 });
@@ -363,7 +363,7 @@ it("records each review finding disposition", () => {
 
 Run: `npm test -- --run packages/workflow-aidd/test/workflow.test.ts`
 
-Expected: FAIL because `aiddWorkflow` is not defined.
+Expected: FAIL because `aiddWorkflow` and its protocol entrypoint are not defined.
 
 - [ ] **Step 3: Implement phase orchestration with hard limits**
 
@@ -481,7 +481,7 @@ git commit -m "feat: add GitHub and Docker adapters"
 - Move: `lib/`, `pipeline/`, and existing `tests/*.bats` to `legacy/`
 
 **Interfaces:**
-- Consumes all production adapters, `Controller`, and `aiddWorkflow`.
+- Consumes all production adapters, `Controller`, and the aidd workflow process entrypoint.
 - Produces `aidd-autopilot controller tick`, `aidd-autopilot controller status`, and `aidd-autopilot controller dry-run` CLI commands.
 
 - [ ] **Step 1: Write e2e tests using fixture adapters**

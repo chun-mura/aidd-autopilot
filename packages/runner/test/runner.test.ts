@@ -1,17 +1,15 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { spawn } from "node:child_process";
-import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import {
   InvalidRunRequestError,
   Runner,
-  type ArtifactEventWriter,
-  type Workflow,
+  type WorkflowProcess,
 } from "../src/index.js";
 
 const temporaryDirectories: string[] = [];
@@ -41,7 +39,7 @@ afterEach(async () => {
 describe("Runner", () => {
   it("returns blocked when the workflow emits an invalid result", async () => {
     const { requestPath } = await writeRequest();
-    const workflow: Workflow = { run: async () => ({ status: "finished" }) };
+    const workflow = await writeWorkflowProgram(`send("result", { status: "finished" });`);
 
     const result = await new Runner(workflow).execute(requestPath);
 
@@ -49,55 +47,66 @@ describe("Runner", () => {
     expect(result.failure?.code).toBe("invalid_workflow_result");
   });
 
-  it("does not give workflows the result-finalization capability", async () => {
+  it("does not disclose the artifact directory or finalization capability to the workflow", async () => {
     const { artifactDirectory, request, requestPath } = await writeRequest();
-    const workflow: Workflow = {
-      run: async (context) => {
-        for (const capability of Object.values(context)) {
-          if (
-            typeof capability === "object"
-            && capability !== null
-            && "writeResult" in capability
-            && typeof capability.writeResult === "function"
-          ) {
-            await capability.writeResult({
-              schema_version: 1,
-              run_id: request.run_id,
-              status: "succeeded",
-              finished_at: "2026-08-01T00:00:00.000Z",
-              artifacts: {},
-            });
-          }
-        }
-        return { status: "invalid" };
-      },
-    };
+    const workflow = await writeWorkflowProgram(`
+      const serialized = JSON.stringify(request);
+      send("result", {
+        schema_version: 1,
+        run_id: request.run_id,
+        status: serialized.includes("artifact_dir")
+          || serialized.includes(${JSON.stringify(artifactDirectory)})
+          || Object.values(process.env).some((value) => value?.includes(${JSON.stringify(artifactDirectory)}))
+          || process.argv.some((value) => value.includes(${JSON.stringify(artifactDirectory)}))
+          ? "blocked"
+          : "succeeded",
+        finished_at: "2026-08-01T00:00:00.000Z",
+        artifacts: {}
+      });
+    `);
+    workflow.environment = { ...process.env, AIDD_ARTIFACT_DIRECTORY: artifactDirectory };
+    workflow.arguments = [...(workflow.arguments ?? []), artifactDirectory];
 
     const execution = await new Runner(workflow).execute(requestPath);
 
-    expect(execution.status).toBe("blocked");
-    expect(JSON.parse(await readFile(join(artifactDirectory, "result.json"), "utf8"))).toMatchObject({
-      status: "blocked",
-    });
+    expect(execution.status).toBe("succeeded");
+    expect(execution.run_id).toBe(request.run_id);
   });
 
-  it("writes events before the immutable result", async () => {
+  it("does not inherit an artifact-root working directory into the workflow", async () => {
+    const { artifactDirectory, requestPath } = await writeRequest();
+    const workflow = await writeWorkflowProgram(`
+      send("result", {
+        ...validResult(request.run_id),
+        artifacts: { child_cwd: process.cwd() }
+      });
+    `);
+    const originalWorkingDirectory = process.cwd();
+
+    try {
+      process.chdir(artifactDirectory);
+      const execution = await new Runner(workflow).execute(requestPath);
+
+      expect(execution.status).toBe("succeeded");
+      expect(execution.artifacts.child_cwd).not.toBe(await realpath(artifactDirectory));
+    } finally {
+      process.chdir(originalWorkingDirectory);
+    }
+  });
+
+  it("writes schema-validated child events before the immutable result", async () => {
     const { artifactDirectory, request, requestPath } = await writeRequest();
-    const result: RunResult = {
-      schema_version: 1,
-      run_id: request.run_id,
-      status: "succeeded",
-      finished_at: "2026-08-01T00:00:02.000Z",
-      artifacts: {},
-    };
-    const workflow: Workflow = {
-      run: async ({ eventWriter }) => {
-        expect(await fileExists(join(artifactDirectory, "result.json"))).toBe(false);
-        await eventWriter.appendEvent(event(request.run_id, "phase_started", "2026-08-01T00:00:00.000Z"));
-        await eventWriter.appendEvent(event(request.run_id, "phase_completed", "2026-08-01T00:00:01.000Z"));
-        return result;
-      },
-    };
+    const workflow = await writeWorkflowProgram(`
+      send("event", ${JSON.stringify(event(request.run_id, "phase_started", "2026-08-01T00:00:00.000Z"))});
+      send("event", ${JSON.stringify(event(request.run_id, "phase_completed", "2026-08-01T00:00:01.000Z"))});
+      send("result", {
+        schema_version: 1,
+        run_id: request.run_id,
+        status: "succeeded",
+        finished_at: "2026-08-01T00:00:02.000Z",
+        artifacts: {}
+      });
+    `);
 
     await new Runner(workflow).execute(requestPath);
 
@@ -116,45 +125,94 @@ describe("Runner", () => {
     });
   });
 
-  it("stops the workflow event capability when finalization starts", async () => {
-    const { artifactDirectory, request, requestPath } = await writeRequest();
-    let capturedWriter: ArtifactEventWriter | undefined;
-    const workflow: Workflow = {
-      run: async ({ eventWriter }) => {
-        capturedWriter = eventWriter;
-        return {
-          schema_version: 1,
-          run_id: request.run_id,
-          status: "succeeded",
-          finished_at: "2026-08-01T00:00:00.000Z",
-          artifacts: {},
-        };
-      },
-    };
+  it.each([
+    ["non-JSON output", `process.stdout.write("not-json\\n");`],
+    ["an event without a result", `send("event", ${JSON.stringify(event("run-1", "phase_started", "2026-08-01T00:00:00.000Z"))});`],
+    ["multiple results", `
+      send("result", validResult(request.run_id));
+      send("result", validResult(request.run_id));
+    `],
+    ["an event after the result", `
+      send("result", validResult(request.run_id));
+      send("event", ${JSON.stringify(event("run-1", "phase_completed", "2026-08-01T00:00:01.000Z"))});
+    `],
+    ["an unsupported protocol version", `
+      process.stdout.write(JSON.stringify({ protocol_version: 2, kind: "result", payload: validResult(request.run_id) }) + "\\n");
+    `],
+  ])("finalizes blocked for %s", async (_description, program) => {
+    const { artifactDirectory, requestPath } = await writeRequest();
+    const workflow = await writeWorkflowProgram(program);
 
-    await new Runner(workflow).execute(requestPath);
-    const originalManifest = await readFile(join(artifactDirectory, "manifest.json"), "utf8");
+    const result = await new Runner(workflow).execute(requestPath);
 
-    await expect(capturedWriter!.appendEvent(
-      event(request.run_id, "phase_completed", "2026-08-01T00:00:01.000Z"),
-    )).rejects.toThrow("already finalized");
-    expect(await readFile(join(artifactDirectory, "manifest.json"), "utf8")).toBe(originalManifest);
+    expect(result).toMatchObject({ status: "blocked", failure: { code: "workflow_protocol_error" } });
+    expect(JSON.parse(await readFile(join(artifactDirectory, "result.json"), "utf8"))).toMatchObject({
+      status: "blocked",
+      artifacts: { failure_code: "workflow_protocol_error" },
+    });
   });
 
-  it("rejects an invalid request before invoking the workflow", async () => {
+  it("finalizes blocked when the workflow exits non-zero after a valid result", async () => {
+    const { artifactDirectory, requestPath } = await writeRequest();
+    const workflow = await writeWorkflowProgram(`
+      send("result", validResult(request.run_id));
+      process.exitCode = 9;
+    `);
+
+    const result = await new Runner(workflow).execute(requestPath);
+
+    expect(result).toMatchObject({ status: "blocked", failure: { code: "workflow_process_failed" } });
+    expect(JSON.parse(await readFile(join(artifactDirectory, "result.json"), "utf8"))).toMatchObject({
+      status: "blocked",
+      artifacts: { failure_code: "workflow_process_failed" },
+    });
+  });
+
+  it("finalizes blocked when the workflow exceeds the wall-clock limit", async () => {
+    const { artifactDirectory, requestPath } = await writeRequest({ maxWallClockSeconds: 1 });
+    const workflow = await writeWorkflowProgram(`
+      setInterval(() => undefined, 10_000);
+    `);
+
+    const result = await new Runner(workflow).execute(requestPath);
+
+    expect(result).toMatchObject({
+      status: "blocked",
+      failure: {
+        code: "workflow_process_failed",
+        errors: ["Workflow exceeded max_wall_clock_seconds (1)"],
+      },
+    });
+    expect(JSON.parse(await readFile(join(artifactDirectory, "result.json"), "utf8"))).toMatchObject({
+      status: "blocked",
+      artifacts: { failure_code: "workflow_process_failed" },
+    });
+  });
+
+  it("rejects an invalid child event without appending it and finalizes blocked", async () => {
+    const { artifactDirectory, requestPath } = await writeRequest();
+    const workflow = await writeWorkflowProgram(`
+      send("event", { schema_version: 1, run_id: request.run_id, type: "made_up", occurred_at: "2026-08-01T00:00:00.000Z" });
+      send("result", validResult(request.run_id));
+    `);
+
+    const result = await new Runner(workflow).execute(requestPath);
+
+    expect(result).toMatchObject({ status: "blocked", failure: { code: "workflow_protocol_error" } });
+    await expect(readFile(join(artifactDirectory, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects an invalid request before spawning the workflow", async () => {
     const artifactDirectory = await makeTemporaryDirectory();
     const requestPath = join(artifactDirectory, "request.json");
+    const markerPath = join(artifactDirectory, "invoked");
     await writeFile(requestPath, JSON.stringify({ schema_version: 1, run_id: "run-1" }));
-    let invoked = false;
-    const workflow: Workflow = {
-      run: async () => {
-        invoked = true;
-        return {};
-      },
-    };
+    const workflow = await writeWorkflowProgram(`
+      await import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(markerPath)}, "yes"));
+    `);
 
     await expect(new Runner(workflow).execute(requestPath)).rejects.toBeInstanceOf(InvalidRunRequestError);
-    expect(invoked).toBe(false);
+    expect(await fileExists(markerPath)).toBe(false);
     expect(await fileExists(join(artifactDirectory, "result.json"))).toBe(false);
   });
 
@@ -165,65 +223,40 @@ describe("Runner", () => {
       ...request,
       workspace: { ...request.workspace, artifact_dir: redirectedDirectory },
     })}\n`);
-    let invoked = false;
-    const workflow: Workflow = {
-      run: async () => {
-        invoked = true;
-        return {};
-      },
-    };
+    const workflow = await writeWorkflowProgram(`send("result", validResult(request.run_id));`);
 
     await expect(new Runner(workflow).execute(requestPath)).rejects.toThrow("artifact_dir");
-    expect(invoked).toBe(false);
     expect(await fileExists(join(redirectedDirectory, "result.json"))).toBe(false);
   });
 
-  it("fails before invoking the workflow when a result already exists", async () => {
+  it("fails before spawning the workflow when a result already exists", async () => {
     const { artifactDirectory, requestPath } = await writeRequest();
+    const markerPath = join(artifactDirectory, "invoked");
     const originalResult = "existing immutable result\n";
     const originalManifest = "existing manifest\n";
     await writeFile(join(artifactDirectory, "result.json"), originalResult);
     await writeFile(join(artifactDirectory, "manifest.json"), originalManifest);
-    let invoked = false;
-    const workflow: Workflow = {
-      run: async () => {
-        invoked = true;
-        return {};
-      },
-    };
+    const workflow = await writeWorkflowProgram(`
+      await import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(markerPath)}, "yes"));
+    `);
 
     await expect(new Runner(workflow).execute(requestPath)).rejects.toThrow("already finalized");
-    expect(invoked).toBe(false);
+    expect(await fileExists(markerPath)).toBe(false);
     expect(await readFile(join(artifactDirectory, "result.json"), "utf8")).toBe(originalResult);
     expect(await readFile(join(artifactDirectory, "manifest.json"), "utf8")).toBe(originalManifest);
   });
 
-  it("rejects a symlink artifact root before invoking the workflow", async () => {
+  it("rejects a symlink artifact root before spawning the workflow", async () => {
     const realArtifactDirectory = await makeTemporaryDirectory();
     const linkParent = await makeTemporaryDirectory();
     const artifactDirectory = join(linkParent, "artifacts");
     await symlink(realArtifactDirectory, artifactDirectory);
     const requestPath = join(artifactDirectory, "request.json");
-    const request: RunRequest = {
-      schema_version: 1,
-      run_id: "run-1",
-      task: { provider: "fixture", repository: "owner/repo", issue_number: 7 },
-      issue_context: { title: "Implement it", body: "", comments: [] },
-      workflow: { id: "fixture", version: "1" },
-      limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 },
-      workspace: { branch: "aidd/issue-7", artifact_dir: artifactDirectory },
-    };
+    const request = runRequest(artifactDirectory);
     await writeFile(requestPath, `${JSON.stringify(request)}\n`);
-    let invoked = false;
-    const workflow: Workflow = {
-      run: async () => {
-        invoked = true;
-        return {};
-      },
-    };
+    const workflow = await writeWorkflowProgram(`send("result", validResult(request.run_id));`);
 
     await expect(new Runner(workflow).execute(requestPath)).rejects.toThrow("symbolic link");
-    expect(invoked).toBe(false);
     expect(await fileExists(join(realArtifactDirectory, "result.json"))).toBe(false);
   });
 });
@@ -231,37 +264,25 @@ describe("Runner", () => {
 describe("runner CLI", () => {
   it("exits 0 for a valid finalized result", async () => {
     const { requestPath } = await writeRequest();
-    const workflowModule = await writeWorkflowModule(`
-      export const workflow = {
-        async run({ request }) {
-          return {
-            schema_version: 1,
-            run_id: request.run_id,
-            status: "succeeded",
-            finished_at: "2026-08-01T00:00:00.000Z",
-            artifacts: {}
-          };
-        }
-      };
-    `);
+    const workflow = await writeWorkflowProgram(`send("result", validResult(request.run_id));`);
 
-    expect(await runCli(requestPath, workflowModule)).toBe(0);
+    expect(await runCli(requestPath, workflow)).toBe(0);
   });
 
   it("exits 2 for invalid request input", async () => {
     const directory = await makeTemporaryDirectory();
     const requestPath = join(directory, "request.json");
     await writeFile(requestPath, "{}\n");
-    const workflowModule = await writeWorkflowModule("export const workflow = { async run() { return {}; } };\n");
+    const workflow = await writeWorkflowProgram(`send("result", validResult(request.run_id));`);
 
-    expect(await runCli(requestPath, workflowModule)).toBe(2);
+    expect(await runCli(requestPath, workflow)).toBe(2);
   });
 
-  it("exits 3 for an invalid workflow result", async () => {
+  it("exits 3 for invalid workflow protocol output", async () => {
     const { requestPath } = await writeRequest();
-    const workflowModule = await writeWorkflowModule("export const workflow = { async run() { return { status: 'done' }; } };\n");
+    const workflow = await writeWorkflowProgram(`process.stdout.write("invalid\\n");`);
 
-    expect(await runCli(requestPath, workflowModule)).toBe(3);
+    expect(await runCli(requestPath, workflow)).toBe(3);
   });
 });
 
@@ -269,21 +290,25 @@ function event(runId: string, type: "phase_started" | "phase_completed", occurre
   return { schema_version: 1 as const, run_id: runId, type, occurred_at: occurredAt, phase: "workflow" };
 }
 
-async function writeRequest(): Promise<{
-  artifactDirectory: string;
-  request: RunRequest;
-  requestPath: string;
-}> {
-  const artifactDirectory = await makeTemporaryDirectory();
-  const request: RunRequest = {
+function runRequest(artifactDirectory: string, maxWallClockSeconds = 60): RunRequest {
+  return {
     schema_version: 1,
     run_id: "run-1",
     task: { provider: "fixture", repository: "owner/repo", issue_number: 7 },
     issue_context: { title: "Implement it", body: "", comments: [] },
     workflow: { id: "fixture", version: "1" },
-    limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 },
+    limits: { max_usd: 1, max_wall_clock_seconds: maxWallClockSeconds, max_attempts: 1 },
     workspace: { branch: "aidd/issue-7", artifact_dir: artifactDirectory },
   };
+}
+
+async function writeRequest(options: { maxWallClockSeconds?: number } = {}): Promise<{
+  artifactDirectory: string;
+  request: RunRequest;
+  requestPath: string;
+}> {
+  const artifactDirectory = await makeTemporaryDirectory();
+  const request = runRequest(artifactDirectory, options.maxWallClockSeconds);
   const requestPath = join(artifactDirectory, "request.json");
   await writeFile(requestPath, `${JSON.stringify(request)}\n`);
   return { artifactDirectory, request, requestPath };
@@ -305,17 +330,34 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-async function writeWorkflowModule(source: string): Promise<string> {
+async function writeWorkflowProgram(program: string): Promise<WorkflowProcess> {
   const directory = await makeTemporaryDirectory();
   const path = join(directory, "workflow.mjs");
-  await writeFile(path, source);
-  return pathToFileURL(path).href;
+  await writeFile(path, `
+    let input = "";
+    for await (const chunk of process.stdin) input += chunk;
+    const request = JSON.parse(input);
+    const send = (kind, payload) => process.stdout.write(JSON.stringify({ protocol_version: 1, kind, payload }) + "\\n");
+    const validResult = (runId) => ({
+      schema_version: 1,
+      run_id: runId,
+      status: "succeeded",
+      finished_at: "2026-08-01T00:00:00.000Z",
+      artifacts: {}
+    });
+    ${program}
+  `);
+  return { command: process.execPath, arguments: [path] };
 }
 
-async function runCli(requestPath: string, workflowModule: string): Promise<number> {
+async function runCli(requestPath: string, workflow: WorkflowProcess): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(repositoryRoot, "packages/runner/dist/cli.js"), "--request", requestPath], {
-      env: { ...process.env, AIDD_RUNNER_WORKFLOW_MODULE: workflowModule },
+      env: {
+        ...process.env,
+        AIDD_RUNNER_WORKFLOW_COMMAND: workflow.command,
+        AIDD_RUNNER_WORKFLOW_ARGUMENTS: JSON.stringify(workflow.arguments ?? []),
+      },
       stdio: "ignore",
     });
     child.once("error", reject);

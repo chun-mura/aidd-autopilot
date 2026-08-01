@@ -1,27 +1,35 @@
-import { readFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { readFile, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, parse, relative, resolve } from "node:path";
 import {
+  validateRunEvent,
   validateRunRequest,
   validateRunResult,
   type RunRequest,
   type RunResult,
 } from "@aidd-autopilot/contracts";
-import {
-  createRunnerArtifactSession,
-  type ArtifactEventWriter,
-} from "./artifact-store.js";
+import { createRunnerArtifactSession } from "./artifact-store.js";
 
-export interface WorkflowContext {
-  request: RunRequest;
-  eventWriter: ArtifactEventWriter;
+const MAXIMUM_PROTOCOL_LINE_BYTES = 1024 * 1024;
+
+export type WorkflowRunRequest = Omit<RunRequest, "workspace"> & {
+  workspace: Omit<RunRequest["workspace"], "artifact_dir">;
+};
+
+export interface WorkflowProcess {
+  command: string;
+  arguments?: readonly string[];
+  environment?: NodeJS.ProcessEnv;
+  workingDirectory?: string;
 }
 
-export interface Workflow {
-  run(context: WorkflowContext): Promise<unknown>;
-}
+export type RunnerFailureCode =
+  | "invalid_workflow_result"
+  | "workflow_process_failed"
+  | "workflow_protocol_error";
 
 export interface RunnerFailure {
-  code: "invalid_workflow_result";
+  code: RunnerFailureCode;
   errors: string[];
 }
 
@@ -40,11 +48,31 @@ export class InvalidRunRequestError extends Error {
   }
 }
 
+class WorkflowProtocolError extends Error {
+  constructor(
+    message: string,
+    readonly failureCode: Extract<RunnerFailureCode, "invalid_workflow_result" | "workflow_protocol_error"> = "workflow_protocol_error",
+  ) {
+    super(message);
+    this.name = "WorkflowProtocolError";
+  }
+}
+
+interface ProcessCompletion {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  error?: Error;
+}
+
+interface ProtocolState {
+  result?: RunResult;
+}
+
 export class Runner {
   private readonly now: () => Date;
 
   constructor(
-    private readonly workflow: Workflow,
+    private readonly workflow: WorkflowProcess,
     dependencies: RunnerDependencies = {},
   ) {
     this.now = dependencies.now ?? (() => new Date());
@@ -53,26 +81,210 @@ export class Runner {
   async execute(requestPath: string): Promise<RunnerExecutionResult> {
     const request = await this.readRequest(requestPath);
     const artifactSession = await createRunnerArtifactSession(request.workspace.artifact_dir);
-    const untrustedResult = await this.workflow.run({ request, eventWriter: artifactSession.eventWriter });
-    const validatedResult = validateRunResult(untrustedResult);
+    const execution = await this.executeWorkflow(request, artifactSession.eventWriter.appendEvent);
 
-    if (!validatedResult.ok || validatedResult.value.run_id !== request.run_id) {
-      const errors = validatedResult.ok
-        ? [`/run_id must equal request run_id ${request.run_id}`]
-        : validatedResult.errors;
-      const result: RunResult = {
-        schema_version: 1,
-        run_id: request.run_id,
-        status: "blocked",
-        finished_at: this.now().toISOString(),
-        artifacts: { failure_code: "invalid_workflow_result" },
-      };
-      await artifactSession.finalize(result);
-      return { ...result, failure: { code: "invalid_workflow_result", errors } };
+    const finalized = execution.failure === undefined
+      ? execution.result
+      : this.blockedResult(request.run_id, execution.failure.code);
+    await artifactSession.finalize(finalized);
+    return execution.failure === undefined
+      ? finalized
+      : { ...finalized, failure: execution.failure };
+  }
+
+  private async executeWorkflow(
+    request: RunRequest,
+    appendEvent: (event: unknown) => Promise<void>,
+  ): Promise<{ result: RunResult; failure?: RunnerFailure }> {
+    const artifactDirectory = await realpath(request.workspace.artifact_dir);
+    const configuredWorkingDirectory = this.workflow.workingDirectory
+      ?? request.workspace.working_dir
+      ?? process.cwd();
+    const canonicalWorkingDirectory = await realpath(configuredWorkingDirectory).catch(() => {
+      return resolve(configuredWorkingDirectory);
+    });
+    const workingDirectory = pathIsAtOrBelow(canonicalWorkingDirectory, artifactDirectory)
+      ? parse(artifactDirectory).root
+      : configuredWorkingDirectory;
+    const artifactReferences = [resolve(request.workspace.artifact_dir), artifactDirectory];
+    const workflowArguments = (this.workflow.arguments ?? []).filter((argument) => {
+      return !containsArtifactReference(argument, artifactReferences);
+    });
+    const child = spawn(this.workflow.command, [...workflowArguments], {
+      cwd: workingDirectory,
+      env: environmentWithoutArtifact(this.workflow.environment ?? process.env, artifactReferences),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stderr.resume();
+
+    const completion = new Promise<ProcessCompletion>((resolveCompletion) => {
+      let settled = false;
+      child.once("error", (error) => {
+        if (!settled) {
+          settled = true;
+          resolveCompletion({ exitCode: null, signal: null, error });
+        }
+      });
+      child.once("close", (exitCode, signal) => {
+        child.stdout.destroy();
+        if (!settled) {
+          settled = true;
+          resolveCompletion({ exitCode, signal });
+        }
+      });
+    });
+
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(`${JSON.stringify(workflowRequest(request))}\n`);
+
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+    }, request.limits.max_wall_clock_seconds * 1000);
+    timeout.unref();
+
+    const state: ProtocolState = {};
+    let failure: RunnerFailure | undefined;
+    try {
+      await this.consumeProtocol(child.stdout, request.run_id, state, appendEvent);
+    } catch (error: unknown) {
+      if (timedOut) {
+        // The forced stdout close may reject the async iterator; timeout classification wins.
+      } else if (!(error instanceof WorkflowProtocolError)) {
+        child.kill("SIGKILL");
+        child.stdout.destroy();
+        await completion;
+        clearTimeout(timeout);
+        throw error;
+      } else {
+        failure = {
+          code: error.failureCode,
+          errors: [error.message],
+        };
+        child.kill("SIGKILL");
+        child.stdout.destroy();
+      }
     }
 
-    await artifactSession.finalize(validatedResult.value);
-    return validatedResult.value;
+    const completed = await completion;
+    clearTimeout(timeout);
+    if (failure === undefined && timedOut) {
+      failure = {
+        code: "workflow_process_failed",
+        errors: [`Workflow exceeded max_wall_clock_seconds (${request.limits.max_wall_clock_seconds})`],
+      };
+    }
+    if (failure === undefined && completed.error !== undefined) {
+      failure = { code: "workflow_process_failed", errors: [completed.error.message] };
+    }
+    if (failure === undefined && completed.exitCode !== 0) {
+      const termination = completed.signal === null
+        ? `exit code ${String(completed.exitCode)}`
+        : `signal ${completed.signal}`;
+      failure = { code: "workflow_process_failed", errors: [`Workflow exited with ${termination}`] };
+    }
+    if (failure === undefined && state.result === undefined) {
+      failure = { code: "workflow_protocol_error", errors: ["Workflow exited without a result message"] };
+    }
+
+    return {
+      result: state.result ?? this.blockedResult(request.run_id, failure?.code ?? "workflow_protocol_error"),
+      ...(failure === undefined ? {} : { failure }),
+    };
+  }
+
+  private async consumeProtocol(
+    stdout: NodeJS.ReadableStream,
+    runId: string,
+    state: ProtocolState,
+    appendEvent: (event: unknown) => Promise<void>,
+  ): Promise<void> {
+    let buffered = Buffer.alloc(0);
+    for await (const rawChunk of stdout) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as string);
+      buffered = Buffer.concat([buffered, chunk]);
+      const firstNewline = buffered.indexOf(0x0a);
+      if (
+        (firstNewline < 0 && buffered.length > MAXIMUM_PROTOCOL_LINE_BYTES)
+        || firstNewline > MAXIMUM_PROTOCOL_LINE_BYTES
+      ) {
+        throw new WorkflowProtocolError("Workflow protocol line exceeds 1 MiB");
+      }
+
+      let newline = buffered.indexOf(0x0a);
+      while (newline >= 0) {
+        const line = buffered.subarray(0, newline);
+        buffered = buffered.subarray(newline + 1);
+        await this.consumeProtocolLine(line.toString("utf8"), runId, state, appendEvent);
+        newline = buffered.indexOf(0x0a);
+      }
+    }
+
+    if (buffered.length > 0) {
+      if (buffered.length > MAXIMUM_PROTOCOL_LINE_BYTES) {
+        throw new WorkflowProtocolError("Workflow protocol line exceeds 1 MiB");
+      }
+      await this.consumeProtocolLine(buffered.toString("utf8"), runId, state, appendEvent);
+    }
+  }
+
+  private async consumeProtocolLine(
+    line: string,
+    runId: string,
+    state: ProtocolState,
+    appendEvent: (event: unknown) => Promise<void>,
+  ): Promise<void> {
+    let message: unknown;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      throw new WorkflowProtocolError("Workflow emitted non-JSON output");
+    }
+    if (!isProtocolMessage(message)) {
+      throw new WorkflowProtocolError("Workflow emitted an invalid protocol message");
+    }
+    if (state.result !== undefined) {
+      throw new WorkflowProtocolError("Workflow emitted output after its final result");
+    }
+
+    if (message.kind === "event") {
+      const validated = validateRunEvent(message.payload);
+      if (!validated.ok) {
+        throw new WorkflowProtocolError(`Invalid workflow event: ${validated.errors.join("; ")}`);
+      }
+      if (validated.value.run_id !== runId) {
+        throw new WorkflowProtocolError(`Workflow event run_id must equal request run_id ${runId}`);
+      }
+      await appendEvent(validated.value);
+      return;
+    }
+
+    const validated = validateRunResult(message.payload);
+    if (!validated.ok) {
+      throw new WorkflowProtocolError(
+        `Invalid workflow result: ${validated.errors.join("; ")}`,
+        "invalid_workflow_result",
+      );
+    }
+    if (validated.value.run_id !== runId) {
+      throw new WorkflowProtocolError(
+        `Invalid workflow result: /run_id must equal request run_id ${runId}`,
+        "invalid_workflow_result",
+      );
+    }
+    state.result = validated.value;
+  }
+
+  private blockedResult(runId: string, failureCode: RunnerFailureCode): RunResult {
+    return {
+      schema_version: 1,
+      run_id: runId,
+      status: "blocked",
+      finished_at: this.now().toISOString(),
+      artifacts: { failure_code: failureCode },
+    };
   }
 
   private async readRequest(requestPath: string): Promise<RunRequest> {
@@ -90,4 +302,43 @@ export class Runner {
     }
     return validated.value;
   }
+}
+
+function workflowRequest(request: RunRequest): WorkflowRunRequest {
+  const { artifact_dir: _artifactDirectory, ...workspace } = request.workspace;
+  return { ...request, workspace };
+}
+
+function isProtocolMessage(value: unknown): value is {
+  protocol_version: 1;
+  kind: "event" | "result";
+  payload: unknown;
+} {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return keys.length === 3
+    && keys[0] === "kind"
+    && keys[1] === "payload"
+    && keys[2] === "protocol_version"
+    && record.protocol_version === 1
+    && (record.kind === "event" || record.kind === "result");
+}
+
+function environmentWithoutArtifact(
+  environment: NodeJS.ProcessEnv,
+  artifactDirectories: readonly string[],
+): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(environment).filter(([, value]) => {
+    return value === undefined || !containsArtifactReference(value, artifactDirectories);
+  }));
+}
+
+function containsArtifactReference(value: string, artifactDirectories: readonly string[]): boolean {
+  return artifactDirectories.some((directory) => value.includes(directory));
+}
+
+function pathIsAtOrBelow(candidate: string, parent: string): boolean {
+  const relativePath = relative(parent, candidate);
+  return relativePath === "" || (!relativePath.startsWith("..") && !isAbsolute(relativePath));
 }
