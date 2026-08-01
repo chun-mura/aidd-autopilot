@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,7 +56,6 @@ describe("Runner", () => {
         run_id: request.run_id,
         status: serialized.includes("artifact_dir")
           || serialized.includes(${JSON.stringify(artifactDirectory)})
-          || Object.values(process.env).some((value) => value?.includes(${JSON.stringify(artifactDirectory)}))
           || process.argv.some((value) => value.includes(${JSON.stringify(artifactDirectory)}))
           ? "blocked"
           : "succeeded",
@@ -64,13 +63,94 @@ describe("Runner", () => {
         artifacts: {}
       });
     `);
-    workflow.environment = { ...process.env, AIDD_ARTIFACT_DIRECTORY: artifactDirectory };
     workflow.arguments = [...(workflow.arguments ?? []), artifactDirectory];
 
     const execution = await new Runner(workflow).execute(requestPath);
 
     expect(execution.status).toBe("succeeded");
     expect(execution.run_id).toBe(request.run_id);
+  });
+
+  it("rejects a request whose working directory is inside the artifact root", async () => {
+    const { artifactDirectory, request, requestPath } = await writeRequest();
+    const markerPath = join(artifactDirectory, "invoked");
+    await writeFile(requestPath, `${JSON.stringify({
+      ...request,
+      workspace: { ...request.workspace, working_dir: artifactDirectory },
+    })}\n`);
+    const workflow = await writeWorkflowProgram(`
+      await import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(markerPath)}, "yes"));
+      send("result", validResult(request.run_id));
+    `);
+
+    await expect(new Runner(workflow).execute(requestPath)).rejects.toThrow("working_dir");
+    expect(await fileExists(markerPath)).toBe(false);
+  });
+
+  it("rejects a request string containing the canonical artifact root", async () => {
+    const realParent = await makeTemporaryDirectory();
+    const linkContainer = await makeTemporaryDirectory();
+    const realArtifactDirectory = join(realParent, "artifacts");
+    await mkdir(realArtifactDirectory);
+    const linkedParent = join(linkContainer, "current");
+    await symlink(realParent, linkedParent);
+    const declaredArtifactDirectory = join(linkedParent, "artifacts");
+    const requestPath = join(declaredArtifactDirectory, "request.json");
+    const request = runRequest(declaredArtifactDirectory);
+    const canonicalArtifactDirectory = await realpath(declaredArtifactDirectory);
+    request.issue_context.body = `read ${canonicalArtifactDirectory}/secret`;
+    await writeFile(requestPath, `${JSON.stringify(request)}\n`);
+    const markerPath = join(realArtifactDirectory, "invoked");
+    const workflow = await writeWorkflowProgram(`
+      await import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(markerPath)}, "yes"));
+      send("result", validResult(request.run_id));
+    `);
+
+    await expect(new Runner(workflow).execute(requestPath)).rejects.toThrow("artifact root");
+    expect(await fileExists(markerPath)).toBe(false);
+  });
+
+  it.each(["key", "value"] as const)("rejects an environment %s containing the artifact root", async (position) => {
+    const { artifactDirectory, requestPath } = await writeRequest();
+    const markerPath = join(artifactDirectory, "invoked");
+    const workflow = await writeWorkflowProgram(`
+      await import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(markerPath)}, "yes"));
+      send("result", validResult(request.run_id));
+    `);
+    workflow.environment = position === "key"
+      ? { [`LEAK_${artifactDirectory}`]: "safe" }
+      : { SAFE_NAME: `leak:${artifactDirectory}` };
+
+    await expect(new Runner(workflow).execute(requestPath)).rejects.toThrow("environment");
+    expect(await fileExists(markerPath)).toBe(false);
+  });
+
+  it("rejects a workflow command whose canonical path is inside the artifact root", async () => {
+    const { artifactDirectory, requestPath } = await writeRequest();
+    const executablePath = join(artifactDirectory, "workflow");
+    const markerPath = join(artifactDirectory, "invoked");
+    await writeFile(executablePath, `#!${process.execPath}\nawait import("node:fs/promises").then(({ writeFile }) => writeFile(${JSON.stringify(markerPath)}, "yes"));\n`);
+    await chmod(executablePath, 0o700);
+    const aliasDirectory = await makeTemporaryDirectory();
+    const commandAlias = join(aliasDirectory, "workflow");
+    await symlink(executablePath, commandAlias);
+
+    await expect(new Runner({ command: commandAlias }).execute(requestPath)).rejects.toThrow("command");
+    expect(await fileExists(markerPath)).toBe(false);
+  });
+
+  it("uses an artifact-independent argv0 for the workflow", async () => {
+    const { requestPath } = await writeRequest();
+    const workflow = await writeWorkflowProgram(`
+      send("result", {
+        ...validResult(request.run_id),
+        artifacts: { argv0: process.argv0 }
+      });
+    `);
+
+    const execution = await new Runner(workflow).execute(requestPath);
+
+    expect(execution.artifacts.argv0).toBe("aidd-autopilot-workflow");
   });
 
   it("does not inherit an artifact-root working directory into the workflow", async () => {

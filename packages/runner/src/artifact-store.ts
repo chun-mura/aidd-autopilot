@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   lstat,
+  link as nodeLink,
   mkdir,
   open,
   readdir,
@@ -37,6 +38,10 @@ interface RunnerArtifactSession {
   finalize(result: RunResult): Promise<ArtifactManifest>;
 }
 
+interface ArtifactCoordinatorDependencies {
+  link?: (existingPath: string, newPath: string) => Promise<void>;
+}
+
 /** Public workflow-facing capability. Result finalization is deliberately absent. */
 export class ArtifactStore implements ArtifactEventWriter {
   readonly #coordinator: ArtifactCoordinator;
@@ -51,8 +56,11 @@ export class ArtifactStore implements ArtifactEventWriter {
 }
 
 /** Internal factory used by Runner; it is intentionally not re-exported by the package. */
-export async function createRunnerArtifactSession(artifactDirectory: string): Promise<RunnerArtifactSession> {
-  const coordinator = new ArtifactCoordinator(artifactDirectory);
+export async function createRunnerArtifactSession(
+  artifactDirectory: string,
+  dependencies: ArtifactCoordinatorDependencies = {},
+): Promise<RunnerArtifactSession> {
+  const coordinator = new ArtifactCoordinator(artifactDirectory, dependencies);
   await coordinator.assertOpen();
   return {
     eventWriter: Object.freeze({
@@ -67,7 +75,14 @@ class ArtifactCoordinator {
   private rootIdentityPromise: Promise<RootIdentity> | undefined;
   private operationTail: Promise<void> = Promise.resolve();
 
-  constructor(private readonly declaredRoot: string) {}
+  private readonly link: (existingPath: string, newPath: string) => Promise<void>;
+
+  constructor(
+    private readonly declaredRoot: string,
+    dependencies: ArtifactCoordinatorDependencies = {},
+  ) {
+    this.link = dependencies.link ?? nodeLink;
+  }
 
   async assertOpen(): Promise<void> {
     const root = await this.verifiedRoot();
@@ -188,10 +203,12 @@ class ArtifactCoordinator {
         await file.close();
       }
 
-      if (refuseExisting && await pathExists(targetPath)) {
-        throw new Error("Run result already exists");
+      if (refuseExisting) {
+        await this.link(temporaryPath, targetPath);
+        await rm(temporaryPath);
+      } else {
+        await rename(temporaryPath, targetPath);
       }
-      await rename(temporaryPath, targetPath);
       await this.syncDirectory(root);
     } catch (error) {
       await rm(temporaryPath, { force: true });
