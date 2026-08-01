@@ -1,41 +1,65 @@
 #!/bin/bash
 set -euo pipefail
 AP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOCK_PATH="$AP_ROOT/image/vendor/LOCK.json"
+VENDOR_ROOT="${AP_VENDOR_ROOT:-$AP_ROOT/image/vendor}"
+LOCK_PATH="${AP_VENDOR_LOCK:-$VENDOR_ROOT/LOCK.json}"
 
-tree_digest() {
-  (
-    cd "$1"
-    find . -type f -print0 \
-      | LC_ALL=C sort -z \
-      | xargs -0 shasum -a 256 \
-      | shasum -a 256 \
-      | awk '{print $1}'
-  )
+git_tree() {
+  local vendor_path="$1"
+  local temporary_repository
+  temporary_repository="$(mktemp -d "${TMPDIR:-/tmp}/aidd-vendor-git.XXXXXX")"
+  git init --bare -q "$temporary_repository/repository.git"
+  mkdir "$temporary_repository/repository.git/info"
+  printf '%s\n' '* -text -filter -ident -working-tree-encoding' \
+    > "$temporary_repository/repository.git/info/attributes"
+  GIT_INDEX_FILE="$temporary_repository/index" git \
+    -c core.autocrlf=false \
+    -c core.attributesfile=/dev/null \
+    -c core.filemode=true \
+    -c core.symlinks=true \
+    --git-dir="$temporary_repository/repository.git" \
+    --work-tree="$vendor_path" \
+    add --all --force .
+  GIT_INDEX_FILE="$temporary_repository/index" git \
+    --git-dir="$temporary_repository/repository.git" \
+    write-tree
+  rm -rf "$temporary_repository"
 }
 
 jq -e '
-  .schema_version == 1 and
+  .schema_version == 2 and
   (.sources | type == "array" and length > 0) and
   all(.sources[];
     (.name | type == "string" and length > 0) and
     (.directory | type == "string" and test("^[A-Za-z0-9._-]+$")) and
     (.commit | type == "string" and test("^[0-9a-f]{40}$")) and
-    (.tree_sha256 | type == "string" and test("^[0-9a-f]{64}$")))
+    (.git_tree | type == "string" and test("^[0-9a-f]{40}$")) and
+    (.commit_object | type == "string" and test("^provenance/[A-Za-z0-9._-]+[.]commit$")))
 ' "$LOCK_PATH" > /dev/null
 
-while IFS=$'\t' read -r directory expected; do
-  vendor_path="$AP_ROOT/image/vendor/$directory"
+while IFS=$'\t' read -r directory expected_commit expected_tree commit_object; do
+  vendor_path="$VENDOR_ROOT/$directory"
+  commit_path="$VENDOR_ROOT/$commit_object"
   [ -d "$vendor_path" ] || {
     echo "build-image: missing vendor directory: $directory" >&2
     exit 1
   }
-  actual="$(tree_digest "$vendor_path")"
-  [ "$actual" = "$expected" ] || {
-    echo "build-image: vendor tree does not match LOCK.json: $directory" >&2
+  [ -f "$commit_path" ] || {
+    echo "build-image: missing vendor commit object: $directory" >&2
     exit 1
   }
-done < <(jq -r '.sources[] | [.directory, .tree_sha256] | @tsv' "$LOCK_PATH")
+  actual_commit="$(git hash-object -t commit "$commit_path")"
+  recorded_tree="$(awk 'NR == 1 && $1 == "tree" { print $2 }' "$commit_path")"
+  [ "$actual_commit" = "$expected_commit" ] && [ "$recorded_tree" = "$expected_tree" ] || {
+    echo "build-image: vendor commit provenance does not match LOCK.json: $directory" >&2
+    exit 1
+  }
+  actual_tree="$(git_tree "$vendor_path")"
+  [ "$actual_tree" = "$expected_tree" ] || {
+    echo "build-image: vendor Git tree does not match LOCK.json: $directory" >&2
+    exit 1
+  }
+done < <(jq -r '.sources[] | [.directory, .commit, .git_tree, .commit_object] | @tsv' "$LOCK_PATH")
 
 lock_digest="$(shasum -a 256 "$LOCK_PATH" | awk '{print $1}')"
 lock_tag="aidd-autopilot-runner:lock-$lock_digest"

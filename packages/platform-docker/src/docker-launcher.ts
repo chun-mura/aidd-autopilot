@@ -136,28 +136,36 @@ export class DockerRunnerLauncher implements RunnerLauncher {
 
   async collect(run: LaunchedRun): Promise<unknown> {
     const active = this.activeRuns.get(run.run_id) ?? await this.recoverActiveRun(run.run_id);
+    if (active === undefined) throw new Error(`Runner is not recoverable: ${run.run_id}`);
+    this.activeRuns.set(run.run_id, active);
+    const waited = await this.commandRunner.run({
+      command: this.runtime,
+      arguments: ["wait", active.containerId],
+      environment: dockerHostEnvironment(this.environment),
+    });
+    if (waited.exitCode !== 0) throw new Error(`Failed to wait for the runner: ${run.run_id}`);
     try {
-      await this.commandRunner.run({
-        command: this.runtime,
-        arguments: ["wait", active.containerId],
-        environment: dockerHostEnvironment(this.environment),
-      });
-      try {
-        return JSON.parse(await readFile(active.resultPath, "utf8")) as unknown;
-      } catch {
-        throw new Error(`Runner exited without a readable result: ${run.run_id}`);
-      }
-    } finally {
-      await this.commandRunner.run({
-        command: this.runtime,
-        arguments: ["rm", "-f", active.containerId],
-        environment: dockerHostEnvironment(this.environment),
-      });
-      this.activeRuns.delete(run.run_id);
+      return JSON.parse(await readFile(active.resultPath, "utf8")) as unknown;
+    } catch {
+      throw new Error(`Runner exited without a readable result: ${run.run_id}`);
     }
   }
 
-  private async recoverActiveRun(runId: string): Promise<ActiveRun> {
+  async cleanup(run: LaunchedRun): Promise<void> {
+    const active = this.activeRuns.get(run.run_id) ?? await this.recoverActiveRun(run.run_id, true);
+    if (active === undefined) return;
+    const removed = await this.commandRunner.run({
+      command: this.runtime,
+      arguments: ["rm", "-f", active.containerId],
+      environment: dockerHostEnvironment(this.environment),
+    });
+    if (removed.exitCode !== 0 && !isMissingContainer(removed.stderr)) {
+      throw new Error(`Failed to clean up the runner: ${run.run_id}`);
+    }
+    this.activeRuns.delete(run.run_id);
+  }
+
+  private async recoverActiveRun(runId: string, missingIsComplete = false): Promise<ActiveRun | undefined> {
     const containerId = containerNameFor(runId);
     const inspected = await this.commandRunner.run({
       command: this.runtime,
@@ -169,6 +177,7 @@ export class DockerRunnerLauncher implements RunnerLauncher {
       ],
       environment: dockerHostEnvironment(this.environment),
     });
+    if (inspected.exitCode !== 0 && missingIsComplete && isMissingContainer(inspected.stderr)) return undefined;
     const [recordedRunId, resultPath] = inspected.stdout.trim().split("\n");
     if (
       inspected.exitCode !== 0
@@ -220,6 +229,10 @@ export class DockerRunnerLauncher implements RunnerLauncher {
       [this.modelCredentialEnvironmentName]: modelToken,
     };
   }
+}
+
+function isMissingContainer(stderr: string): boolean {
+  return /no such (?:object|container)/iu.test(stderr);
 }
 
 export class ExecFileCommandRunner implements CommandRunner {

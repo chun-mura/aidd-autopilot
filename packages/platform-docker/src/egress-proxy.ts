@@ -26,9 +26,11 @@ export class EgressProxy implements EgressBinding {
   }
 
   async ensure(): Promise<void> {
-    const network = await this.run(["network", "inspect", NETWORK_NAME]);
+    const network = await this.run(["network", "inspect", "--format", "{{.Internal}}", NETWORK_NAME]);
     if (network.exitCode !== 0) {
       this.requireSuccess(await this.run(["network", "create", "--internal", NETWORK_NAME]), "create internal Docker network");
+    } else if (network.stdout.trim() !== "true") {
+      throw new Error("Existing egress network is not internal");
     }
 
     const inspected = await this.run([
