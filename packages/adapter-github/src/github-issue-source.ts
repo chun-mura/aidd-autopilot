@@ -83,11 +83,7 @@ export class GitHubIssueSource implements IssueSource {
         path: "/repos/{owner}/{repo}/issues/{issue_number}",
         parameters,
       }),
-      this.transport.request<GitHubComment[]>({
-        method: "GET",
-        path: "/repos/{owner}/{repo}/issues/{issue_number}/comments",
-        parameters: { ...parameters, per_page: 100 },
-      }),
+      this.listComments(task),
     ]);
     return {
       title: issue.title,
@@ -103,13 +99,15 @@ export class GitHubIssueSource implements IssueSource {
     return this.replaceStateLabel(task, "aidd:running");
   }
 
-  async markNeedsInfo(task: TaskRef, questions: string[]): Promise<void> {
-    await this.postComment(task, `${questions.join("\n\n")}\n\n${AGENT_MARKER} ${QUESTION_MARKER}`);
+  async markNeedsInfo(task: TaskRef, questions: string[], idempotencyKey: string): Promise<void> {
+    const marker = stateMarker(idempotencyKey, "needs-info");
+    await this.postStateComment(task, `${questions.join("\n\n")}\n\n${AGENT_MARKER} ${QUESTION_MARKER} ${marker}`, marker);
     await this.replaceStateLabel(task, "aidd:needs-info");
   }
 
-  async markBlocked(task: TaskRef, message: string): Promise<void> {
-    await this.postComment(task, `${message}\n\n${AGENT_MARKER}`);
+  async markBlocked(task: TaskRef, message: string, idempotencyKey: string): Promise<void> {
+    const marker = stateMarker(idempotencyKey, "blocked");
+    await this.postStateComment(task, `${message}\n\n${AGENT_MARKER} ${marker}`, marker);
     await this.replaceStateLabel(task, "aidd:blocked");
   }
 
@@ -145,8 +143,9 @@ export class GitHubIssueSource implements IssueSource {
     return created.html_url;
   }
 
-  async markDone(task: TaskRef, pullRequestUrl: string): Promise<void> {
-    await this.postComment(task, `Pull request: ${pullRequestUrl}\n\n${AGENT_MARKER}`);
+  async markDone(task: TaskRef, pullRequestUrl: string, idempotencyKey: string): Promise<void> {
+    const marker = stateMarker(idempotencyKey, "done");
+    await this.postStateComment(task, `Pull request: ${pullRequestUrl}\n\n${AGENT_MARKER} ${marker}`, marker);
     await this.replaceStateLabel(task, "aidd:done");
   }
 
@@ -173,6 +172,26 @@ export class GitHubIssueSource implements IssueSource {
       path: "/repos/{owner}/{repo}/issues/{issue_number}/comments",
       parameters: { ...this.taskParameters(task), body },
     });
+  }
+
+  private async postStateComment(task: TaskRef, body: string, marker: string): Promise<void> {
+    const existing = await this.listComments(task);
+    if (existing.some((comment) => comment.body?.includes(marker) === true)) return;
+    await this.postComment(task, body);
+  }
+
+  private async listComments(task: TaskRef): Promise<GitHubComment[]> {
+    const comments: GitHubComment[] = [];
+    const parameters = this.taskParameters(task);
+    for (let page = 1; ; page += 1) {
+      const current = await this.transport.request<GitHubComment[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/issues/{issue_number}/comments",
+        parameters: { ...parameters, per_page: 100, page },
+      });
+      comments.push(...current);
+      if (current.length < 100) return comments;
+    }
   }
 
   private taskParameters(task: TaskRef): Record<string, unknown> {
@@ -205,6 +224,11 @@ function labelName(label: string | { name?: string }): string | undefined {
 
 function isAiddStateLabel(label: string): boolean {
   return label.startsWith("aidd:") && !label.startsWith("aidd:size-");
+}
+
+function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "done"): string {
+  if (idempotencyKey.length === 0) throw new Error("State update idempotency key is required");
+  return `<!-- aidd-autopilot:run:${encodeURIComponent(idempotencyKey)}:${state} -->`;
 }
 
 export type { GitHubRequest, GitHubTransport } from "./github-client.js";

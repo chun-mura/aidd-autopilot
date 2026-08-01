@@ -24,10 +24,10 @@ export interface IssueSource {
   listQueued(): Promise<TaskRef[]>;
   fetchContext(task: TaskRef): Promise<IssueContext>;
   markRunning(task: TaskRef): Promise<void>;
-  markNeedsInfo(task: TaskRef, questions: string[]): Promise<void>;
-  markBlocked(task: TaskRef, message: string): Promise<void>;
+  markNeedsInfo(task: TaskRef, questions: string[], idempotencyKey: string): Promise<void>;
+  markBlocked(task: TaskRef, message: string, idempotencyKey: string): Promise<void>;
   publishPullRequest(task: TaskRef, input: PullRequestInput): Promise<string>;
-  markDone(task: TaskRef, pullRequestUrl: string): Promise<void>;
+  markDone(task: TaskRef, pullRequestUrl: string, idempotencyKey: string): Promise<void>;
 }
 
 export interface LaunchedRun {
@@ -37,6 +37,7 @@ export interface LaunchedRun {
 export interface RunnerLauncher {
   launch(requestPath: string): Promise<LaunchedRun>;
   collect(run: LaunchedRun): Promise<unknown>;
+  cleanup(run: LaunchedRun): Promise<void>;
 }
 
 export interface RunArtifacts {

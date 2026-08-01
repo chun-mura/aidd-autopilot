@@ -1,0 +1,6 @@
+tree 795caed14920f27a1d2d152a09b4720194f64472
+parent 1c330e1b874b93ce77aee57b88c8327cbb228e57
+author Jesse Vincent <jesse@primeradiant.com> 1783027410 -0700
+committer Jesse Vincent <jesse@fsck.com> 1783029415 -0700
+
+Release v6.1.1: fix Codex SessionStart hook re-registration, add Codex portal packaging

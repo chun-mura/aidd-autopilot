@@ -145,6 +145,40 @@ describe("Controller", () => {
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
   });
 
+  it("cleans up the runner only after the collected result is durably saved", async () => {
+    let resultWasDurableAtCleanup = false;
+    let ports: ReturnType<typeof makePorts>;
+    ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: {
+        onCleanup: () => {
+          resultWasDurableAtCleanup = ports.store.records.get("run-1")?.result !== undefined;
+        },
+      },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(resultWasDurableAtCleanup).toBe(true);
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+  });
+
+  it("recovers from a crash-window cleanup failure without collecting the result again", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { cleanupFailures: 1 },
+    });
+    const controller = new Controller(ports);
+
+    await expect(controller.tick()).rejects.toThrow("Runner cleanup failed");
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "collecting", result: { status: "succeeded" } });
+    expect(ports.runner.collectedRuns).toHaveLength(1);
+
+    await controller.reconcile("run-1");
+
+    expect(ports.runner.collectedRuns).toHaveLength(1);
+    expect(ports.runner.cleanedRuns).toHaveLength(2);
+    expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
+  });
+
   it("posts questions without starting another runner", async () => {
     const ports = makePorts(needsInfoResult(["対象環境は?"]));
 
@@ -219,6 +253,28 @@ describe("Controller", () => {
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.store.records.get("run-1")?.state).toBe("blocked");
     expect(ports.store.records.get("run-1")?.result).toBeUndefined();
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+  });
+
+  it("persists and retries cleanup after an invalid collected result", async () => {
+    const ports = makePorts({ schema_version: 1, run_id: "run-1", status: "succeeded" }, {
+      runner: { cleanupFailures: 1 },
+    });
+    const controller = new Controller(ports);
+
+    await expect(controller.tick()).rejects.toThrow("Runner cleanup failed");
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "blocked",
+      runner_cleanup_completed: false,
+    });
+
+    await controller.reconcile("run-1");
+
+    expect(ports.runner.cleanedRuns).toHaveLength(2);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "blocked",
+      runner_cleanup_completed: true,
+    });
   });
 
   it("blocks a schema-valid result for a different run before publishing a PR", async () => {

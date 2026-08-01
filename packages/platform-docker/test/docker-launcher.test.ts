@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,6 +89,12 @@ describe("DockerRunnerLauncher", () => {
     expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_.slice(0, 2))).toEqual([
       ["run", "-d"],
       ["wait", "container-1"],
+    ]);
+
+    await launcher.cleanup(run);
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_.slice(0, 2))).toEqual([
+      ["run", "-d"],
+      ["wait", "container-1"],
       ["rm", "-f"],
     ]);
   });
@@ -111,13 +117,64 @@ describe("DockerRunnerLauncher", () => {
     const restartedLauncher = launcherFor(fixture, commands);
 
     await expect(restartedLauncher.collect({ run_id: "run-42" })).resolves.toEqual(result);
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual([
+      "run",
+      "inspect",
+      "wait",
+    ]);
 
+    await restartedLauncher.cleanup({ run_id: "run-42" });
     expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual([
       "run",
       "inspect",
       "wait",
       "rm",
     ]);
+  });
+
+  it("keeps the container recoverable when Docker wait fails", async () => {
+    const fixture = await writeRequest();
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "container-1\n", stderr: "" },
+      { exitCode: 1, stdout: "", stderr: "daemon unavailable" },
+    ]);
+    const launcher = launcherFor(fixture, commands);
+    const run = await launcher.launch(fixture.requestPath);
+
+    await expect(launcher.collect(run)).rejects.toThrow("wait for the runner");
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual(["run", "wait"]);
+  });
+
+  it("treats cleanup as complete when the runner container was already removed", async () => {
+    const fixture = await writeRequest();
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "container-1\n", stderr: "" },
+      { exitCode: 0, stdout: "container-1\n", stderr: "" },
+      { exitCode: 1, stdout: "", stderr: "Error: No such object: aidd-autopilot-run-42" },
+    ]);
+    const launcher = launcherFor(fixture, commands);
+    const run = await launcher.launch(fixture.requestPath);
+
+    await launcher.cleanup(run);
+    await expect(launcher.cleanup(run)).resolves.toBeUndefined();
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual([
+      "run",
+      "rm",
+      "inspect",
+    ]);
+  });
+
+  it("forgets a cached runner when Docker reports it was already removed", async () => {
+    const fixture = await writeRequest();
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "container-1\n", stderr: "" },
+      { exitCode: 1, stdout: "", stderr: "Error: No such container: container-1" },
+    ]);
+    const launcher = launcherFor(fixture, commands);
+    const run = await launcher.launch(fixture.requestPath);
+
+    await expect(launcher.cleanup(run)).resolves.toBeUndefined();
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual(["run", "rm"]);
   });
 
   it("fails closed before launching when a runner secret is absent", async () => {
@@ -137,6 +194,20 @@ describe("DockerRunnerLauncher", () => {
 });
 
 describe("EgressProxy", () => {
+  it("fails closed when the existing egress network is not internal", async () => {
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "false\n", stderr: "" },
+    ]);
+    const proxy = new EgressProxy({
+      commandRunner: commands,
+      domains: ["api.github.com"],
+      image: "aidd-autopilot-proxy@sha256:def",
+    });
+
+    await expect(proxy.ensure()).rejects.toThrow("not internal");
+    expect(commands.invocations).toHaveLength(1);
+  });
+
   it("creates an internal network and a default-deny proxy for the configured allowlist", async () => {
     const commands = new FakeCommandRunner([
       { exitCode: 1, stdout: "", stderr: "not found" },
@@ -207,6 +278,47 @@ printf '%s\\n' "$*" >> "$FAKE_NPM_LOG"
       "run --rm --entrypoint claude aidd-autopilot-runner:latest plugin list",
     );
   });
+
+  it.each([
+    ["content", async (vendorRoot: string) => {
+      await writeFile(join(vendorRoot, "aidd", "README.md"), "tampered\n");
+    }],
+    ["line-ending content", async (vendorRoot: string) => {
+      const path = join(vendorRoot, "superpowers", "README.md");
+      const contents = await readFile(path, "utf8");
+      await writeFile(path, contents.replaceAll("\n", "\r\n"));
+    }],
+    ["file mode", async (vendorRoot: string) => {
+      await chmod(join(vendorRoot, "aidd", "README.md"), 0o755);
+    }],
+    ["symlink target", async (vendorRoot: string) => {
+      const path = join(vendorRoot, "superpowers", "AGENTS.md");
+      await rm(path);
+      await symlink("README.md", path);
+    }],
+    ["entry type", async (vendorRoot: string) => {
+      const path = join(vendorRoot, "aidd", "README.md");
+      await rm(path);
+      await mkdir(path);
+    }],
+    ["commit provenance", async (vendorRoot: string) => {
+      await writeFile(join(vendorRoot, "provenance", "aidd.commit"), "tree 0000000000000000000000000000000000000000\n");
+    }],
+  ] as const)("rejects a vendored source with altered %s", async (_kind, tamper) => {
+    const root = await mkdtemp(join(tmpdir(), "aidd-vendor-integrity-"));
+    temporaryDirectories.push(root);
+    const vendorRoot = join(root, "vendor");
+    await cp(join(repositoryRoot, "image", "vendor"), vendorRoot, {
+      recursive: true,
+      verbatimSymlinks: true,
+    });
+    await tamper(vendorRoot);
+
+    await expect(execute(join(repositoryRoot, "scripts/build-image.sh"), {
+      ...await fakeBuildEnvironment(root),
+      AP_VENDOR_ROOT: vendorRoot,
+    })).rejects.toThrow();
+  });
 });
 
 function launcherFor(
@@ -276,6 +388,31 @@ class FakeCommandRunner implements CommandRunner {
 async function writeExecutable(path: string, contents: string): Promise<void> {
   await writeFile(path, contents);
   await chmod(path, 0o700);
+}
+
+async function fakeBuildEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
+  const fakeBin = join(root, "bin");
+  await mkdir(fakeBin);
+  const dockerLog = join(root, "docker.log");
+  const npmLog = join(root, "npm.log");
+  await writeExecutable(join(fakeBin, "docker"), `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2 $3" = "image inspect --format" ]; then
+  printf '%s\\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+fi
+if [ "$1 $2 $3" = "run --rm --entrypoint" ]; then
+  printf '%s\\n' 'aidd@aidd superpowers@superpowers-marketplace'
+fi
+`);
+  await writeExecutable(join(fakeBin, "npm"), `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_NPM_LOG"
+`);
+  return {
+    ...process.env,
+    PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+    FAKE_DOCKER_LOG: dockerLog,
+    FAKE_NPM_LOG: npmLog,
+  };
 }
 
 function execute(path: string, environment: NodeJS.ProcessEnv): Promise<void> {

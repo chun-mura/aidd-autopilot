@@ -60,6 +60,25 @@ describe("GitHubIssueSource", () => {
     });
   });
 
+  it("fetches every page of Issue comments", async () => {
+    const http = new FakeGitHubTransport();
+    http.commentPages = [
+      Array.from({ length: 100 }, (_, index) => ({
+        user: { login: `user-${index + 1}` },
+        body: `comment-${index + 1}`,
+      })),
+      [{ user: { login: "user-101" }, body: "comment-101" }],
+    ];
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    const context = await adapter.fetchContext(task);
+
+    expect(context.comments).toHaveLength(101);
+    expect(context.comments.at(-1)).toEqual({ author: "user-101", body: "comment-101" });
+    expect(http.requests.filter((request) => request.method === "GET" && request.path.endsWith("/comments")))
+      .toHaveLength(2);
+  });
+
   it("atomically removes prior aidd state labels before marking running", async () => {
     const http = new FakeGitHubTransport();
     http.issue = {
@@ -89,10 +108,10 @@ describe("GitHubIssueSource", () => {
     const http = new FakeGitHubTransport();
     const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
 
-    await adapter.markNeedsInfo(task, ["Which Node version?", "Can this change the API?"]);
+    await adapter.markNeedsInfo(task, ["Which Node version?", "Can this change the API?"], "run-42");
 
     expect(http.commentBodies).toEqual([
-      "Which Node version?\n\nCan this change the API?\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:question -->",
+      "Which Node version?\n\nCan this change the API?\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:question --> <!-- aidd-autopilot:run:run-42:needs-info -->",
     ]);
     expect(http.replacedLabels.at(-1)).toContain("aidd:needs-info");
   });
@@ -101,10 +120,24 @@ describe("GitHubIssueSource", () => {
     const http = new FakeGitHubTransport();
     const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
 
-    await adapter.markBlocked(task, "Runner launch failed");
+    await adapter.markBlocked(task, "Runner launch failed", "run-42");
 
-    expect(http.commentBodies).toEqual(["Runner launch failed\n\n<!-- aidd-autopilot -->"]);
+    expect(http.commentBodies).toEqual([
+      "Runner launch failed\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:run:run-42:blocked -->",
+    ]);
     expect(http.replacedLabels.at(-1)).toContain("aidd:blocked");
+  });
+
+  it("does not duplicate a state comment after a post-before-label retry", async () => {
+    const http = new FakeGitHubTransport();
+    http.patchFailures = 1;
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await expect(adapter.markBlocked(task, "Runner launch failed", "run-42")).rejects.toThrow("label update failed");
+    await adapter.markBlocked(task, "Runner launch failed", "run-42");
+
+    expect(http.commentBodies).toHaveLength(1);
+    expect(http.replacedLabels).toHaveLength(1);
   });
 
   it("creates a PR once when the durable idempotency marker already exists", async () => {
@@ -126,10 +159,10 @@ describe("GitHubIssueSource", () => {
     const http = new FakeGitHubTransport();
     const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
 
-    await adapter.markDone(task, "https://github.test/acme/widgets/pull/7");
+    await adapter.markDone(task, "https://github.test/acme/widgets/pull/7", "run-42");
 
     expect(http.commentBodies).toEqual([
-      "Pull request: https://github.test/acme/widgets/pull/7\n\n<!-- aidd-autopilot -->",
+      "Pull request: https://github.test/acme/widgets/pull/7\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:run:run-42:done -->",
     ]);
     expect(http.replacedLabels.at(-1)).toContain("aidd:done");
   });
@@ -150,9 +183,11 @@ class FakeGitHubTransport implements GitHubTransport {
   readonly replacedLabels: string[][] = [];
   readonly createdPullRequestBodies: string[] = [];
   createPullRequestCalls = 0;
+  patchFailures = 0;
   issues: Array<ReturnType<typeof issue> & { pull_request?: { url: string } }> = [];
   issue = issue(42, "Queued task");
   comments: Array<{ user: { login: string } | null; body: string | null }> = [];
+  commentPages?: Array<Array<{ user: { login: string } | null; body: string | null }>>;
   pulls: Array<{ html_url: string; body: string | null }> = [];
 
   async request<T>(request: GitHubRequest): Promise<T> {
@@ -160,10 +195,17 @@ class FakeGitHubTransport implements GitHubTransport {
     if (request.method === "GET" && request.path === "/repos/{owner}/{repo}/issues" && request.parameters.issue_number === undefined) {
       return this.issues as T;
     }
-    if (request.method === "GET" && request.path.endsWith("/comments")) return this.comments as T;
+    if (request.method === "GET" && request.path.endsWith("/comments")) {
+      const page = typeof request.parameters.page === "number" ? request.parameters.page : 1;
+      return (this.commentPages?.[page - 1] ?? (page === 1 ? this.comments : [])) as T;
+    }
     if (request.method === "GET" && request.path.endsWith("/pulls")) return this.pulls as T;
     if (request.method === "GET" && request.path.includes("issues/{issue_number}")) return this.issue as T;
     if (request.method === "PATCH") {
+      if (this.patchFailures > 0) {
+        this.patchFailures -= 1;
+        throw new Error("label update failed");
+      }
       const labels = request.parameters.labels;
       if (!Array.isArray(labels) || !labels.every((label) => typeof label === "string")) {
         throw new Error("Expected replacement labels");
@@ -176,6 +218,7 @@ class FakeGitHubTransport implements GitHubTransport {
       const body = request.parameters.body;
       if (typeof body !== "string") throw new Error("Expected comment body");
       this.commentBodies.push(body);
+      this.comments.push({ user: { login: "aidd-autopilot" }, body });
       return { html_url: `https://github.test/comment/${this.commentBodies.length}` } as T;
     }
     if (request.method === "POST" && request.path.endsWith("/pulls")) {

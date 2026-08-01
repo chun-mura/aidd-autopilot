@@ -27,6 +27,7 @@ export interface RunRecord {
   request?: RunRequest;
   result?: RunResult;
   pull_request_url?: string;
+  runner_cleanup_completed?: boolean;
 }
 
 export interface RunStore {

@@ -45,11 +45,15 @@ export interface FakeRunnerOptions {
   launchedRun?: LaunchedRun;
   launchError?: Error;
   collectError?: Error;
+  cleanupError?: Error;
+  cleanupFailures?: number;
+  onCleanup?: (run: LaunchedRun) => void;
 }
 
 export class FakeRunnerLauncher implements RunnerLauncher {
   readonly launchedPaths: string[] = [];
   readonly collectedRuns: LaunchedRun[] = [];
+  readonly cleanedRuns: LaunchedRun[] = [];
 
   constructor(
     private readonly result: unknown,
@@ -70,5 +74,15 @@ export class FakeRunnerLauncher implements RunnerLauncher {
     this.collectedRuns.push(run);
     if (this.options.collectError !== undefined) throw this.options.collectError;
     return this.result;
+  }
+
+  async cleanup(run: LaunchedRun): Promise<void> {
+    this.cleanedRuns.push(run);
+    this.options.onCleanup?.(run);
+    if ((this.options.cleanupFailures ?? 0) > 0) {
+      this.options.cleanupFailures = (this.options.cleanupFailures ?? 0) - 1;
+      throw new Error("Runner cleanup failed");
+    }
+    if (this.options.cleanupError !== undefined) throw this.options.cleanupError;
   }
 }

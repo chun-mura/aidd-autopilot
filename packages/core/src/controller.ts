@@ -73,11 +73,17 @@ export class Controller {
   }
 
   async reconcile(runId: string): Promise<void> {
-    const loaded = await this.dependencies.store.load(runId);
+    let loaded = await this.dependencies.store.load(runId);
     if (loaded === undefined || loaded.request === undefined) {
       throw new Error(`Run record not found: ${runId}`);
     }
     const request = loaded.request;
+
+    if (loaded.state !== "running" && loaded.state !== "collecting") {
+      if (loaded.runner_cleanup_completed === false) await this.cleanupRunner(loaded);
+      else throw new Error(`Cannot reconcile run in state ${loaded.state}`);
+      return;
+    }
 
     const collecting = loaded.state === "running"
       ? transition(loaded, { type: "collection_requested" }, this.now())
@@ -93,19 +99,26 @@ export class Controller {
       const untrusted = await this.dependencies.runner.collect({ run_id: runId });
       const validation = validateRunResult(untrusted);
       if (!validation.ok) {
-        await this.blockCollecting(request.task, record, `Invalid run result: ${validation.errors.join(", ")}`);
+        await this.blockCollectedResult(request.task, record, `Invalid run result: ${validation.errors.join(", ")}`);
         return;
       }
       if (validation.value.run_id !== runId) {
-        await this.blockCollecting(request.task, record, `Invalid run result: expected run_id ${runId}`);
+        await this.blockCollectedResult(request.task, record, `Invalid run result: expected run_id ${runId}`);
         return;
       }
 
       result = validation.value;
-      record = { ...record, result };
+      record = { ...record, result, runner_cleanup_completed: false };
       await this.dependencies.store.save(record);
     }
 
+    if (record.runner_cleanup_completed !== true) {
+      if (record.runner_cleanup_completed !== false) {
+        record = { ...record, runner_cleanup_completed: false };
+        await this.dependencies.store.save(record);
+      }
+      record = await this.cleanupRunner(record);
+    }
     await this.publishResult(request, record, result);
   }
 
@@ -139,7 +152,7 @@ export class Controller {
         withPullRequest = { ...record, pull_request_url: pullRequestUrl };
         await this.dependencies.store.save(withPullRequest);
       }
-      await this.dependencies.issue.markDone(task, pullRequestUrl);
+      await this.dependencies.issue.markDone(task, pullRequestUrl, record.run_id);
       await this.dependencies.store.save(transition(withPullRequest, {
         type: "result_received",
         status: "succeeded",
@@ -155,7 +168,7 @@ export class Controller {
         await this.blockCollecting(task, record, errorMessage("Invalid run result", error));
         return;
       }
-      await this.dependencies.issue.markNeedsInfo(task, questions);
+      await this.dependencies.issue.markNeedsInfo(task, questions, record.run_id);
       await this.dependencies.store.save(transition(record, {
         type: "result_received",
         status: "needs_info",
@@ -169,7 +182,7 @@ export class Controller {
     }
 
     const message = result.artifacts.message ?? `Runner finished with status ${result.status}`;
-    await this.dependencies.issue.markBlocked(task, message);
+    await this.dependencies.issue.markBlocked(task, message, record.run_id);
     await this.dependencies.store.save(transition(record, {
       type: "result_received",
       status: result.status,
@@ -177,7 +190,7 @@ export class Controller {
   }
 
   private async blockStarting(task: TaskRef, record: RunRecord, message: string): Promise<void> {
-    await this.dependencies.issue.markBlocked(task, message);
+    await this.dependencies.issue.markBlocked(task, message, record.run_id);
     await this.dependencies.store.save({
       ...record,
       state: "blocked",
@@ -186,11 +199,28 @@ export class Controller {
   }
 
   private async blockCollecting(task: TaskRef, record: RunRecord, message: string): Promise<void> {
-    await this.dependencies.issue.markBlocked(task, message);
+    await this.dependencies.issue.markBlocked(task, message, record.run_id);
     await this.dependencies.store.save(transition(record, {
       type: "result_received",
       status: "blocked",
     }, this.now()));
+  }
+
+  private async blockCollectedResult(task: TaskRef, record: RunRecord, message: string): Promise<void> {
+    await this.dependencies.issue.markBlocked(task, message, record.run_id);
+    const blocked = {
+      ...transition(record, { type: "result_received", status: "blocked" }, this.now()),
+      runner_cleanup_completed: false,
+    };
+    await this.dependencies.store.save(blocked);
+    await this.cleanupRunner(blocked);
+  }
+
+  private async cleanupRunner(record: RunRecord): Promise<RunRecord> {
+    await this.dependencies.runner.cleanup({ run_id: record.run_id });
+    const cleaned = { ...record, runner_cleanup_completed: true };
+    await this.dependencies.store.save(cleaned);
+    return cleaned;
   }
 }
 
