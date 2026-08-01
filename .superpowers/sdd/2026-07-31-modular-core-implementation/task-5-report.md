@@ -91,6 +91,37 @@ Base: `3cabb790b4e8485bbe7db79393ab6693993574e1`. Fix commit: `7cc02c9d857c30b85
 - Confirmed the workflow never calls GitHub Issue/PR APIs and emits only protocol data through its process entrypoint.
 - No unresolved high-confidence finding remains. The npm 6 / Node.js 22 warning remains environmental only.
 
+## Fix Round 3 (symlink re-review)
+
+### Status
+
+DONE
+
+Base: `ee55d8adb02e6e97ca984512ece3adf6de816e7f`. Fix commit: `619098b2dfec87614bd84193cdfc5b4b43633920` (`fix: reject symlinked workflow design documents`).
+
+### Changes
+
+- `GitWorkspaceVerifier` now performs `lstat` on the requested design-document path before canonicalization and rejects every symbolic link outright. It continues to require a canonical regular file within the canonical repository root.
+- Added coverage that a normal committed regular document passes and that a committed in-repository symlink to an uncommitted target is rejected. The existing directory and external-symlink regressions remain covered.
+
+### TDD RED evidence
+
+`npm test -- --run packages/workflow-aidd/test/git-workspace-verifier.test.ts` failed the new regression before implementation: a committed `docs/design/link.md` symlink pointing to uncommitted `docs/design/uncommitted.md` returned `true` (`expected true to be false`). The same focused run also demonstrated that the normal committed `docs/design/committed.md` regular file remains accepted.
+
+### Verification
+
+- Focused command above — passed: 1 file, 4 tests.
+- `npm run typecheck` — passed.
+- `npm run build --prefix packages/workflow-aidd` — passed.
+- `npm test -- --run` — passed: 9 files, 90 tests.
+- `git diff --check` — passed.
+
+### Self-review and concerns
+
+- Confirmed `lstat` rejects the Git-validated link itself before `realpath` can follow it to a mutable target; regular in-repository documents still pass.
+- No model/workspace port, JSON Lines protocol, or GitHub API boundary changed.
+- No unresolved high-confidence finding remains. The npm 6 / Node.js 22 warning remains environmental only.
+
 ## Fix Round 2 (scoped re-review)
 
 ### Status
