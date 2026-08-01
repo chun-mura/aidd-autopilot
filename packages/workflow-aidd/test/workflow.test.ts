@@ -125,11 +125,33 @@ describe("aiddWorkflow", () => {
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
   });
 
+  it("blocks ambiguous triage with a whitespace-only question", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: true, questions: ["   "], size: "S", summary: "x" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
+  });
+
   it("blocks a passing verification artifact with no executed check", async () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: [] }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_verify_1_artifact" } });
+  });
+
+  it("blocks a passing verification artifact with a whitespace-only check", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["   "] }),
     });
 
     const result = await aiddWorkflow(request(executor), async () => undefined);
