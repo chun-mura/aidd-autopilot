@@ -1,0 +1,261 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import {
+  type RunEvent,
+  type RunRequest,
+  type RunResult,
+  validateRunEvent,
+  validateRunResult,
+} from "@aidd-autopilot/contracts";
+import {
+  type ModelExecutor,
+  ModelAuthenticationError,
+  ModelRateLimitError,
+} from "./claude-executor.js";
+import { type ReviewDisposition, validateDisposition, validateDispositions } from "./review-disposition.js";
+
+export type WorkflowRunRequest = Omit<RunRequest, "workspace"> & {
+  workspace: Omit<RunRequest["workspace"], "artifact_dir">;
+};
+
+export type WorkflowRequest = WorkflowRunRequest & {
+  executor: ModelExecutor;
+  now?: () => Date;
+};
+
+export type EmitEvent = (event: RunEvent) => Promise<void> | void;
+
+const maxDesignReviews = 3;
+const maxDesignFixes = 2;
+const maxVerificationAttempts = 3;
+
+export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEvent): Promise<RunResult> {
+  const now = request.now ?? (() => new Date());
+  const artifacts: Record<string, string> = {};
+  const execute = phaseExecutor(request, emitEvent, now, artifacts);
+
+  try {
+    const triage = await execute("triage", 40, isTriageArtifact);
+    artifacts.triage = JSON.stringify(triage);
+    if (triage.ambiguous) {
+      artifacts.questions = JSON.stringify(triage.questions);
+      return result(request.run_id, "needs_info", artifacts, now);
+    }
+
+    if (triage.size !== "S") {
+      const design = await runDesign(execute);
+      artifacts.design = JSON.stringify(design);
+      if (design.status === "rejected") {
+        artifacts.failure_code = "design_rejected";
+        return result(request.run_id, "blocked", artifacts, now);
+      }
+    }
+
+    const implementation = await execute("implement", 200, isImplementationArtifact);
+    artifacts.implementation = JSON.stringify(implementation);
+
+    const verification = await runVerification(execute);
+    artifacts.verification = JSON.stringify(verification);
+    if (verification.status === "fail") {
+      artifacts.failure_code = "verification_failed";
+      return result(request.run_id, "blocked", artifacts, now);
+    }
+
+    const review = await execute("review", 120, isReviewArtifact);
+    artifacts.review = JSON.stringify(review.findings);
+    artifacts.branch = request.workspace.branch;
+    artifacts.pr_title = review.pr.title;
+    artifacts.pr_body = review.pr.body;
+    return result(request.run_id, "succeeded", artifacts, now);
+  } catch (error: unknown) {
+    const failureCode = error instanceof WorkflowArtifactError
+      ? error.code
+      : error instanceof ModelAuthenticationError
+        ? "model_authentication_failed"
+        : error instanceof ModelRateLimitError
+          ? "model_rate_limited"
+          : "model_execution_failed";
+    await emitEvent(event(request.run_id, "external_failure", now, "workflow", { failure_code: failureCode }));
+    return result(request.run_id, "blocked", { ...artifacts, failure_code: failureCode }, now);
+  }
+}
+
+export async function runWorkflowProcess(
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+  errorOutput: NodeJS.WritableStream = process.stderr,
+  executor: ModelExecutor,
+): Promise<number> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readStandardInput(input));
+  } catch {
+    errorOutput.write("Workflow stdin must contain one JSON request\n");
+    return 2;
+  }
+  if (!isWorkflowRunRequest(raw)) {
+    errorOutput.write("Workflow stdin must contain an artifact-path-redacted version 1 request\n");
+    return 2;
+  }
+
+  const emit = async (event_: RunEvent): Promise<void> => {
+    const validated = validateRunEvent(event_);
+    if (!validated.ok) throw new Error(`Invalid event: ${validated.errors.join("; ")}`);
+    output.write(`${JSON.stringify({ protocol_version: 1, kind: "event", payload: validated.value })}\n`);
+  };
+  const result = await aiddWorkflow({ ...raw, executor }, emit);
+  const validated = validateRunResult(result);
+  if (!validated.ok) throw new Error(`Invalid result: ${validated.errors.join("; ")}`);
+  output.write(`${JSON.stringify({ protocol_version: 1, kind: "result", payload: validated.value })}\n`);
+  return 0;
+}
+
+type ExecutePhase = <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>) => Promise<T>;
+type ArtifactValidator<T> = (value: unknown) => value is T;
+
+function phaseExecutor(
+  request: WorkflowRequest,
+  emitEvent: EmitEvent,
+  now: () => Date,
+  artifacts: Record<string, string>,
+): ExecutePhase {
+  return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>): Promise<T> => {
+    await emitEvent(event(request.run_id, "phase_started", now, phase));
+    const execution = await request.executor.execute({
+      phase,
+      prompt: await promptFor(phase, request, artifacts),
+      cwd: request.workspace.working_dir ?? process.cwd(),
+      maxTurns,
+    });
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(execution.output);
+    } catch {
+      throw new WorkflowArtifactError(`invalid_${phase.replaceAll("-", "_")}_artifact`);
+    }
+    if (!validate(parsed)) throw new WorkflowArtifactError(`invalid_${phase.replaceAll("-", "_")}_artifact`);
+    artifacts[phase] = JSON.stringify(parsed);
+    await emitEvent(event(request.run_id, "phase_completed", now, phase));
+    return parsed;
+  };
+}
+
+async function runDesign(execute: ExecutePhase): Promise<{ status: "approved"; doc_path: string } | { status: "rejected"; doc_path: string }> {
+  const generated = await execute("design-generate", 120, isDesignDocumentArtifact);
+  for (let reviewNumber = 1; reviewNumber <= maxDesignReviews; reviewNumber += 1) {
+    const review = await execute(`design-review-${reviewNumber}`, 120, isDesignReviewArtifact);
+    if (!review.critical) return { status: "approved", doc_path: generated.doc_path };
+    if (reviewNumber <= maxDesignFixes) await execute(`design-fix-${reviewNumber}`, 120, isDesignFixArtifact);
+  }
+  return { status: "rejected", doc_path: generated.doc_path };
+}
+
+async function runVerification(execute: ExecutePhase): Promise<VerificationArtifact> {
+  let verification: VerificationArtifact | undefined;
+  for (let attempt = 1; attempt <= maxVerificationAttempts; attempt += 1) {
+    verification = await execute(`verify-${attempt}`, 120, isVerificationArtifact);
+    if (verification.status === "pass") return verification;
+  }
+  if (verification === undefined) throw new Error("Verification was not attempted");
+  return verification;
+}
+
+function result(
+  runId: string,
+  status: RunResult["status"],
+  artifacts: Record<string, string>,
+  now: () => Date,
+): RunResult {
+  return { schema_version: 1, run_id: runId, status, finished_at: now().toISOString(), artifacts };
+}
+
+function event(
+  runId: string,
+  type: RunEvent["type"],
+  now: () => Date,
+  phase: string,
+  details?: Record<string, unknown>,
+): RunEvent {
+  return {
+    schema_version: 1,
+    run_id: runId,
+    type,
+    occurred_at: now().toISOString(),
+    phase,
+    ...(details === undefined ? {} : { details }),
+  };
+}
+
+async function promptFor(
+  phase: string,
+  request: WorkflowRunRequest,
+  previousArtifacts: Readonly<Record<string, string>>,
+): Promise<string> {
+  const prompt = await readFile(fileURLToPath(new URL(`../assets/prompts/${promptName(phase)}.md`, import.meta.url)), "utf8");
+  return [
+    `Repository: ${request.task.repository}`,
+    `Issue: #${request.task.issue_number}`,
+    `Branch: ${request.workspace.branch}`,
+    `Issue title: ${request.issue_context.title}`,
+    `Issue body: ${request.issue_context.body}`,
+    `Issue comments: ${JSON.stringify(request.issue_context.comments)}`,
+    `Previous phase artifacts: ${JSON.stringify(previousArtifacts)}`,
+    "",
+    prompt,
+  ].join("\n");
+}
+
+function promptName(phase: string): string {
+  return phase.replace(/-\d+$/, "");
+}
+
+class WorkflowArtifactError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "WorkflowArtifactError";
+  }
+}
+
+interface TriageArtifact { ambiguous: boolean; questions: string[]; size: "S" | "M" | "L"; summary: string; }
+interface DesignDocumentArtifact { doc_path: string; }
+interface DesignReviewArtifact { critical: boolean; findings: string[]; }
+interface DesignFixArtifact { fixed: boolean; }
+interface ImplementationArtifact { summary: string; }
+interface VerificationArtifact { status: "pass" | "fail"; details: string; checks: string[]; }
+interface ReviewArtifact { findings: ReviewDisposition[]; pr: { title: string; body: string }; }
+
+function isTriageArtifact(value: unknown): value is TriageArtifact {
+  return isRecord(value) && typeof value.ambiguous === "boolean" && isStringArray(value.questions)
+    && (value.size === "S" || value.size === "M" || value.size === "L") && isString(value.summary);
+}
+function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
+function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact { return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings); }
+function isDesignFixArtifact(value: unknown): value is DesignFixArtifact { return isRecord(value) && typeof value.fixed === "boolean"; }
+function isImplementationArtifact(value: unknown): value is ImplementationArtifact { return isRecord(value) && isString(value.summary); }
+function isVerificationArtifact(value: unknown): value is VerificationArtifact {
+  return isRecord(value) && (value.status === "pass" || value.status === "fail") && isString(value.details) && isStringArray(value.checks);
+}
+function isReviewArtifact(value: unknown): value is ReviewArtifact {
+  if (!isRecord(value) || !Array.isArray(value.findings) || !value.findings.every(validateDisposition)) return false;
+  const findingIds = value.findings.map((finding) => (finding as ReviewDisposition).finding_id);
+  return validateDispositions(findingIds, value.findings)
+    && isRecord(value.pr) && isString(value.pr.title) && isString(value.pr.body);
+}
+function isWorkflowRunRequest(value: unknown): value is WorkflowRunRequest {
+  return isRecord(value) && value.schema_version === 1 && isString(value.run_id)
+    && isRecord(value.task) && isString(value.task.provider) && isString(value.task.repository) && Number.isInteger(value.task.issue_number)
+    && isRecord(value.issue_context) && typeof value.issue_context.title === "string" && typeof value.issue_context.body === "string" && Array.isArray(value.issue_context.comments)
+    && isRecord(value.workflow) && isString(value.workflow.id) && isString(value.workflow.version)
+    && isRecord(value.limits) && typeof value.limits.max_usd === "number" && Number.isInteger(value.limits.max_wall_clock_seconds) && Number.isInteger(value.limits.max_attempts)
+    && isRecord(value.workspace) && isString(value.workspace.branch) && value.workspace.artifact_dir === undefined
+    && (value.workspace.working_dir === undefined || isString(value.workspace.working_dir));
+}
+function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
+function isString(value: unknown): value is string { return typeof value === "string" && value.length > 0; }
+function isStringArray(value: unknown): value is string[] { return Array.isArray(value) && value.every((item) => typeof item === "string"); }
+
+async function readStandardInput(input: NodeJS.ReadableStream): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of input) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(chunks).toString("utf8");
+}
