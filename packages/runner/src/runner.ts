@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { readFile, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, parse, relative, resolve } from "node:path";
+import { access, readFile, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { delimiter, dirname, isAbsolute, parse, relative, resolve } from "node:path";
 import {
   validateRunEvent,
   validateRunRequest,
@@ -11,6 +12,7 @@ import {
 import { createRunnerArtifactSession } from "./artifact-store.js";
 
 const MAXIMUM_PROTOCOL_LINE_BYTES = 1024 * 1024;
+const WORKFLOW_ARGV0 = "aidd-autopilot-workflow";
 
 export type WorkflowRunRequest = Omit<RunRequest, "workspace"> & {
   workspace: Omit<RunRequest["workspace"], "artifact_dir">;
@@ -107,12 +109,31 @@ export class Runner {
       ? parse(artifactDirectory).root
       : configuredWorkingDirectory;
     const artifactReferences = [resolve(request.workspace.artifact_dir), artifactDirectory];
+    const workflowEnvironment = environmentWithoutArtifact(
+      this.workflow.environment ?? process.env,
+      artifactReferences,
+    );
+    const canonicalCommand = await canonicalExecutablePath(
+      this.workflow.command,
+      canonicalWorkingDirectory,
+      workflowEnvironment,
+    );
+    if (canonicalCommand === undefined) {
+      throw new Error("Workflow command must resolve to an executable canonical path");
+    }
+    if (
+      containsArtifactReference(this.workflow.command, artifactReferences)
+      || pathIsAtOrBelow(canonicalCommand, artifactDirectory)
+    ) {
+      throw new Error("Workflow command must not reference the artifact root");
+    }
     const workflowArguments = (this.workflow.arguments ?? []).filter((argument) => {
       return !containsArtifactReference(argument, artifactReferences);
     });
-    const child = spawn(this.workflow.command, [...workflowArguments], {
+    const child = spawn(canonicalCommand, [...workflowArguments], {
+      argv0: WORKFLOW_ARGV0,
       cwd: workingDirectory,
-      env: environmentWithoutArtifact(this.workflow.environment ?? process.env, artifactReferences),
+      env: workflowEnvironment,
       stdio: ["pipe", "pipe", "pipe"],
     });
     child.stderr.resume();
@@ -300,6 +321,25 @@ export class Runner {
     if (resolve(validated.value.workspace.artifact_dir) !== resolve(dirname(requestPath))) {
       throw new InvalidRunRequestError(["/workspace/artifact_dir must contain request.json"]);
     }
+    const declaredArtifactRoot = resolve(validated.value.workspace.artifact_dir);
+    const canonicalArtifactRoot = await realpath(validated.value.workspace.artifact_dir).catch((error: unknown) => {
+      throw new InvalidRunRequestError([
+        `Unable to resolve /workspace/artifact_dir: ${error instanceof Error ? error.message : "unknown error"}`,
+      ]);
+    });
+    const artifactReferences = [...new Set([declaredArtifactRoot, canonicalArtifactRoot])];
+    const requestedWorkingDirectory = validated.value.workspace.working_dir;
+    if (requestedWorkingDirectory !== undefined) {
+      const canonicalWorkingDirectory = await realpath(requestedWorkingDirectory).catch(() => {
+        return resolve(requestedWorkingDirectory);
+      });
+      if (pathIsAtOrBelow(canonicalWorkingDirectory, canonicalArtifactRoot)) {
+        throw new InvalidRunRequestError(["/workspace/working_dir must not be inside the artifact root"]);
+      }
+    }
+    if (containsArtifactReferenceInValue(workflowRequest(validated.value), artifactReferences)) {
+      throw new InvalidRunRequestError(["Workflow request strings must not reference the artifact root"]);
+    }
     return validated.value;
   }
 }
@@ -329,13 +369,52 @@ function environmentWithoutArtifact(
   environment: NodeJS.ProcessEnv,
   artifactDirectories: readonly string[],
 ): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(environment).filter(([, value]) => {
-    return value === undefined || !containsArtifactReference(value, artifactDirectories);
-  }));
+  for (const [key, value] of Object.entries(environment)) {
+    if (
+      containsArtifactReference(key, artifactDirectories)
+      || (value !== undefined && containsArtifactReference(value, artifactDirectories))
+    ) {
+      throw new Error("Workflow environment must not reference the artifact root");
+    }
+  }
+  return { ...environment };
 }
 
 function containsArtifactReference(value: string, artifactDirectories: readonly string[]): boolean {
   return artifactDirectories.some((directory) => value.includes(directory));
+}
+
+function containsArtifactReferenceInValue(value: unknown, artifactDirectories: readonly string[]): boolean {
+  if (typeof value === "string") return containsArtifactReference(value, artifactDirectories);
+  if (Array.isArray(value)) {
+    return value.some((entry) => containsArtifactReferenceInValue(entry, artifactDirectories));
+  }
+  if (typeof value === "object" && value !== null) {
+    return Object.values(value).some((entry) => containsArtifactReferenceInValue(entry, artifactDirectories));
+  }
+  return false;
+}
+
+async function canonicalExecutablePath(
+  command: string,
+  workingDirectory: string,
+  environment: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  if (isAbsolute(command) || command.includes("/")) {
+    const commandPath = isAbsolute(command) ? command : resolve(workingDirectory, command);
+    return realpath(commandPath).catch(() => undefined);
+  }
+
+  for (const pathEntry of (environment.PATH ?? "").split(delimiter)) {
+    const candidate = resolve(pathEntry.length === 0 ? workingDirectory : pathEntry, command);
+    try {
+      await access(candidate, constants.X_OK);
+      return await realpath(candidate);
+    } catch {
+      // Continue searching PATH.
+    }
+  }
+  return undefined;
 }
 
 function pathIsAtOrBelow(candidate: string, parent: string): boolean {

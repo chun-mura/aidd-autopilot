@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ArtifactStore } from "../src/index.js";
+import { createRunnerArtifactSession } from "../src/artifact-store.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -108,6 +109,26 @@ describe("ArtifactStore", () => {
       occurred_at: "2026-08-01T00:00:01.000Z",
     })).rejects.toThrow("changed during execution");
     await expect(readFile(join(secondRoot, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("uses a kernel no-clobber publish when result appears at publication time", async () => {
+    const directory = await makeTemporaryDirectory();
+    const existingResult = "attacker-owned result\n";
+    const session = await createRunnerArtifactSession(directory, {
+      link: async (temporaryPath, targetPath) => {
+        await writeFile(targetPath, existingResult, { flag: "wx" });
+        await link(temporaryPath, targetPath);
+      },
+    });
+
+    await expect(session.finalize({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "succeeded",
+      finished_at: "2026-08-01T00:00:00.000Z",
+      artifacts: {},
+    })).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(join(directory, "result.json"), "utf8")).toBe(existingResult);
   });
 });
 
