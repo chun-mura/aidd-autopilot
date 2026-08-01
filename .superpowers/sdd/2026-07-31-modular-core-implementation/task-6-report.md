@@ -164,3 +164,24 @@ verification:     131 TypeScript + 97 Bats + typecheck + image build -> pass
 ```
 
 No unresolved high-confidence finding remains.
+
+## Fix Round 3
+
+Status: DONE
+
+Base commit: `5b82e52` (`docs: record adapter recovery fix round`).
+
+### Changes
+
+- Egress proxy reuse now compares the existing container's immutable `.Image` ID with the configured image reference's current `.Id`, instead of comparing the mutable `.Config.Image` string.
+- Rebuilding `aidd-autopilot-proxy:latest` therefore causes the stale proxy container to be removed and recreated. The added image-inspection command uses the same minimal Docker host environment as all other proxy maintenance commands.
+
+### TDD RED evidence
+
+The new tagged-image rebuild regression failed against the old implementation after only the network and container inspections: the matching `aidd-autopilot-proxy:latest` configuration string caused the stale `sha256:old` container to be reused, so no image inspection or replacement commands were issued. Comparing the container and configured image IDs made the regression GREEN.
+
+### Verification
+
+- `~/.volta/bin/npm test -- --run packages/platform-docker/test/docker-launcher.test.ts` — 1 file, 21 tests passed.
+- `~/.volta/bin/npm test -- --run` — 11 files, 132 tests passed.
+- `~/.volta/bin/npm run typecheck` — passed for all packages.

@@ -244,7 +244,8 @@ describe("EgressProxy", () => {
         exitCode: 0,
         stdout: [
           "true",
-          "image=proxy@sha256:wrong",
+          "image=proxy@sha256:expected",
+          "image_id=sha256:wrong",
           "privileged=false",
           "cap_drop=ALL",
           "security_opt=no-new-privileges",
@@ -253,6 +254,7 @@ describe("EgressProxy", () => {
         ].join("\n"),
         stderr: "",
       },
+      { exitCode: 0, stdout: "sha256:expected\n", stderr: "" },
       { exitCode: 0, stdout: "", stderr: "" },
       { exitCode: 0, stdout: "proxy-id\n", stderr: "" },
       { exitCode: 0, stdout: "", stderr: "" },
@@ -266,7 +268,47 @@ describe("EgressProxy", () => {
     await proxy.ensure();
 
     expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual([
-      "network", "inspect", "rm", "run", "network",
+      "network", "inspect", "image", "rm", "run", "network",
+    ]);
+  });
+
+  it("replaces a running proxy when its tagged image was rebuilt", async () => {
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "true\n", stderr: "" },
+      {
+        exitCode: 0,
+        stdout: [
+          "true",
+          "image=aidd-autopilot-proxy:latest",
+          "image_id=sha256:old",
+          "privileged=false",
+          "cap_drop=ALL",
+          "security_opt=no-new-privileges",
+          "network=aidd-autopilot-egress",
+          "AP_EGRESS_DOMAINS=api.github.com",
+        ].join("\n"),
+        stderr: "",
+      },
+      { exitCode: 0, stdout: "sha256:new\n", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "proxy-id\n", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+    ]);
+    const proxy = new EgressProxy({
+      commandRunner: commands,
+      domains: ["api.github.com"],
+      image: "aidd-autopilot-proxy:latest",
+    });
+
+    await proxy.ensure();
+
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_)).toEqual([
+      ["network", "inspect", "--format", "{{.Internal}}", "aidd-autopilot-egress"],
+      expect.arrayContaining(["inspect", "--format", expect.any(String), "aidd-autopilot-proxy"]),
+      ["image", "inspect", "--format", "{{.Id}}", "aidd-autopilot-proxy:latest"],
+      ["rm", "-f", "aidd-autopilot-proxy"],
+      expect.arrayContaining(["run", "-d", "--name", "aidd-autopilot-proxy"]),
+      ["network", "connect", "aidd-autopilot-egress", "aidd-autopilot-proxy"],
     ]);
   });
 
