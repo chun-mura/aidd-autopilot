@@ -90,3 +90,39 @@ Base: `3cabb790b4e8485bbe7db79393ab6693993574e1`. Fix commit: `7cc02c9d857c30b85
 - Confirmed remote readiness compares the remote requested-branch HEAD to local `HEAD`, not merely remote branch existence; design verification rejects an uncommitted/staged document path.
 - Confirmed the workflow never calls GitHub Issue/PR APIs and emits only protocol data through its process entrypoint.
 - No unresolved high-confidence finding remains. The npm 6 / Node.js 22 warning remains environmental only.
+
+## Fix Round 2 (scoped re-review)
+
+### Status
+
+DONE
+
+Base: `cbecce1e21953e0cb2f244d030899a774882643a`. Fix commit: `e8799e0f318e43c457226ec92d19db356502d3b0` (`fix: validate workflow text and design documents`).
+
+### Changes
+
+- Semantic validation now requires `trim().length > 0` for an ambiguous triage question and for at least one check in a passing verification artifact.
+- `GitWorkspaceVerifier` now canonicalizes the repository root and design-document path, requires the resolved target to remain beneath that root, and requires it to be a regular file. This rejects committed directories and symlinks that resolve outside the repository before the workflow can enter design review.
+
+### TDD RED evidence
+
+`npm test -- --run packages/workflow-aidd/test/workflow.test.ts packages/workflow-aidd/test/git-workspace-verifier.test.ts` failed four new regressions before implementation:
+
+1. Whitespace-only ambiguous question returned `needs_info` rather than `blocked` / `invalid_triage_artifact`.
+2. Whitespace-only passing check advanced to an unexpected later phase and surfaced `model_execution_failed` rather than `invalid_verify_1_artifact`.
+3. A committed `docs/design` directory was accepted as a design document (`expected true to be false`).
+4. A committed `docs/design/external.md` symlink to an outside file was accepted (`expected true to be false`).
+
+### Verification
+
+- Focused command above — passed: 2 files, 15 tests.
+- `npm run typecheck` — passed.
+- `npm run build --prefix packages/workflow-aidd` — passed.
+- `npm test -- --run` — passed: 9 files, 88 tests.
+- `git diff --check` — passed.
+
+### Self-review and concerns
+
+- Confirmed regular-file checking follows a symlink only to its canonical target and rejects targets outside the canonical Git root; no GitHub API or model/workspace port boundary changed.
+- Confirmed semantic checks apply only where required: ambiguous questions and passing checks, while non-passing verification attempts may still report no checks.
+- No unresolved high-confidence finding remains. The npm 6 / Node.js 22 warning remains environmental only.
