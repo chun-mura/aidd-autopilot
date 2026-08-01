@@ -1,0 +1,79 @@
+import type { CommandRunner, EgressBinding } from "./docker-launcher.js";
+import { ExecFileCommandRunner } from "./docker-launcher.js";
+
+const NETWORK_NAME = "aidd-autopilot-egress";
+const PROXY_NAME = "aidd-autopilot-proxy";
+
+export interface EgressProxyOptions {
+  domains: readonly string[];
+  image: string;
+  commandRunner?: CommandRunner;
+  runtime?: string;
+}
+
+export class EgressProxy implements EgressBinding {
+  private readonly commandRunner: CommandRunner;
+  private readonly runtime: string;
+  private readonly domains: string;
+
+  constructor(private readonly options: EgressProxyOptions) {
+    if (options.domains.length === 0) throw new Error("At least one egress domain is required");
+    const domains = [...new Set(options.domains)].sort();
+    if (!domains.every(isDomain)) throw new Error("Egress allowlist contains an invalid domain");
+    this.domains = domains.join(" ");
+    this.commandRunner = options.commandRunner ?? new ExecFileCommandRunner();
+    this.runtime = options.runtime ?? "docker";
+  }
+
+  async ensure(): Promise<void> {
+    const network = await this.run(["network", "inspect", NETWORK_NAME]);
+    if (network.exitCode !== 0) {
+      this.requireSuccess(await this.run(["network", "create", "--internal", NETWORK_NAME]), "create internal Docker network");
+    }
+
+    const inspected = await this.run([
+      "inspect",
+      "--format",
+      "{{println .State.Running}}{{range .Config.Env}}{{println .}}{{end}}",
+      PROXY_NAME,
+    ]);
+    if (inspected.exitCode === 0 && proxyMatches(inspected.stdout, this.domains)) return;
+    if (inspected.exitCode === 0) {
+      this.requireSuccess(await this.run(["rm", "-f", PROXY_NAME]), "replace stale egress proxy");
+    }
+
+    this.requireSuccess(await this.run([
+      "run",
+      "-d",
+      "--name",
+      PROXY_NAME,
+      "--restart",
+      "unless-stopped",
+      "--security-opt",
+      "no-new-privileges",
+      "--cap-drop",
+      "ALL",
+      "-e",
+      `AP_EGRESS_DOMAINS=${this.domains}`,
+      this.options.image,
+    ]), "start egress proxy");
+    this.requireSuccess(await this.run(["network", "connect", NETWORK_NAME, PROXY_NAME]), "connect egress proxy");
+  }
+
+  private run(arguments_: readonly string[]) {
+    return this.commandRunner.run({ command: this.runtime, arguments: arguments_ });
+  }
+
+  private requireSuccess(result: { exitCode: number }, operation: string): void {
+    if (result.exitCode !== 0) throw new Error(`Failed to ${operation}`);
+  }
+}
+
+function isDomain(value: string): boolean {
+  return /^(?:\*\.)?(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/.test(value);
+}
+
+function proxyMatches(output: string, domains: string): boolean {
+  const lines = output.trim().split("\n");
+  return lines[0] === "true" && lines.includes(`AP_EGRESS_DOMAINS=${domains}`);
+}

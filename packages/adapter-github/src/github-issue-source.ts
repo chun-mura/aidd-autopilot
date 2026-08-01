@@ -1,0 +1,210 @@
+import type {
+  IssueContext,
+  IssueSource,
+  PullRequestInput,
+  TaskRef,
+} from "@aidd-autopilot/core";
+import {
+  OctokitGitHubTransport,
+  type GitHubRequest,
+  type GitHubTransport,
+} from "./github-client.js";
+
+const AGENT_MARKER = "<!-- aidd-autopilot -->";
+const QUESTION_MARKER = "<!-- aidd-autopilot:question -->";
+
+interface GitHubIssue {
+  number: number;
+  title: string;
+  body: string | null;
+  labels: Array<string | { name?: string }>;
+  pull_request?: unknown;
+}
+
+interface GitHubComment {
+  user: { login?: string } | null;
+  body: string | null;
+}
+
+interface GitHubPullRequest {
+  html_url: string;
+  body: string | null;
+}
+
+export interface GitHubIssueSourceOptions {
+  repositories: readonly string[];
+  transport?: GitHubTransport;
+  token?: string;
+}
+
+export class GitHubIssueSource implements IssueSource {
+  private readonly repositories: readonly string[];
+  private readonly transport: GitHubTransport;
+
+  constructor(options: GitHubIssueSourceOptions) {
+    if (options.repositories.length === 0) throw new Error("At least one GitHub repository is required");
+    options.repositories.forEach(parseRepository);
+    this.repositories = [...new Set(options.repositories)];
+    if (options.transport !== undefined) {
+      this.transport = options.transport;
+    } else {
+      if (options.token === undefined) throw new Error("GitHub token is required");
+      this.transport = new OctokitGitHubTransport({ token: options.token });
+    }
+  }
+
+  async listQueued(): Promise<TaskRef[]> {
+    const queued: TaskRef[] = [];
+    for (const repository of this.repositories) {
+      const { owner, repo } = parseRepository(repository);
+      const issues = await this.transport.request<GitHubIssue[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/issues",
+        parameters: { owner, repo, labels: "aidd:run", state: "open", per_page: 100 },
+      });
+      for (const issue of issues) {
+        if (issue.pull_request !== undefined) continue;
+        queued.push({
+          provider: "github",
+          repository,
+          issue_number: issue.number,
+          display_name: issue.title,
+        });
+      }
+    }
+    return queued;
+  }
+
+  async fetchContext(task: TaskRef): Promise<IssueContext> {
+    const parameters = this.taskParameters(task);
+    const [issue, comments] = await Promise.all([
+      this.transport.request<GitHubIssue>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/issues/{issue_number}",
+        parameters,
+      }),
+      this.transport.request<GitHubComment[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/issues/{issue_number}/comments",
+        parameters: { ...parameters, per_page: 100 },
+      }),
+    ]);
+    return {
+      title: issue.title,
+      body: issue.body ?? "",
+      comments: comments.map((comment) => ({
+        author: comment.user?.login ?? "ghost",
+        body: comment.body ?? "",
+      })),
+    };
+  }
+
+  markRunning(task: TaskRef): Promise<void> {
+    return this.replaceStateLabel(task, "aidd:running");
+  }
+
+  async markNeedsInfo(task: TaskRef, questions: string[]): Promise<void> {
+    await this.postComment(task, `${questions.join("\n\n")}\n\n${AGENT_MARKER} ${QUESTION_MARKER}`);
+    await this.replaceStateLabel(task, "aidd:needs-info");
+  }
+
+  async markBlocked(task: TaskRef, message: string): Promise<void> {
+    await this.postComment(task, `${message}\n\n${AGENT_MARKER}`);
+    await this.replaceStateLabel(task, "aidd:blocked");
+  }
+
+  async publishPullRequest(task: TaskRef, input: PullRequestInput): Promise<string> {
+    const { owner, repo } = this.taskRepository(task);
+    const marker = `<!-- aidd-autopilot:run:${encodeURIComponent(input.idempotency_key)} -->`;
+    const existing = await this.transport.request<GitHubPullRequest[]>({
+      method: "GET",
+      path: "/repos/{owner}/{repo}/pulls",
+      parameters: {
+        owner,
+        repo,
+        state: "all",
+        head: `${owner}:${input.branch}`,
+        per_page: 100,
+      },
+    });
+    const matching = existing.find((pullRequest) => pullRequest.body?.includes(marker) === true);
+    if (matching !== undefined) return matching.html_url;
+
+    const created = await this.transport.request<GitHubPullRequest>({
+      method: "POST",
+      path: "/repos/{owner}/{repo}/pulls",
+      parameters: {
+        owner,
+        repo,
+        head: input.branch,
+        base: "main",
+        title: input.title,
+        body: `${input.body}\n\n${marker}`,
+      },
+    });
+    return created.html_url;
+  }
+
+  async markDone(task: TaskRef, pullRequestUrl: string): Promise<void> {
+    await this.postComment(task, `Pull request: ${pullRequestUrl}\n\n${AGENT_MARKER}`);
+    await this.replaceStateLabel(task, "aidd:done");
+  }
+
+  private async replaceStateLabel(task: TaskRef, target: string): Promise<void> {
+    const parameters = this.taskParameters(task);
+    const issue = await this.transport.request<GitHubIssue>({
+      method: "GET",
+      path: "/repos/{owner}/{repo}/issues/{issue_number}",
+      parameters,
+    });
+    const retained = issue.labels
+      .map(labelName)
+      .filter((name): name is string => name !== undefined && !isAiddStateLabel(name));
+    await this.transport.request<GitHubIssue>({
+      method: "PATCH",
+      path: "/repos/{owner}/{repo}/issues/{issue_number}",
+      parameters: { ...parameters, labels: [...retained, target] },
+    });
+  }
+
+  private async postComment(task: TaskRef, body: string): Promise<void> {
+    await this.transport.request<{ html_url: string }>({
+      method: "POST",
+      path: "/repos/{owner}/{repo}/issues/{issue_number}/comments",
+      parameters: { ...this.taskParameters(task), body },
+    });
+  }
+
+  private taskParameters(task: TaskRef): Record<string, unknown> {
+    const { owner, repo } = this.taskRepository(task);
+    return { owner, repo, issue_number: task.issue_number };
+  }
+
+  private taskRepository(task: TaskRef): { owner: string; repo: string } {
+    if (task.provider !== "github") throw new Error(`Unsupported Issue provider: ${task.provider}`);
+    if (!this.repositories.includes(task.repository)) {
+      throw new Error(`GitHub repository is not configured: ${task.repository}`);
+    }
+    return parseRepository(task.repository);
+  }
+}
+
+function parseRepository(repository: string): { owner: string; repo: string } {
+  const components = repository.split("/");
+  const owner = components[0];
+  const repo = components[1];
+  if (components.length !== 2 || owner === undefined || owner.length === 0 || repo === undefined || repo.length === 0) {
+    throw new Error(`Invalid GitHub repository: ${repository}`);
+  }
+  return { owner, repo };
+}
+
+function labelName(label: string | { name?: string }): string | undefined {
+  return typeof label === "string" ? label : label.name;
+}
+
+function isAiddStateLabel(label: string): boolean {
+  return label.startsWith("aidd:") && !label.startsWith("aidd:size-");
+}
+
+export type { GitHubRequest, GitHubTransport } from "./github-client.js";
