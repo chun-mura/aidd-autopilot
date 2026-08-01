@@ -4,6 +4,7 @@ make_config() {
   cat > "$1" <<'EOF'
 {
   "repos": ["owner/repo-a", "owner/repo-b"],
+  "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "github_token": "ghp_test",
   "anthropic_auth_mode": "oauth",
   "anthropic_token": "sk-test"
@@ -17,11 +18,33 @@ EOF
   source "$REPO_ROOT/lib/config.sh"
   config_load "$BATS_TEST_TMPDIR/config.json"
   [ "$AP_RUNTIME" = "docker" ]
-  [ "$AP_IMAGE" = "aidd-autopilot-runner:latest" ]
+  [ "$AP_IMAGE" = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]
   [ "$AP_MAX_WALL_MIN" = "120" ]
   [ "$AP_MAX_USD" = "10" ]
   [ "$AP_GH_TOKEN" = "ghp_test" ]
   [ "$(echo "$AP_REPOS" | wc -l | tr -d ' ')" = "2" ]
+}
+
+@test "config_load rejects a missing legacy image" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s"}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  run config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"immutable legacy image"* ]]
+}
+
+@test "config_load rejects a mutable legacy image tag" {
+  cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
+{"repos":["o/r"],"image":"aidd-autopilot-legacy:latest","github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s"}
+EOF
+  chmod 600 "$BATS_TEST_TMPDIR/config.json"
+  source "$REPO_ROOT/lib/config.sh"
+  run config_load "$BATS_TEST_TMPDIR/config.json"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"immutable legacy image"* ]]
 }
 
 @test "config_load rejects permissive file mode" {
@@ -52,7 +75,7 @@ EOF
 
 @test "config_load joins egress_allowlist into AP_EGRESS_EXTRA" {
   cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
-{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s",
+{"repos":["o/r"],"image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s",
  "egress":"open","egress_allowlist":["internal.example.com","mirror.example.org"]}
 EOF
   chmod 600 "$BATS_TEST_TMPDIR/config.json"
@@ -64,7 +87,7 @@ EOF
 
 @test "config_load rejects unknown egress mode" {
   cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
-{"repos":["o/r"],"github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s","egress":"off"}
+{"repos":["o/r"],"image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","github_token":"g","anthropic_auth_mode":"oauth","anthropic_token":"s","egress":"off"}
 EOF
   chmod 600 "$BATS_TEST_TMPDIR/config.json"
   source "$REPO_ROOT/lib/config.sh"

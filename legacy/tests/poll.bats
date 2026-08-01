@@ -4,7 +4,7 @@ setup() {
   setup_mock_bin
   export AP_HOME="$BATS_TEST_TMPDIR/aphome"
   cat > "$BATS_TEST_TMPDIR/config.json" <<'EOF'
-{"repos":["o/r"],"github_token":"ghp_x","anthropic_auth_mode":"oauth","anthropic_token":"sk_x"}
+{"repos":["o/r"],"image":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","github_token":"ghp_x","anthropic_auth_mode":"oauth","anthropic_token":"sk_x"}
 EOF
   chmod 600 "$BATS_TEST_TMPDIR/config.json"
   export AP_CONFIG="$BATS_TEST_TMPDIR/config.json"
@@ -26,7 +26,13 @@ EOF
 echo "$*" >> "$MOCK_LOG"
 case "$1" in
   run) echo "cid-12" ;;
-  inspect) echo "true" ;;
+  inspect)
+    if [[ "$*" == *".Config.Entrypoint"* ]]; then
+      echo '["/opt/aidd-autopilot/legacy/pipeline/driver.sh"]'
+    else
+      echo "true"
+    fi
+    ;;
 esac
 EOF
   chmod +x "$MOCK_BIN/gh" "$MOCK_BIN/docker"

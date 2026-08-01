@@ -83,6 +83,19 @@ fi
 digest_tag="aidd-autopilot-runner:sha256-${image_digest#sha256:}"
 docker tag aidd-autopilot-runner:latest "$digest_tag"
 
+docker build \
+  -f "$AP_ROOT/image/Dockerfile.legacy" \
+  -t aidd-autopilot-legacy:latest \
+  --build-arg "MODULAR_IMAGE=$digest_tag" \
+  "$AP_ROOT"
+legacy_image_digest="$(docker image inspect --format '{{.Id}}' aidd-autopilot-legacy:latest)"
+if [[ ! "$legacy_image_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "build-image: Docker returned an invalid legacy image digest" >&2
+  exit 1
+fi
+legacy_digest_tag="aidd-autopilot-legacy:sha256-${legacy_image_digest#sha256:}"
+docker tag aidd-autopilot-legacy:latest "$legacy_digest_tag"
+
 plugin_status="$(docker run --rm --entrypoint claude aidd-autopilot-runner:latest plugin list 2>&1)"
 if [[ "$plugin_status" != *"aidd@aidd"* ]] \
   || [[ "$plugin_status" != *"superpowers@superpowers-marketplace"* ]] \
@@ -98,11 +111,25 @@ if [ -n "${AP_CONTROLLER_CONFIG:-}" ]; then
   }
   config_dir="$(cd "$(dirname "$AP_CONTROLLER_CONFIG")" && pwd)"
   config_tmp="$(mktemp "$config_dir/.controller-config.XXXXXX")"
-  jq --arg digest "$image_digest" --arg tag "$digest_tag" \
-    '.runner_image_digest = $digest | .runner_image = $tag' \
+  jq --arg digest "$image_digest" \
+    '.runner_image_digest = $digest | .runner_image = $digest' \
     "$AP_CONTROLLER_CONFIG" > "$config_tmp"
   chmod 600 "$config_tmp"
   mv "$config_tmp" "$AP_CONTROLLER_CONFIG"
 fi
 
-printf 'runner_image=%s\nrunner_image_digest=%s\n' "$digest_tag" "$image_digest"
+if [ -n "${AP_LEGACY_CONFIG:-}" ]; then
+  [ -f "$AP_LEGACY_CONFIG" ] || {
+    echo "build-image: legacy config not found" >&2
+    exit 1
+  }
+  legacy_config_dir="$(cd "$(dirname "$AP_LEGACY_CONFIG")" && pwd)"
+  legacy_config_tmp="$(mktemp "$legacy_config_dir/.legacy-config.XXXXXX")"
+  jq --arg digest "$legacy_image_digest" '.image = $digest' \
+    "$AP_LEGACY_CONFIG" > "$legacy_config_tmp"
+  chmod 600 "$legacy_config_tmp"
+  mv "$legacy_config_tmp" "$AP_LEGACY_CONFIG"
+fi
+
+printf 'runner_image=%s\nrunner_image_tag=%s\nrunner_image_digest=%s\nlegacy_image=%s\nlegacy_image_tag=%s\n' \
+  "$image_digest" "$digest_tag" "$image_digest" "$legacy_image_digest" "$legacy_digest_tag"

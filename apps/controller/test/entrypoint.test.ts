@@ -32,7 +32,7 @@ it("uses a separately selected legacy config for the rollback command", async ()
   const directory = await mkdtemp(join(tmpdir(), "aidd-controller-rollback-"));
   temporaryDirectories.push(directory);
   const legacyConfig = join(directory, "legacy-config.json");
-  await writeFile(legacyConfig, '{"repos":["owner/repo"],"github_token":"legacy-gh","anthropic_auth_mode":"oauth","anthropic_token":"legacy-model"}\n', { mode: 0o600 });
+  await writeFile(legacyConfig, `{"repos":["owner/repo"],"image":"sha256:${"a".repeat(64)}","github_token":"legacy-gh","anthropic_auth_mode":"oauth","anthropic_token":"legacy-model"}\n`, { mode: 0o600 });
   await chmod(legacyConfig, 0o600);
 
   const result = await execute(resolve("bin/aidd-autopilot"), ["legacy", "status"], {

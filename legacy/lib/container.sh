@@ -15,6 +15,19 @@ AP_EGRESS_DEFAULT_DOMAINS="${AP_EGRESS_DEFAULT_DOMAINS:-$(tr '\n' ' ' < "$AP_EGR
 
 AP_EGRESS_NET="aidd-autopilot-egress"
 AP_EGRESS_PROXY="aidd-autopilot-proxy"
+AP_LEGACY_ENTRYPOINT='["/opt/aidd-autopilot/legacy/pipeline/driver.sh"]'
+
+container_validate_legacy_image() {
+  local entrypoint
+  entrypoint=$("$AP_RUNTIME" inspect --format '{{json .Config.Entrypoint}}' "$AP_IMAGE" 2>/dev/null) || {
+    echo "aidd-autopilot: cannot inspect legacy image: $AP_IMAGE" >&2
+    return 1
+  }
+  if [ "$entrypoint" != "$AP_LEGACY_ENTRYPOINT" ]; then
+    echo "aidd-autopilot: image does not expose the legacy entrypoint: $AP_IMAGE" >&2
+    return 1
+  fi
+}
 
 _egress_domains() {
   printf '%s' "$AP_EGRESS_DEFAULT_DOMAINS${AP_EGRESS_EXTRA:+ $AP_EGRESS_EXTRA}"
@@ -82,6 +95,7 @@ _container_build_run_args() {
 }
 
 container_start() {
+  container_validate_legacy_image || return 1
   container_ensure_egress
   _container_build_run_args "$1" "$2" "$3"
   "$AP_RUNTIME" run -d "${CONTAINER_RUN_ARGS[@]}" "$AP_IMAGE"
@@ -90,6 +104,7 @@ container_start() {
 # Foreground variant for dry runs: same wiring, --rm, no detach.
 container_start_fg() {
   local AP_DRY_RUN=1
+  container_validate_legacy_image || return 1
   container_ensure_egress
   _container_build_run_args "$1" "$2" "$3"
   "$AP_RUNTIME" run --rm "${CONTAINER_RUN_ARGS[@]}" "$AP_IMAGE"

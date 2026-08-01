@@ -41,7 +41,7 @@ config_load() {
   AP_ANTHROPIC_MODE=$(jq -r '.anthropic_auth_mode // empty' "$path")
   AP_ANTHROPIC_TOKEN=$(jq -r '.anthropic_token // empty' "$path")
   AP_RUNTIME=$(jq -r '.container_runtime // "docker"' "$path")
-  AP_IMAGE=$(jq -r '.image // "aidd-autopilot-runner:latest"' "$path")
+  AP_IMAGE=$(jq -r '.image // empty' "$path")
   AP_MAX_WALL_MIN=$(jq -r '.max_wall_clock_minutes // 120' "$path")
   AP_MAX_USD=$(jq -r '.max_usd_per_task // 10' "$path")
   AP_MEMORY=$(jq -r '.container_memory // "4g"' "$path")
@@ -57,6 +57,10 @@ config_load() {
       return 1
     fi
   done
+  if ! printf '%s' "$AP_IMAGE" | grep -Eq '^(sha256:[0-9a-f]{64}|[a-z0-9]+([._/-][a-z0-9]+)*(:[A-Za-z0-9_.-]+)?@sha256:[0-9a-f]{64})$'; then
+    echo "aidd-autopilot: config must select an immutable legacy image ID or digest" >&2
+    return 1
+  fi
   if [ "$AP_ANTHROPIC_MODE" != "oauth" ] && [ "$AP_ANTHROPIC_MODE" != "api_key" ]; then
     echo "aidd-autopilot: anthropic_auth_mode must be oauth or api_key" >&2
     return 1
