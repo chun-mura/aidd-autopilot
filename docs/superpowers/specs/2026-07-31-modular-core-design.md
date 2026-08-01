@@ -58,7 +58,7 @@ controller は workflow の内部順序や Claude Code のコマンドを知ら�
 
 ### Runner
 
-runner は `RunRequest` を検証し、指定された workflow を子プロセスで実行して artifact と `RunResult` を原子的に確定する。workflow 子プロセスには artifact ディレクトリを渡さず、標準入力には検証済み request から `workspace.artifact_dir` を除いた JSON だけを渡す。子の cwd が artifact root 配下にならないようにし、子へ継承する環境変数と起動引数からも artifact root の参照を除く。子は標準出力へ `{"protocol_version":1,"kind":"event"|"result","payload":...}` の JSON Lines を返し、runner 親が envelope と payload の schema / `run_id` を検証して event を追記する。正常終了と唯一の result を確認した後、runner 親だけが manifest と result を一度だけ finalize する。非 JSON、不正 event / result、result 欠落・重複、result 後の出力、非 0 終了、`limits.max_wall_clock_seconds` 超過はいずれも schema-valid な `blocked` result へ収束させる。runner は GitHub Issue のラベル・コメントを変更せず、PR も作成しない。runner は push 済みブランチと PR の title / body を `RunResult` に記録し、controller が PR 作成、完了通知、状態遷移を行う。
+runner は `RunRequest` を検証し、指定された workflow を子プロセスで実行して artifact と `RunResult` を原子的に確定する。workflow 子プロセスには artifact ディレクトリを渡さず、標準入力には検証済み request から `workspace.artifact_dir` を除いた JSON だけを渡す。子の cwd が artifact root 配下にならないようにし、子へ継承する環境変数と起動引数からも artifact root の参照を除く。子は標準出力へ `{"protocol_version":1,"kind":"event"|"result","payload":...}` の JSON Lines を返し、runner 親が envelope と payload の schema / `run_id` を検証して event を追記する。正常終了と唯一の result を確認した後、runner 親だけが manifest と result を一度だけ finalize する。manifest は `manifest.<sha256>.json` として no-clobber 公開し、file と digest を含む `result.json` だけを commit marker とする。競合時は `result.json` の公開を `EEXIST` で失敗させ、既存の manifest/result 組を変更しない。非 JSON、不正 event / result、result 欠落・重複、result 後の出力、非 0 終了、`limits.max_wall_clock_seconds` 超過はいずれも schema-valid な `blocked` result へ収束させる。runner は GitHub Issue のラベル・コメントを変更せず、PR も作成しない。runner は push 済みブランチと PR の title / body を `RunResult` に記録し、controller が PR 作成、完了通知、状態遷移を行う。
 
 artifact root は controller が run ごとに作成する owner-only（mode `0700`）ディレクトリとし、その所有者以外が親ディレクトリを含めて差し替えられないことを実行前提とする。runner 親は `lstat` / `realpath` と device・inode の同一性検査を継続する。workflow を別プロセスに隔離して artifact path と finalize capability を渡さないことで、workflow が同一プロセス内から root を差し替える capability を排除する。
 
@@ -100,7 +100,7 @@ runner は `RunRequest` 以外の Issue 状態を参照しない。
 - push 済みブランチ、コミット SHA、PR の title / body などの生成物参照
 - 構造化された質問または失敗理由
 - フェーズごとの検証結果、レビュー処置、コスト、終了時刻
-- artifact 完全性を確認する manifest
+- artifact 完全性を確認する content-addressed manifest の file と SHA-256（旧 result はこの参照を省略可能）
 
 ### RunEvent
 

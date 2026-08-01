@@ -1,6 +1,6 @@
 import { link, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ArtifactStore } from "../src/index.js";
 import { createRunnerArtifactSession } from "../src/artifact-store.js";
@@ -114,9 +114,13 @@ describe("ArtifactStore", () => {
   it("uses a kernel no-clobber publish when result appears at publication time", async () => {
     const directory = await makeTemporaryDirectory();
     const existingResult = "attacker-owned result\n";
+    const existingManifest = "attacker-owned manifest\n";
+    await writeFile(join(directory, "manifest.json"), existingManifest);
     const session = await createRunnerArtifactSession(directory, {
       link: async (temporaryPath, targetPath) => {
-        await writeFile(targetPath, existingResult, { flag: "wx" });
+        if (basename(targetPath) === "result.json") {
+          await writeFile(targetPath, existingResult, { flag: "wx" });
+        }
         await link(temporaryPath, targetPath);
       },
     });
@@ -129,6 +133,7 @@ describe("ArtifactStore", () => {
       artifacts: {},
     })).rejects.toMatchObject({ code: "EEXIST" });
     expect(await readFile(join(directory, "result.json"), "utf8")).toBe(existingResult);
+    expect(await readFile(join(directory, "manifest.json"), "utf8")).toBe(existingManifest);
   });
 });
 

@@ -28,6 +28,36 @@ describe("artifact contracts", () => {
     }).ok).toBe(false);
   });
 
+  it("accepts both legacy results and digest-pinned manifest references", () => {
+    const legacyResult = {
+      schema_version: 1,
+      run_id: "run-1",
+      status: "succeeded",
+      finished_at: "2026-08-01T00:00:00.000Z",
+      artifacts: {},
+    };
+
+    expect(validateRunResult(legacyResult)).toMatchObject({ ok: true });
+    expect(validateRunResult({
+      ...legacyResult,
+      manifest: {
+        file: `manifest.${"a".repeat(64)}.json`,
+        sha256: "a".repeat(64),
+      },
+    })).toMatchObject({ ok: true });
+    expect(validateRunResult({
+      ...legacyResult,
+      manifest: { file: "manifest.json", sha256: "not-a-digest" },
+    }).ok).toBe(false);
+    expect(validateRunResult({
+      ...legacyResult,
+      manifest: {
+        file: `manifest.${"a".repeat(64)}.json`,
+        sha256: "b".repeat(64),
+      },
+    }).ok).toBe(false);
+  });
+
   it("rejects an invalid event timestamp", () => {
     expect(validateRunEvent({
       schema_version: 1,

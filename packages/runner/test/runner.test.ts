@@ -188,7 +188,7 @@ describe("Runner", () => {
       });
     `);
 
-    await new Runner(workflow).execute(requestPath);
+    const execution = await new Runner(workflow).execute(requestPath);
 
     const events = (await readFile(join(artifactDirectory, "events.ndjson"), "utf8"))
       .trim()
@@ -196,13 +196,21 @@ describe("Runner", () => {
       .map((line) => JSON.parse(line) as unknown);
     expect(events).toHaveLength(2);
     const eventContents = await readFile(join(artifactDirectory, "events.ndjson"), "utf8");
-    const manifest = JSON.parse(await readFile(join(artifactDirectory, "manifest.json"), "utf8")) as {
+    const persistedResult = JSON.parse(await readFile(join(artifactDirectory, "result.json"), "utf8")) as RunResult;
+    expect(persistedResult.manifest).toEqual(execution.manifest);
+    const manifestReference = persistedResult.manifest;
+    if (manifestReference === undefined) throw new Error("Finalized result must reference its manifest");
+    expect(manifestReference.file).toBe(`manifest.${manifestReference.sha256}.json`);
+    const manifestContents = await readFile(join(artifactDirectory, manifestReference.file), "utf8");
+    expect(createHash("sha256").update(manifestContents).digest("hex")).toBe(manifestReference.sha256);
+    const manifest = JSON.parse(manifestContents) as {
       artifacts: Record<string, string>;
     };
     expect(manifest.artifacts["events.ndjson"]).toBe(createHash("sha256").update(eventContents).digest("hex"));
-    expect(JSON.parse(await readFile(join(artifactDirectory, "result.json"), "utf8"))).toMatchObject({
+    expect(persistedResult).toMatchObject({
       status: "succeeded",
     });
+    expect(await fileExists(join(artifactDirectory, "manifest.json"))).toBe(false);
   });
 
   it.each([

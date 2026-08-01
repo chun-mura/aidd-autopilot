@@ -7,7 +7,6 @@ import {
   open,
   readdir,
   realpath,
-  rename,
   rmdir,
   rm,
 } from "node:fs/promises";
@@ -35,7 +34,12 @@ interface RootIdentity {
 
 interface RunnerArtifactSession {
   eventWriter: ArtifactEventWriter;
-  finalize(result: RunResult): Promise<ArtifactManifest>;
+  finalize(result: RunResult): Promise<ArtifactFinalization>;
+}
+
+interface ArtifactFinalization {
+  manifest: ArtifactManifest;
+  result: RunResult;
 }
 
 interface ArtifactCoordinatorDependencies {
@@ -122,7 +126,7 @@ class ArtifactCoordinator {
     });
   }
 
-  async finalize(result: RunResult): Promise<ArtifactManifest> {
+  async finalize(result: RunResult): Promise<ArtifactFinalization> {
     const validated = validateRunResult(result);
     if (!validated.ok) {
       throw new Error(`Invalid run result: ${validated.errors.join("; ")}`);
@@ -137,10 +141,18 @@ class ArtifactCoordinator {
         }
 
         const manifest = await this.buildManifest(root);
-        await this.atomicWrite(root, "manifest.json", manifest, false);
-        await this.atomicWrite(root, "result.json", validated.value, true);
+        const manifestContents = serializeJson(manifest);
+        const manifestSha256 = createHash("sha256").update(manifestContents).digest("hex");
+        const manifestFile = `manifest.${manifestSha256}.json`;
+        await this.publishContentAddressed(root, manifestFile, manifestContents);
+
+        const finalizedResult: RunResult = {
+          ...validated.value,
+          manifest: { file: manifestFile, sha256: manifestSha256 },
+        };
+        await this.atomicWrite(root, "result.json", serializeJson(finalizedResult));
         this.finalized = true;
-        return manifest;
+        return { manifest, result: finalizedResult };
       } finally {
         await this.releaseLock(root);
       }
@@ -188,8 +200,7 @@ class ArtifactCoordinator {
   private async atomicWrite(
     root: string,
     fileName: string,
-    value: unknown,
-    refuseExisting: boolean,
+    contents: string,
   ): Promise<void> {
     const targetPath = join(root, fileName);
     const temporaryPath = join(root, `.${fileName}.${randomUUID()}.tmp`);
@@ -197,22 +208,32 @@ class ArtifactCoordinator {
     try {
       const file = await open(temporaryPath, "wx", 0o600);
       try {
-        await file.writeFile(`${JSON.stringify(value)}\n`, "utf8");
+        await file.writeFile(contents, "utf8");
         await file.sync();
       } finally {
         await file.close();
       }
 
-      if (refuseExisting) {
-        await this.link(temporaryPath, targetPath);
-        await rm(temporaryPath);
-      } else {
-        await rename(temporaryPath, targetPath);
-      }
+      await this.link(temporaryPath, targetPath);
+      await rm(temporaryPath);
       await this.syncDirectory(root);
     } catch (error) {
       await rm(temporaryPath, { force: true });
       throw error;
+    }
+  }
+
+  private async publishContentAddressed(root: string, fileName: string, contents: string): Promise<void> {
+    try {
+      await this.atomicWrite(root, fileName, contents);
+    } catch (error: unknown) {
+      if (!isExistingFile(error)) throw error;
+      const file = await open(join(root, fileName), constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        if (!(await file.readFile()).equals(Buffer.from(contents))) throw error;
+      } finally {
+        await file.close();
+      }
     }
   }
 
@@ -236,7 +257,8 @@ class ArtifactCoordinator {
   private shouldInclude(root: string, path: string): boolean {
     const relativePath = relative(root, path).split(sep).join("/");
     if (relativePath === "manifest.json" || relativePath === "result.json") return false;
-    return !relativePath.startsWith(".manifest.json.") && !relativePath.startsWith(".result.json.");
+    if (/^manifest\.[0-9a-f]{64}\.json$/.test(relativePath)) return false;
+    return !relativePath.startsWith(".manifest.") && !relativePath.startsWith(".result.json.");
   }
 
   private async verifiedRoot(): Promise<string> {
@@ -286,6 +308,10 @@ class ArtifactCoordinator {
       await directory.close();
     }
   }
+}
+
+function serializeJson(value: unknown): string {
+  return `${JSON.stringify(value)}\n`;
 }
 
 async function inspectRoot(declaredRoot: string): Promise<RootIdentity> {
