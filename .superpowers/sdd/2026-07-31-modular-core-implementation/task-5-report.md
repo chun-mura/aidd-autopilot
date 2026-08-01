@@ -157,3 +157,37 @@ Base: `cbecce1e21953e0cb2f244d030899a774882643a`. Fix commit: `e8799e0f318e43c45
 - Confirmed regular-file checking follows a symlink only to its canonical target and rejects targets outside the canonical Git root; no GitHub API or model/workspace port boundary changed.
 - Confirmed semantic checks apply only where required: ambiguous questions and passing checks, while non-passing verification attempts may still report no checks.
 - No unresolved high-confidence finding remains. The npm 6 / Node.js 22 warning remains environmental only.
+
+## Fix Round 4 (Git mode re-review)
+
+### Status
+
+DONE
+
+Base: `ae922b2b3075c20caedc23b5b367b9c4cd724e08`. Fix commit: `eade4b126c003b3f917fe60472a5935e2abf2f4e` (`fix: validate committed design document modes`).
+
+### Changes
+
+- `GitWorkspaceVerifier` now reads the exact design-document entry from both the committed `HEAD` tree and the index with literal Git pathspecs, and accepts only modes `100644` and `100755`.
+- The existing clean-path, `lstat`, canonical containment, and regular-file checks remain in place. A `120000` Git symlink is therefore rejected even when `core.symlinks=false` materializes it as a normal filesystem file.
+- Added a real-Git regression that commits a symlink, configures `core.symlinks=false`, checks it out as a clean regular file, and verifies rejection. The existing committed regular-document acceptance test remains green.
+
+### TDD RED evidence
+
+`npm test -- --run packages/workflow-aidd/test/git-workspace-verifier.test.ts` failed the new regression before implementation: the clean `core.symlinks=false` checkout returned `true` (`expected true to be false`). The test independently confirmed that the checked-out path was not a filesystem symlink and that Git reported a clean worktree.
+
+### Verification
+
+- Focused command above — passed: 1 file, 5 tests.
+- `npm test -- --run packages/workflow-aidd/test` — passed: 3 files, 23 tests.
+- `npm test -- --run` — passed: 9 files, 91 tests.
+- `npm run typecheck` — passed. Its first run exposed an indexed-access narrowing error in the new parser; the value-presence guard was added and the command then passed.
+- `npm run build --prefix packages/workflow-aidd` — passed.
+- `git diff --check` and `git diff --cached --check` — passed.
+
+### Self-review and concerns
+
+- Review depth was quick: two implementation files, scope on target, no hard stops, and no specialist review required.
+- Confirmed both `HEAD` and index must contain exactly one allowed regular-file mode, while path status must remain clean; mode `120000`, directories, absent entries, and ambiguous output fail closed.
+- Confirmed normal committed in-repository documents remain accepted and no workflow protocol, model port, or GitHub API boundary changed.
+- No unresolved high-confidence finding remains. The npm 6 / Node.js 22 warning remains environmental only.
