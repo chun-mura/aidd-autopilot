@@ -26,12 +26,15 @@ container_ensure_egress() {
   [ "${AP_EGRESS:-}" = "allowlist" ] || return 0
   "$AP_RUNTIME" network inspect "$AP_EGRESS_NET" > /dev/null 2>&1 \
     || "$AP_RUNTIME" network create --internal "$AP_EGRESS_NET" > /dev/null
-  local domains current running
+  local domains current running container_image configured_image
   domains=$(_egress_domains)
   current=$("$AP_RUNTIME" inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \
     "$AP_EGRESS_PROXY" 2>/dev/null | sed -n 's/^AP_EGRESS_DOMAINS=//p')
   running=$("$AP_RUNTIME" inspect -f '{{.State.Running}}' "$AP_EGRESS_PROXY" 2>/dev/null)
-  if [ "$current" = "$domains" ] && [ "$running" = "true" ]; then
+  container_image=$("$AP_RUNTIME" inspect -f '{{.Image}}' "$AP_EGRESS_PROXY" 2>/dev/null)
+  configured_image=$("$AP_RUNTIME" image inspect -f '{{.Id}}' "$AP_PROXY_IMAGE" 2>/dev/null)
+  if [ "$current" = "$domains" ] && [ "$running" = "true" ] \
+    && [ -n "$container_image" ] && [ "$container_image" = "$configured_image" ]; then
     return 0
   fi
   "$AP_RUNTIME" rm -f "$AP_EGRESS_PROXY" > /dev/null 2>&1 || true
