@@ -26,9 +26,12 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
     }
     const documentStats = await stat(canonicalDocument).catch(() => undefined);
     if (documentStats === undefined || !documentStats.isFile()) return false;
-    const pathStatus = await git(input.cwd, ["status", "--porcelain", "--", input.path]);
+    const pathStatus = await git(input.cwd, ["--literal-pathspecs", "status", "--porcelain", "--", input.path]);
+    const headMode = await gitFileMode(input.cwd, ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", input.path]);
+    const indexMode = await gitFileMode(input.cwd, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", input.path]);
     return pathStatus.trim().length === 0
-      && (await gitSucceeds(input.cwd, ["cat-file", "-e", `HEAD:${input.path}`]));
+      && isAllowedRegularFileMode(headMode)
+      && isAllowedRegularFileMode(indexMode);
   }
 }
 
@@ -61,11 +64,17 @@ async function git(cwd: string, arguments_: string[]): Promise<string> {
   });
 }
 
-async function gitSucceeds(cwd: string, arguments_: string[]): Promise<boolean> {
+async function gitFileMode(cwd: string, arguments_: string[]): Promise<string | undefined> {
   try {
-    await git(cwd, arguments_);
-    return true;
+    const entries = (await git(cwd, arguments_)).split("\0").filter((entry) => entry.length > 0);
+    const entry = entries[0];
+    if (entries.length !== 1 || entry === undefined) return undefined;
+    return /^(\d{6}) /.exec(entry)?.[1];
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function isAllowedRegularFileMode(mode: string | undefined): boolean {
+  return mode === "100644" || mode === "100755";
 }

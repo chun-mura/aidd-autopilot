@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -60,6 +60,26 @@ describe("GitWorkspaceVerifier", () => {
     await git(repository, ["commit", "-m", "add link"]);
     const branch = await git(repository, ["branch", "--show-current"]);
 
+    await expect(new GitWorkspaceVerifier().verifyDesignDocument({
+      cwd: repository,
+      branch: branch.trim(),
+      path: "docs/design/link.md",
+    })).resolves.toBe(false);
+  });
+
+  it("rejects a Git symlink checked out as a regular file with core.symlinks=false", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const documentPath = join(repository, "docs/design/link.md");
+    await symlink("committed.md", documentPath);
+    await git(repository, ["add", "docs/design/link.md"]);
+    await git(repository, ["commit", "-m", "add link"]);
+    await git(repository, ["config", "core.symlinks", "false"]);
+    await unlink(documentPath);
+    await git(repository, ["checkout", "--", "docs/design/link.md"]);
+    const branch = await git(repository, ["branch", "--show-current"]);
+
+    expect((await lstat(documentPath)).isSymbolicLink()).toBe(false);
+    expect((await git(repository, ["status", "--porcelain"])).trim()).toBe("");
     await expect(new GitWorkspaceVerifier().verifyDesignDocument({
       cwd: repository,
       branch: branch.trim(),
