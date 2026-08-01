@@ -9,7 +9,7 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json && tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p packages/runner/tsconfig.json",
+    "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json && tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p packages/runner/tsconfig.json && tsc --noEmit -p packages/workflow-aidd/tsconfig.json",
     "test": "vitest --workspace vitest.workspace.ts",
     "test:e2e": "vitest --workspace vitest.workspace.ts --project e2e"
   },
