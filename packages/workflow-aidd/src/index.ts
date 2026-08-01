@@ -1,11 +1,9 @@
 export {
   ClaudeCodeExecutor,
-  ModelAuthenticationError,
-  ModelExecutionError,
-  ModelRateLimitError,
-  type ModelExecution,
-  type ModelExecutor,
 } from "./claude-executor.js";
+export { type ModelExecution, type ModelExecutor, type ModelFailureKind } from "./model-executor.js";
+export { GitWorkspaceVerifier } from "./git-workspace-verifier.js";
+export { type WorkspaceState, type WorkspaceVerifier } from "./workspace-verifier.js";
 export { type ReviewDisposition, type ReviewDispositionStatus, validateDisposition, validateDispositions } from "./review-disposition.js";
 export {
   aiddWorkflow,

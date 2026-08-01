@@ -3,6 +3,7 @@ import {
   aiddWorkflow,
   type ModelExecution,
   type ModelExecutor,
+  type WorkspaceVerifier,
   type WorkflowRequest,
 } from "../src/index.js";
 
@@ -113,9 +114,93 @@ describe("aiddWorkflow", () => {
 
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_review_artifact" } });
   });
+
+  it("blocks ambiguous triage with no actionable question", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: true, questions: [], size: "S", summary: "x" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
+  });
+
+  it("blocks a passing verification artifact with no executed check", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: [] }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_verify_1_artifact" } });
+  });
+
+  it("does not enter design review when the workspace cannot verify the generated design document", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      "design-generate": json({ doc_path: "docs/design/change.md" }),
+    });
+    const workspace = new ScriptedWorkspace({ designDocumentVerified: false });
+
+    const result = await aiddWorkflow(request(executor, workspace), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "design_document_unverified" } });
+    expect(executor.phases).toEqual(["triage", "design-generate"]);
+  });
+
+  it("does not succeed unless the requested branch is clean and pushed", async () => {
+    const executor = successfulSExecutor();
+    const workspace = new ScriptedWorkspace({ clean: false, remoteBranchPushed: false });
+
+    const result = await aiddWorkflow(request(executor, workspace), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "workspace_not_ready" } });
+  });
+
+  it("uses the model-neutral failure kind from an alternative executor", async () => {
+    const executor: ModelExecutor = {
+      async execute() {
+        return { kind: "failure", failure: { kind: "authentication", message: "expired" } };
+      },
+    };
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "model_authentication_failed" } });
+  });
+
+  it("does not enter design review for an unsafe design document path", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      "design-generate": json({ doc_path: "../outside.md" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_design_document_path" } });
+    expect(executor.phases).toEqual(["triage", "design-generate"]);
+  });
 });
 
-function request(executor: ModelExecutor): WorkflowRequest {
+class ScriptedWorkspace implements WorkspaceVerifier {
+  constructor(private readonly state: { branch?: string; clean?: boolean; remoteBranchPushed?: boolean; designDocumentVerified?: boolean } = {}) {}
+
+  async inspect(input: { cwd: string; branch: string }) {
+    return {
+      branch: this.state.branch ?? input.branch,
+      clean: this.state.clean ?? true,
+      remoteBranchPushed: this.state.remoteBranchPushed ?? true,
+    };
+  }
+
+  async verifyDesignDocument(): Promise<boolean> {
+    return this.state.designDocumentVerified ?? true;
+  }
+}
+
+function request(executor: ModelExecutor, workspace: WorkspaceVerifier = new ScriptedWorkspace()): WorkflowRequest {
   return {
     schema_version: 1,
     run_id: "run-1",
@@ -125,10 +210,23 @@ function request(executor: ModelExecutor): WorkflowRequest {
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
     workspace: { branch: "aidd/issue-7", working_dir: "/work/repository" },
     executor,
+    workspaceVerifier: workspace,
     now: () => new Date("2026-08-01T00:00:00.000Z"),
   };
 }
 
+function successfulSExecutor(): ScriptedExecutor {
+  return new ScriptedExecutor({
+    triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+    implement: json({ summary: "実装しました" }),
+    "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+    review: json({
+      findings: [{ finding_id: "r1", status: "fixed", evidence: ["npm test"] }],
+      pr: { title: "変更する (#7)", body: "PR本文" },
+    }),
+  });
+}
+
 function json(value: unknown): ModelExecution {
-  return { output: JSON.stringify(value) };
+  return { kind: "success", output: JSON.stringify(value) };
 }

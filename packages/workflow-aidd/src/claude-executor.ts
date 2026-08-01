@@ -1,55 +1,36 @@
 import { spawn } from "node:child_process";
-
-export interface ModelExecution {
-  output: string;
-}
-
-export interface ModelExecutor {
-  execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number }): Promise<ModelExecution>;
-}
-
-export class ModelAuthenticationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ModelAuthenticationError";
-  }
-}
-
-export class ModelRateLimitError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ModelRateLimitError";
-  }
-}
-
-export class ModelExecutionError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ModelExecutionError";
-  }
-}
+import type { ModelExecution, ModelExecutor } from "./model-executor.js";
 
 export class ClaudeCodeExecutor implements ModelExecutor {
   async execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number }): Promise<ModelExecution> {
-    const completed = await runClaude(input);
+    let completed: ProcessResult;
+    try {
+      completed = await runClaude(input);
+    } catch (error: unknown) {
+      return failure("execution", error instanceof Error ? error.message : String(error));
+    }
     const combined = `${completed.stdout}\n${completed.stderr}`;
     if (completed.exitCode !== 0 || isClaudeError(completed.stdout)) {
-      if (isAuthenticationFailure(combined)) throw new ModelAuthenticationError(`Claude authentication failed during ${input.phase}`);
-      if (isRateLimitFailure(combined)) throw new ModelRateLimitError(`Claude rate limit reached during ${input.phase}`);
-      throw new ModelExecutionError(`Claude failed during ${input.phase}: ${failureDescription(completed)}`);
+      if (isAuthenticationFailure(combined)) return failure("authentication", `Claude authentication failed during ${input.phase}`);
+      if (isRateLimitFailure(combined)) return failure("rate_limit", `Claude rate limit reached during ${input.phase}`);
+      return failure("execution", `Claude failed during ${input.phase}: ${failureDescription(completed)}`);
     }
 
     let response: unknown;
     try {
       response = JSON.parse(completed.stdout);
     } catch {
-      throw new ModelExecutionError(`Claude emitted invalid JSON during ${input.phase}`);
+      return failure("execution", `Claude emitted invalid JSON during ${input.phase}`);
     }
     if (!isRecord(response) || typeof response.result !== "string") {
-      throw new ModelExecutionError(`Claude emitted no result text during ${input.phase}`);
+      return failure("execution", `Claude emitted no result text during ${input.phase}`);
     }
-    return { output: response.result };
+    return { kind: "success", output: response.result };
   }
+}
+
+function failure(kind: "authentication" | "rate_limit" | "execution", message: string): ModelExecution {
+  return { kind: "failure", failure: { kind, message } };
 }
 
 interface ProcessResult {
