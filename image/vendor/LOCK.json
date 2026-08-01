@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "name": "aidd",
+      "repository": "https://github.com/chun-mura/aidd.git",
+      "commit": "629eac736a7b2deb051b7b85c3d5960cd7d4b716",
+      "version": "0.25.2",
+      "directory": "aidd",
+      "tree_sha256": "0f3a5db5be78d60f119181e5bc7845a4ef79e81c4941ff65a21b4fa697190600"
+    },
+    {
+      "name": "superpowers",
+      "repository": "https://github.com/obra/superpowers.git",
+      "commit": "d884ae04edebef577e82ff7c4e143debd0bbec99",
+      "version": "6.1.1",
+      "directory": "superpowers",
+      "tree_sha256": "68a018dfc4c2e327e00e54a44de0653e9e60b37621ab4e0c3d15e11b4ba9216e"
+    }
+  ]
+}

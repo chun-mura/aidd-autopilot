@@ -1,0 +1,14 @@
+{
+  "name": "@aidd-autopilot/platform-docker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/docker-launcher.ts",
+    "./egress-proxy": "./src/egress-proxy.ts"
+  },
+  "dependencies": {
+    "@aidd-autopilot/contracts": "0.1.0",
+    "@aidd-autopilot/core": "0.1.0"
+  }
+}

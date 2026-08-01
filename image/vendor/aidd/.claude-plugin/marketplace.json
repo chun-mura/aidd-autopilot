@@ -1,0 +1,15 @@
+{
+  "name": "aidd",
+  "description": "Marketplace for the aidd AI-driven development knowledge base",
+  "owner": { "name": "chun-mura" },
+  "allowCrossMarketplaceDependenciesOn": ["superpowers-marketplace"],
+  "plugins": [
+    {
+      "name": "aidd",
+      "source": ".",
+      "description": "AI-driven development knowledge base: task commands, agent recipes, templates, and tips",
+      "category": "workflow",
+      "tags": ["design-review", "adr", "test-perspectives", "knowledge-base"]
+    }
+  ]
+}

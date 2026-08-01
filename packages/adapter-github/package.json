@@ -1,0 +1,11 @@
+{
+  "name": "@aidd-autopilot/adapter-github",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/github-issue-source.ts",
+  "dependencies": {
+    "@aidd-autopilot/core": "0.1.0",
+    "@octokit/core": "^7.0.0"
+  }
+}

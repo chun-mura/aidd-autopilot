@@ -21,19 +21,24 @@ RUN mkdir -p /work && chown runner /work
 USER runner
 ENV HOME=/home/runner
 
-# Bake in the plugins the pipeline depends on. Marketplaces are public repos;
-# no credentials are used or stored at build time.
-# NOTE (supply chain): the plugin CLI has no version-pinning mechanism, so
-# these marketplaces are pulled at their latest HEAD each build. A compromised
-# upstream repo would be baked into the image. Mitigation for Phase 2:
-# vendor the plugin sources at a fixed commit. Tracked in the design spec.
-RUN claude plugin marketplace add chun-mura/aidd \
- && claude plugin marketplace add obra/superpowers-marketplace \
- && claude plugin install aidd@aidd \
- && claude plugin install superpowers@superpowers-marketplace
+# Plugin source snapshots and their upstream commits are fixed by
+# image/vendor/LOCK.json. The marketplace-name overlay only adapts the
+# upstream development manifest to aidd's dependency name; the immutable
+# vendor copy remains available for lock verification and provenance.
+COPY --chown=runner image/vendor/ /opt/aidd-autopilot/vendor/
+RUN cp -R /opt/aidd-autopilot/vendor/superpowers /opt/aidd-autopilot/superpowers-marketplace \
+ && python3 -c 'import json; p="/opt/aidd-autopilot/superpowers-marketplace/.claude-plugin/marketplace.json"; d=json.load(open(p)); d["name"]="superpowers-marketplace"; open(p,"w").write(json.dumps(d))' \
+ && claude plugin marketplace add /opt/aidd-autopilot/superpowers-marketplace \
+ && claude plugin marketplace add /opt/aidd-autopilot/vendor/aidd \
+ && claude plugin install superpowers@superpowers-marketplace \
+ && claude plugin install aidd@aidd
 
-COPY --chown=runner lib/github.sh /opt/aidd-autopilot/lib/github.sh
-COPY --chown=runner pipeline/ /opt/aidd-autopilot/pipeline/
+# The runner and workflow are bundled by scripts/build-image.sh before the
+# Docker build. GitHub Issue/PR code is deliberately absent from this image.
+COPY --chown=runner packages/runner/dist/cli.js /opt/aidd-autopilot/runner.js
+COPY --chown=runner packages/workflow-aidd/dist/cli.js /opt/aidd-autopilot/workflow.js
+ENV AIDD_RUNNER_WORKFLOW_COMMAND=/usr/local/bin/node
+ENV AIDD_RUNNER_WORKFLOW_ARGUMENTS='["/opt/aidd-autopilot/workflow.js"]'
 
 WORKDIR /work
-ENTRYPOINT ["/opt/aidd-autopilot/pipeline/driver.sh"]
+ENTRYPOINT ["node", "/opt/aidd-autopilot/runner.js"]
