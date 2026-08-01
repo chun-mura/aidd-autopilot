@@ -81,12 +81,33 @@ case "$*" in
   run*) echo "cid-abc" ;;
   *Config.Env*) echo "AP_EGRESS_DOMAINS=only.example.com" ;;
   *State.Running*) echo "true" ;;
+  *"{{.Image}}"*) echo "sha256:current" ;;
+  "image inspect"*) echo "sha256:current" ;;
 esac
 EOF
   chmod +x "$MOCK_BIN/docker"
   container_start "o/r" 5 "/tmp/l" > /dev/null
   run grep -q "rm -f aidd-autopilot-proxy" "$MOCK_LOG"; [ "$status" -ne 0 ]
   run grep -q -- "run -d --name aidd-autopilot-proxy" "$MOCK_LOG"; [ "$status" -ne 0 ]
+}
+
+@test "the proxy is recreated when its image tag resolves to a new image ID" {
+  export AP_EGRESS_DEFAULT_DOMAINS="only.example.com"
+  cat > "$MOCK_BIN/docker" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$MOCK_LOG"
+case "$*" in
+  run*) echo "cid-abc" ;;
+  *Config.Env*) echo "AP_EGRESS_DOMAINS=only.example.com" ;;
+  *State.Running*) echo "true" ;;
+  *"{{.Image}}"*) echo "sha256:old" ;;
+  "image inspect"*) echo "sha256:new" ;;
+esac
+EOF
+  chmod +x "$MOCK_BIN/docker"
+  container_start "o/r" 5 "/tmp/l" > /dev/null
+  grep -q "rm -f aidd-autopilot-proxy" "$MOCK_LOG"
+  grep -q -- "run -d --name aidd-autopilot-proxy" "$MOCK_LOG"
 }
 
 @test "the proxy is recreated when the allowlist changes" {
