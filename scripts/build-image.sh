@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-AP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VENDOR_ROOT="${AP_VENDOR_ROOT:-$AP_ROOT/image/vendor}"
-LOCK_PATH="${AP_VENDOR_LOCK:-$VENDOR_ROOT/LOCK.json}"
+SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AP_ROOT="$(cd "${AP_BUILD_CONTEXT:-$SCRIPT_ROOT}" && pwd)"
+VENDOR_ROOT="$AP_ROOT/image/vendor"
+LOCK_PATH="$VENDOR_ROOT/LOCK.json"
 
 git_tree() {
   local vendor_path="$1"

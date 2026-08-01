@@ -252,7 +252,7 @@ export class ExecFileCommandRunner implements CommandRunner {
   }
 }
 
-function dockerHostEnvironment(environment: NodeJS.ProcessEnv): Record<string, string> {
+export function dockerHostEnvironment(environment: NodeJS.ProcessEnv): Record<string, string> {
   const allowed = [
     "PATH",
     "DOCKER_HOST",

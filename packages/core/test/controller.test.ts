@@ -23,12 +23,16 @@ const issueContext: IssueContext = { title: "Implement x", body: "Details", comm
 
 class MemoryRunStore implements RunStore {
   readonly records = new Map<string, RunRecord>();
+  readonly failOnSaveCalls = new Set<number>();
+  saveCalls = 0;
 
   async load(runId: string): Promise<RunRecord | undefined> {
     return this.records.get(runId);
   }
 
   async save(record: RunRecord): Promise<void> {
+    this.saveCalls += 1;
+    if (this.failOnSaveCalls.has(this.saveCalls)) throw new Error("state persistence failed");
     const saved = structuredClone(record);
     this.records.set(record.run_id, saved);
   }
@@ -52,6 +56,7 @@ class MemoryArtifacts implements RunArtifacts {
 interface FakeIssueOptions {
   fetchContextError?: Error;
   markDoneFailures?: number;
+  markBlockedFailures?: number;
 }
 
 class FakeIssueSource implements IssueSource {
@@ -81,6 +86,10 @@ class FakeIssueSource implements IssueSource {
 
   async markBlocked(_task: TaskRef, message: string): Promise<void> {
     this.calls.push("markBlocked");
+    if ((this.options.markBlockedFailures ?? 0) > 0) {
+      this.options.markBlockedFailures = (this.options.markBlockedFailures ?? 0) - 1;
+      throw new Error("GitHub timeout while marking blocked");
+    }
   }
 
   async publishPullRequest(_task: TaskRef, input: PullRequestInput): Promise<string> {
@@ -177,6 +186,87 @@ describe("Controller", () => {
     expect(ports.runner.collectedRuns).toHaveLength(1);
     expect(ports.runner.cleanedRuns).toHaveLength(2);
     expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
+  });
+
+  it("cleans up when the runner result is unreadable", async () => {
+    const ports = makePorts(undefined, { runner: { collectError: new Error("Runner exited without a readable result") } });
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "blocked",
+      runner_cleanup_completed: true,
+    });
+  });
+
+  it("keeps the runner recoverable when collection fails transiently", async () => {
+    const ports = makePorts(undefined, { runner: { collectError: new Error("Docker daemon unavailable") } });
+
+    await expect(new Controller(ports).tick()).rejects.toThrow("Docker daemon unavailable");
+
+    expect(ports.runner.cleanedRuns).toEqual([]);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "collecting",
+      runner_cleanup_completed: false,
+    });
+  });
+
+  it("cleans up even when blocking an invalid runner result fails", async () => {
+    const ports = makePorts({ schema_version: 1, run_id: "run-1", status: "succeeded" }, {
+      issue: { markBlockedFailures: 1 },
+    });
+
+    await expect(new Controller(ports).tick()).rejects.toThrow("GitHub timeout while marking blocked");
+
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "blocked",
+      runner_cleanup_completed: true,
+    });
+  });
+
+  it("cleans up a launched runner when persisting the running state fails", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    ports.store.failOnSaveCalls.add(2);
+
+    await expect(new Controller(ports).tick()).rejects.toThrow("state persistence failed");
+
+    expect(ports.runner.launches).toBe(1);
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+  });
+
+  it("recovers a starting record left by a crash after Docker launch", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    const request: RunRequest = {
+      schema_version: 1,
+      run_id: "run-1",
+      task,
+      issue_context: issueContext,
+      workflow: { id: "aidd", version: "1" },
+      limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 3 },
+      workspace: { branch: "aidd/issue-7", artifact_dir: "/artifacts/run-1" },
+    };
+    await ports.store.save({
+      run_id: "run-1",
+      state: "starting",
+      state_changed_at: "2026-07-31T00:00:00.000Z",
+      attempt: 0,
+      workflow: request.workflow,
+      runner_image_digest: "sha256:runner",
+      adapter_versions: { issue: "fake-1", runner: "fake-1" },
+      request,
+      runner_cleanup_completed: false,
+    });
+
+    await new Controller(ports).reconcile("run-1");
+
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "blocked",
+      runner_cleanup_completed: true,
+    });
   });
 
   it("posts questions without starting another runner", async () => {

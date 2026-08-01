@@ -52,6 +52,7 @@ export class Controller {
       runner_image_digest: this.dependencies.runnerImageDigest,
       adapter_versions: this.dependencies.adapterVersions,
       request,
+      runner_cleanup_completed: false,
     };
     await this.dependencies.store.save(starting);
     await this.dependencies.issue.markRunning(task);
@@ -68,7 +69,16 @@ export class Controller {
       return;
     }
     const running = transition(starting, { type: "runner_started" }, this.now());
-    await this.dependencies.store.save(running);
+    try {
+      await this.dependencies.store.save(running);
+    } catch (error: unknown) {
+      try {
+        await this.dependencies.runner.cleanup({ run_id: runId });
+      } catch {
+        // The persisted starting record retains its cleanup-pending marker for recovery.
+      }
+      throw error;
+    }
     await this.reconcile(launched.run_id);
   }
 
@@ -78,6 +88,13 @@ export class Controller {
       throw new Error(`Run record not found: ${runId}`);
     }
     const request = loaded.request;
+
+    if (loaded.state === "starting") {
+      const cleaned = loaded.runner_cleanup_completed === true ? loaded : await this.cleanupRunner(loaded);
+      await this.dependencies.issue.markBlocked(request.task, "Runner launch was not durably recorded", loaded.run_id);
+      await this.dependencies.store.save(transition(cleaned, { type: "launch_recovery_failed" }, this.now()));
+      return;
+    }
 
     if (loaded.state !== "running" && loaded.state !== "collecting") {
       if (loaded.runner_cleanup_completed === false) await this.cleanupRunner(loaded);
@@ -96,7 +113,14 @@ export class Controller {
     let record = collecting;
     let result = record.result;
     if (result === undefined) {
-      const untrusted = await this.dependencies.runner.collect({ run_id: runId });
+      let untrusted: unknown;
+      try {
+        untrusted = await this.dependencies.runner.collect({ run_id: runId });
+      } catch (error: unknown) {
+        if (!isUnreadableResultError(error)) throw error;
+        await this.blockCollectedResult(request.task, record, errorMessage("Runner result is unreadable", error));
+        return;
+      }
       const validation = validateRunResult(untrusted);
       if (!validation.ok) {
         await this.blockCollectedResult(request.task, record, `Invalid run result: ${validation.errors.join(", ")}`);
@@ -190,12 +214,18 @@ export class Controller {
   }
 
   private async blockStarting(task: TaskRef, record: RunRecord, message: string): Promise<void> {
-    await this.dependencies.issue.markBlocked(task, message, record.run_id);
-    await this.dependencies.store.save({
+    const blocked: RunRecord = {
       ...record,
       state: "blocked",
       state_changed_at: this.now().toISOString(),
-    });
+      runner_cleanup_completed: false,
+    };
+    await this.dependencies.store.save(blocked);
+    try {
+      await this.dependencies.issue.markBlocked(task, message, record.run_id);
+    } finally {
+      await this.cleanupRunner(blocked);
+    }
   }
 
   private async blockCollecting(task: TaskRef, record: RunRecord, message: string): Promise<void> {
@@ -207,13 +237,16 @@ export class Controller {
   }
 
   private async blockCollectedResult(task: TaskRef, record: RunRecord, message: string): Promise<void> {
-    await this.dependencies.issue.markBlocked(task, message, record.run_id);
     const blocked = {
       ...transition(record, { type: "result_received", status: "blocked" }, this.now()),
       runner_cleanup_completed: false,
     };
     await this.dependencies.store.save(blocked);
-    await this.cleanupRunner(blocked);
+    try {
+      await this.dependencies.issue.markBlocked(task, message, record.run_id);
+    } finally {
+      await this.cleanupRunner(blocked);
+    }
   }
 
   private async cleanupRunner(record: RunRecord): Promise<RunRecord> {
@@ -240,4 +273,8 @@ function parseQuestions(value: string): string[] {
 
 function errorMessage(prefix: string, error: unknown): string {
   return error instanceof Error ? `${prefix}: ${error.message}` : prefix;
+}
+
+function isUnreadableResultError(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith("Runner exited without a readable result");
 }

@@ -3,6 +3,7 @@ import type { RunState, RunRecord } from "./run-record.js";
 export type TransitionEvent =
   | { type: "launch_requested" }
   | { type: "runner_started" }
+  | { type: "launch_recovery_failed" }
   | { type: "collection_requested" }
   | { type: "result_received"; status: Extract<RunState, "succeeded" | "needs_info" | "blocked" | "failed"> }
   | { type: "retryable_failure" };
@@ -33,6 +34,7 @@ function nextState(state: RunState, event: TransitionEvent): RunState | undefine
       return event.type === "launch_requested" ? "starting" : undefined;
     case "starting":
       if (event.type === "runner_started") return "running";
+      if (event.type === "launch_recovery_failed") return "blocked";
       return event.type === "retryable_failure" ? "retry_wait" : undefined;
     case "running":
       if (event.type === "collection_requested") return "collecting";
