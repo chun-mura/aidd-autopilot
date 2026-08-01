@@ -67,3 +67,53 @@ No unresolved high-confidence finding remains.
 
 - The local executable is npm 6 running under Node.js 22, so every npm command prints an unsupported-version warning. Tests, typecheck, bundles, and image builds all completed successfully despite that environment warning.
 - Immutable upstream vendor files contain pre-existing trailing whitespace, so an unscoped `git diff --check` reports those vendor lines. Owned source passes `diff --check`; the snapshots were intentionally not rewritten because doing so would falsify their locked upstream provenance.
+
+## Fix Round 1
+
+Status: DONE
+
+Base commit: `638e82ae4344db2d7b87bcfc1254b8d4666367f0` (`docs: record production adapters task report`).
+
+Implementation commit: `6d283888f114ec688d328533076dcf43f089bf32` (`fix: harden production adapter recovery`).
+
+### Changes
+
+- Docker now inspects `{{.Internal}}` and fails closed if the configured egress network already exists but is external.
+- Runner collection no longer removes the container. The controller durably records the validated result and a pending-cleanup marker before calling the new cleanup port, then durably records cleanup completion. Cleanup failures, controller crashes, invalid results, restarts, Docker wait failures, and already-removed containers are recoverable without recollecting or losing the result path.
+- Regenerated `package-lock.json` as lockfile v3. A clean isolated install resolves `@octokit/core@7.0.6` for `@aidd-autopilot/adapter-github`.
+- Vendor lock schema v2 now records the exact upstream Git commit and tree plus the raw commit object. The build verifier hashes the commit object, verifies its referenced tree, and reconstructs each vendored Git tree with byte-preserving attributes, so content, line endings, executable mode, entry type, and symlink target are all covered without a network marketplace fetch.
+- GitHub state comments now carry a per-run/per-state marker and search all comment pages before posting. A retry after comment creation but before label replacement reuses the existing comment. Issue context also includes every comment page.
+
+### TDD RED evidence
+
+1. The external-network regression resolved successfully instead of rejecting because the old inspect only checked whether the name existed.
+2. The durable-cleanup regression observed `resultWasDurableAtCleanup === false`; Docker collection also issued `rm` before controller persistence. The wait-failure regression reported a missing result instead of a wait failure. Additional crash-window and invalid-result cleanup tests proved the persisted result/cleanup marker was required for retry.
+3. A clean offline `npm ci --ignore-scripts --dry-run` failed against the old v1 lock while trying to supplement missing workspace/dependency metadata.
+4. Copied-vendor tampering of file mode, symlink target, and entry type all passed the old content-only verifier. A CRLF-only content change also passed the first Git-tree implementation until filters were disabled, proving byte preservation was necessary.
+5. GitHub adapter focused tests posted two identical blocked comments after a simulated post-before-label failure; expected run/state markers were absent.
+6. The pagination regression returned 100 comments instead of 101 and made only one comments request.
+
+Every production fix above followed an observed failing regression.
+
+### Verification
+
+- `/Users/nakamurakohki/.volta/bin/npm test -- --run` — 11 files, 120 tests passed.
+- `bats tests/*.bats` — 97 tests passed.
+- `/Users/nakamurakohki/.volta/bin/npm run typecheck` — passed for all packages.
+- Isolated `/Users/nakamurakohki/.volta/bin/npm ci --ignore-scripts --offline` — passed; `npm ls @octokit/core --workspace @aidd-autopilot/adapter-github` resolved `@octokit/core@7.0.6`.
+- `./scripts/build-image.sh` — passed vendor provenance verification, runner/proxy builds, and in-image plugin load verification. Runner digest: `sha256:2e57bffbe5f16787b1e3e010d53caac60b6c748e3eeef52718c5269ac0e70425`.
+- `git diff --check` — passed.
+
+### Check sign-off
+
+```text
+files changed:    15 (+1505 -286)
+scope:            on target
+review depth:     deep
+hard stops:       1 found, 1 fixed (invalid-result cleanup / credential-bearing stopped container retention)
+specialists:      security, architecture
+new tests:        15
+verification:     120 TypeScript + 97 Bats + typecheck + clean install + image build -> pass
+```
+
+The additional architecture finding for cached-container cleanup was fixed. The architecture review also noted the cost of retrieving all comments; this is retained because full pagination is an explicit Fix Round 1 requirement, while a bounded-context or summary policy would require a separate product decision. No unresolved high-confidence finding remains.
