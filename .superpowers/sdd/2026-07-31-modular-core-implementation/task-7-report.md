@@ -40,3 +40,38 @@ Deep architecture and security reviews covered configuration, filesystem ownersh
 ## Concerns
 
 - The local npm executable warns that it does not officially support Node.js 22.22.2. All tests, typechecking, and builds nevertheless completed successfully.
+
+## Fix Round 1: independent cutover review
+
+Implementation commit: `c177201` (`fix: harden modular controller cutover`).
+
+### Changes
+
+- Added a dedicated legacy rollback image whose entrypoint is the retained Bash driver. Both controller and legacy configuration now receive raw immutable Docker image IDs; legacy configuration rejects missing or mutable image references, and the launcher rejects the modular runner entrypoint.
+- Added `controller verify-cutover`, which runs `clear-s`, `ambiguous-s`, `design-blocked-m`, and `runner-crash` through the actual modular Docker runner/workflow entrypoint and legacy dry-run entrypoint. It validates fixture-specific exit codes and canonical expected artifacts as well as legacy/modular equality.
+- Bound owner-only cutover approval to both immutable images, executable fixture content, expected outcomes, and the comparison-contract version. Verification workspaces use per-run UUID directories and approval invalidation/publication is serialized.
+- Split scheduler recovery from dispatch: in-flight collection and terminal cleanup continue without approval, while `retry_wait` and queued work remain gated until approval and workspace checks pass.
+- Persisted canonical `predicted-result.json` for shadow-mode launch/collection failures and other resultless terminal paths.
+- Replaced the tick lock with a shared process lock used by both scheduling and approval publication. It records PID/start/boot identity, fails closed for unverifiable live owners, retains a conservative fallback for persisted legacy owners, and serializes acquisition/reclamation with a parent-held BSD advisory lock established through `lockf`.
+
+### TDD and review evidence
+
+Focused RED regressions were observed before each implementation change, including mutable/missing legacy images, modular-entrypoint rollback, missing durable shadow predictions, terminal cleanup omission, PID reuse, approval bypass on retries, matching-but-wrong fixture output, missing modular result, concurrent verification workspace reuse, stale publication locks, and concurrent stale-lock reclamation. Each regression passed after its corresponding implementation.
+
+Independent architecture and security reviews examined the complete staged change. Review rounds found and drove fixes for expected-outcome validation, complete approval binding, recovery/dispatch separation, immutable rollback configuration, PID identity handling, concurrent verifier isolation, and stale-lock acquisition races. Final architecture and security reviews reported no remaining HIGH or MEDIUM findings.
+
+### Verification
+
+- `npm test` — 15 files, 203 tests passed.
+- `npm run typecheck` — passed.
+- `npm run test:e2e` — 1 file, 11 tests passed.
+- `bats legacy/tests/*.bats` — 101 tests passed.
+- `npm --prefix apps/controller run build` — passed; generated ignored controller bundle (385.9 kB).
+- `npm --prefix packages/runner run build` and `npm --prefix packages/workflow-aidd run build` — passed.
+- `bash -n` for build, fixture, and changed legacy shell scripts — passed.
+- `plutil -lint launchd/com.aidd-autopilot.watcher.plist.template` — passed.
+- `git diff --check`, `git diff --cached --check`, and the `check` skill test script — passed.
+
+### Environment constraint
+
+The Docker 29.4.0 client is installed, but the local OrbStack daemon socket is absent. Therefore a real image build and daemon-backed `verify-cutover` execution could not be run in this environment. The verifier invokes the actual Docker CLI contract and image entrypoints in production; deterministic process-level Docker tests exercised all four fixtures, expected artifacts, exit contracts, concurrency, and hard-gate failure paths.
