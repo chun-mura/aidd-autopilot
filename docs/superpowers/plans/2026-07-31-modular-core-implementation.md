@@ -15,6 +15,7 @@
 - core と workflow は GitHub、Docker、Claude Code の具体実装を import しない。
 - GitHub Issue のラベル・コメント・PR 作成は controller の GitHub adapter だけが実行する。
 - runner が外部に書き込める対象は作業ブランチと artifact ディレクトリだけに限定する。
+- workflow は runner の子プロセスとして実行し、artifact ディレクトリやfinalize capabilityを受け取らない。request は標準入力、event / result は versioned JSON の標準出力プロトコルで返す。
 - runner image は aidd / superpowers を固定コミットの vendor source から導入し、marketplace の HEAD をビルド時に取得しない。
 - egress allowlist、最小権限 token、main への直 push 禁止、人間によるマージ判断を維持する。
 - controller には GitHub fine-grained token（Issues / Pull requests の Read+Write、Contents の Read）が必要である。
@@ -273,8 +274,8 @@ git commit -m "feat: orchestrate runs through controller ports"
 
 **Interfaces:**
 - Consumes `RunRequest` and `RunResult` from contracts.
-- Produces `Runner.execute(requestPath)` and `ArtifactStore.appendEvent(event)` / `ArtifactStore.writeResult(result)`.
-- `writeResult` is permitted exactly once and writes `result.json` by atomic rename.
+- Produces `Runner.execute(requestPath)` and `ArtifactStore.appendEvent(event)`.
+- `Runner` は workflow 子プロセスだけを起動し、標準出力の検証済みevent / resultを artifact に記録する。`result.json` のfinalizeはRunnerだけが一度実行し、workflowにはそのcapabilityを公開しない。
 
 - [ ] **Step 1: Write runner isolation tests**
 
