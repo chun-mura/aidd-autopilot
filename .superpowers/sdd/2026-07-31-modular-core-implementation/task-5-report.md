@@ -50,3 +50,43 @@ No unresolved high-confidence finding remains. Security/architecture subagent re
 ## Concerns
 
 The installed npm 6 executable warns that Node.js 22 is unsupported. All focused/full tests, typecheck, and build completed successfully despite that environment warning.
+
+## Fix Round 1 (review findings)
+
+### Status
+
+DONE
+
+Base: `3cabb790b4e8485bbe7db79393ab6693993574e1`. Fix commit: `7cc02c9d857c30b85a67e9825982aea9b62fb706` (`fix: harden aidd workflow ports and workspace checks`).
+
+### Changes
+
+- Moved `ModelExecutor`, `ModelExecution`, and its `authentication | rate_limit | execution` discriminated failure contract into a model-neutral port. `workflow.ts` imports only that port; `ClaudeCodeExecutor` now conforms by returning typed failures instead of concrete Claude error classes.
+- Added a workflow-facing `WorkspaceVerifier` port and a CLI-composed `GitWorkspaceVerifier`. The workflow checks the requested branch before every model phase and requires the exact requested branch, clean worktree, and remote branch at the local HEAD before returning success.
+- Required a safe repository-relative design-document path and workspace-port verification that the file exists and is committed before design review, and again after each design fix.
+- Restored the migrated quality gates in packaged prompts: `aidd:design-doc`, `aidd:design-review`, `superpowers:test-driven-development`, `aidd:test-perspectives`, and `aidd:reviewer`.
+- Added semantic artifact validation: ambiguous triage needs a non-empty question, and a passing verification needs a non-empty check.
+
+### TDD RED evidence
+
+`npm test -- --run packages/workflow-aidd/test/workflow.test.ts` initially failed 4 new regressions:
+
+1. Empty ambiguous-triage questions returned `needs_info` instead of `blocked` / `invalid_triage_artifact`.
+2. A passing verification with `checks: []` reached an unexpected later phase and surfaced `model_execution_failed` instead of `invalid_verify_1_artifact`.
+3. A design document rejected by the workspace verifier still entered later execution and surfaced `model_execution_failed` instead of `design_document_unverified`.
+4. A dirty, unpushed requested branch returned `succeeded` instead of `blocked` / `workspace_not_ready`.
+
+### Verification
+
+- `npm test -- --run packages/workflow-aidd/test` — passed: 2 files, 16 tests.
+- `npm run typecheck` — passed.
+- `npm run build --prefix packages/workflow-aidd` — passed.
+- `npm test -- --run` — passed: 8 files, 84 tests.
+- `git diff --check` — passed.
+
+### Self-review and concerns
+
+- Confirmed `workflow.ts` has no import of `claude-executor.ts`, GitHub client, or artifact-finalization implementation; concrete Claude/Git integrations are composed only by `cli.ts`.
+- Confirmed remote readiness compares the remote requested-branch HEAD to local `HEAD`, not merely remote branch existence; design verification rejects an uncommitted/staged document path.
+- Confirmed the workflow never calls GitHub Issue/PR APIs and emits only protocol data through its process entrypoint.
+- No unresolved high-confidence finding remains. The npm 6 / Node.js 22 warning remains environmental only.
