@@ -1,4 +1,4 @@
-import { InvalidRunRequestError, Runner, type Workflow } from "./runner.js";
+import { InvalidRunRequestError, Runner, type WorkflowProcess } from "./runner.js";
 
 export async function runCli(
   arguments_: string[],
@@ -11,9 +11,9 @@ export async function runCli(
   }
 
   try {
-    const workflow = await loadWorkflow(environment.AIDD_RUNNER_WORKFLOW_MODULE);
+    const workflow = workflowProcess(environment);
     const result = await new Runner(workflow).execute(requestPath);
-    return result.failure?.code === "invalid_workflow_result" ? 3 : 0;
+    return result.failure === undefined ? 0 : 3;
   } catch (error: unknown) {
     if (error instanceof InvalidRunRequestError) return 2;
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
@@ -28,22 +28,24 @@ function requestArgument(arguments_: string[]): string | undefined {
   return requestPath === undefined || requestPath.length === 0 ? undefined : requestPath;
 }
 
-async function loadWorkflow(moduleSpecifier: string | undefined): Promise<Workflow> {
-  if (moduleSpecifier === undefined || moduleSpecifier.length === 0) {
-    throw new Error("AIDD_RUNNER_WORKFLOW_MODULE is required");
+function workflowProcess(environment: NodeJS.ProcessEnv): WorkflowProcess {
+  const command = environment.AIDD_RUNNER_WORKFLOW_COMMAND;
+  if (command === undefined || command.length === 0) {
+    throw new Error("AIDD_RUNNER_WORKFLOW_COMMAND is required");
   }
 
-  const loaded = await import(moduleSpecifier) as { default?: unknown; workflow?: unknown };
-  const candidate = loaded.workflow ?? loaded.default;
-  if (!isWorkflow(candidate)) throw new Error("Workflow module must export a workflow with run(context)");
-  return candidate;
-}
+  const serializedArguments = environment.AIDD_RUNNER_WORKFLOW_ARGUMENTS ?? "[]";
+  let arguments_: unknown;
+  try {
+    arguments_ = JSON.parse(serializedArguments);
+  } catch {
+    throw new Error("AIDD_RUNNER_WORKFLOW_ARGUMENTS must be a JSON string array");
+  }
+  if (!Array.isArray(arguments_) || !arguments_.every((argument) => typeof argument === "string")) {
+    throw new Error("AIDD_RUNNER_WORKFLOW_ARGUMENTS must be a JSON string array");
+  }
 
-function isWorkflow(value: unknown): value is Workflow {
-  return typeof value === "object"
-    && value !== null
-    && "run" in value
-    && typeof value.run === "function";
+  return { command, arguments: arguments_, environment };
 }
 
 process.exitCode = await runCli(process.argv.slice(2));

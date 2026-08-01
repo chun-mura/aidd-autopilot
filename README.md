@@ -5,6 +5,29 @@ triage→設計→実装→検証→PR作成まで自動で行う。マージ判
 
 設計書: `docs/superpowers/specs/2026-07-12-aidd-autopilot-design.md`
 
+## Modular runner の信頼境界
+
+controller は run ごとの artifact root を owner-only（mode `0700`）ディレクトリとして作成し、
+その所有者以外が親ディレクトリを含めて差し替えられない状態で runner に渡す。runner は既存の
+`lstat` / `realpath` / device・inode 検証を維持し、artifact の event、manifest、result を扱う
+唯一のプロセスとなる。
+
+workflow は runner の子プロセスとして起動される。標準入力には検証済み `RunRequest` から
+`workspace.artifact_dir` を除いた JSON だけを受け取り、標準出力には次の version 1 JSON Lines
+だけを返す。
+
+```json
+{"protocol_version":1,"kind":"event","payload":{"schema_version":1,"run_id":"run-1","type":"phase_started","occurred_at":"2026-08-01T00:00:00.000Z"}}
+{"protocol_version":1,"kind":"result","payload":{"schema_version":1,"run_id":"run-1","status":"succeeded","finished_at":"2026-08-01T00:01:00.000Z","artifacts":{}}}
+```
+
+子プロセスには artifact パス、event writer、manifest/result の finalize capability を渡さない。
+runner は workflow 用の cwd、環境変数、起動引数から artifact root の参照も除去する。
+runner 親が各行と payload の schema / `run_id` を検証し、event を追記し、子の正常終了後に
+result を一度だけ確定する。非 JSON、不正 message、result 欠落・重複、result 後の出力、非 0
+終了は、親が schema-valid な `blocked` result に安全に収束させる。
+`limits.max_wall_clock_seconds` を超えた子も強制停止し、同じ失敗経路で確定する。
+
 ## 前提
 
 - macOS + Docker (または OrbStack)

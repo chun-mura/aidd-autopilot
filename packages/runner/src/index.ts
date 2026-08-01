@@ -9,6 +9,7 @@ export {
   type RunnerDependencies,
   type RunnerExecutionResult,
   type RunnerFailure,
-  type Workflow,
-  type WorkflowContext,
+  type RunnerFailureCode,
+  type WorkflowProcess,
+  type WorkflowRunRequest,
 } from "./runner.js";
