@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { isAbsolute, normalize, relative, resolve } from "node:path";
 import type { WorkspaceState, WorkspaceVerifier } from "./workspace-verifier.js";
 
@@ -16,8 +16,11 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
     if (!isSafeRelativePath(input.cwd, input.path)) return false;
     const state = await this.inspect(input);
     if (state.branch !== input.branch) return false;
+    const documentPath = resolve(input.cwd, input.path);
+    const linkStats = await lstat(documentPath).catch(() => undefined);
+    if (linkStats === undefined || linkStats.isSymbolicLink()) return false;
     const canonicalRoot = await realpath((await git(input.cwd, ["rev-parse", "--show-toplevel"])).trim()).catch(() => undefined);
-    const canonicalDocument = await realpath(resolve(input.cwd, input.path)).catch(() => undefined);
+    const canonicalDocument = await realpath(documentPath).catch(() => undefined);
     if (canonicalRoot === undefined || canonicalDocument === undefined || !isContainedPath(canonicalRoot, canonicalDocument)) {
       return false;
     }
