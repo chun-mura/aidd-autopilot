@@ -88,10 +88,10 @@ export class Runner {
     const finalized = execution.failure === undefined
       ? execution.result
       : this.blockedResult(request.run_id, execution.failure.code);
-    await artifactSession.finalize(finalized);
+    const committed = await artifactSession.finalize(finalized);
     return execution.failure === undefined
-      ? finalized
-      : { ...finalized, failure: execution.failure };
+      ? committed.result
+      : { ...committed.result, failure: execution.failure };
   }
 
   private async executeWorkflow(

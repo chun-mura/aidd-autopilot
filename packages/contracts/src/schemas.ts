@@ -64,6 +64,14 @@ export const runResultSchema = {
     status: { enum: ["succeeded", "needs_info", "blocked", "failed"] },
     finished_at: { type: "string", format: "date-time" },
     artifacts: { type: "object", additionalProperties: { type: "string" } },
+    manifest: {
+      type: "object", additionalProperties: false,
+      required: ["file", "sha256"],
+      properties: {
+        file: { type: "string", pattern: "^manifest\\.[0-9a-f]{64}\\.json$" },
+        sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+      },
+    },
   },
 } as const;
 

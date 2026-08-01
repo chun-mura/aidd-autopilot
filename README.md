@@ -28,6 +28,11 @@ result を一度だけ確定する。非 JSON、不正 message、result 欠落�
 終了は、親が schema-valid な `blocked` result に安全に収束させる。
 `limits.max_wall_clock_seconds` を超えた子も強制停止し、同じ失敗経路で確定する。
 
+finalize 時は manifest を `manifest.<sha256>.json` として no-clobber 公開し、その file と SHA-256
+を `result.json` の `manifest` に記録する。`result.json` だけが commit marker であり、競合でその
+公開が `EEXIST` になった場合は既存の manifest/result 組を変更しない。result が参照しない
+content-addressed manifest は確定済み run の一部として扱わない。
+
 ## 前提
 
 - macOS + Docker (または OrbStack)
