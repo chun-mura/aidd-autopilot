@@ -271,7 +271,7 @@ interface ReviewArtifact { findings: ReviewDisposition[]; pr: { title: string; b
 
 function isTriageArtifact(value: unknown): value is TriageArtifact {
   return isRecord(value) && typeof value.ambiguous === "boolean" && isStringArray(value.questions)
-    && (!value.ambiguous || value.questions.some((question) => question.length > 0))
+    && (!value.ambiguous || value.questions.some(hasNonWhitespaceText))
     && (value.size === "S" || value.size === "M" || value.size === "L") && isString(value.summary);
 }
 function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
@@ -280,7 +280,7 @@ function isDesignFixArtifact(value: unknown): value is DesignFixArtifact { retur
 function isImplementationArtifact(value: unknown): value is ImplementationArtifact { return isRecord(value) && isString(value.summary); }
 function isVerificationArtifact(value: unknown): value is VerificationArtifact {
   return isRecord(value) && (value.status === "pass" || value.status === "fail") && isString(value.details) && isStringArray(value.checks)
-    && (value.status !== "pass" || value.checks.some((check) => check.length > 0));
+    && (value.status !== "pass" || value.checks.some(hasNonWhitespaceText));
 }
 function isReviewArtifact(value: unknown): value is ReviewArtifact {
   if (!isRecord(value) || !Array.isArray(value.findings) || !value.findings.every(validateDisposition)) return false;
@@ -300,6 +300,7 @@ function isWorkflowRunRequest(value: unknown): value is WorkflowRunRequest {
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 function isString(value: unknown): value is string { return typeof value === "string" && value.length > 0; }
 function isStringArray(value: unknown): value is string[] { return Array.isArray(value) && value.every((item) => typeof item === "string"); }
+function hasNonWhitespaceText(value: string): boolean { return value.trim().length > 0; }
 
 async function readStandardInput(input: NodeJS.ReadableStream): Promise<string> {
   const chunks: Buffer[] = [];

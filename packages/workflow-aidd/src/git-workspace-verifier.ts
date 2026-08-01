@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, constants } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, normalize, relative, resolve } from "node:path";
 import type { WorkspaceState, WorkspaceVerifier } from "./workspace-verifier.js";
 
@@ -16,15 +16,22 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
     if (!isSafeRelativePath(input.cwd, input.path)) return false;
     const state = await this.inspect(input);
     if (state.branch !== input.branch) return false;
-    try {
-      await access(resolve(input.cwd, input.path), constants.R_OK);
-    } catch {
+    const canonicalRoot = await realpath((await git(input.cwd, ["rev-parse", "--show-toplevel"])).trim()).catch(() => undefined);
+    const canonicalDocument = await realpath(resolve(input.cwd, input.path)).catch(() => undefined);
+    if (canonicalRoot === undefined || canonicalDocument === undefined || !isContainedPath(canonicalRoot, canonicalDocument)) {
       return false;
     }
+    const documentStats = await stat(canonicalDocument).catch(() => undefined);
+    if (documentStats === undefined || !documentStats.isFile()) return false;
     const pathStatus = await git(input.cwd, ["status", "--porcelain", "--", input.path]);
     return pathStatus.trim().length === 0
       && (await gitSucceeds(input.cwd, ["cat-file", "-e", `HEAD:${input.path}`]));
   }
+}
+
+function isContainedPath(root: string, candidate: string): boolean {
+  const pathFromRoot = relative(root, candidate);
+  return pathFromRoot.length > 0 && !pathFromRoot.startsWith("..") && !isAbsolute(pathFromRoot);
 }
 
 async function remoteBranchHead(cwd: string, branch: string): Promise<string | undefined> {

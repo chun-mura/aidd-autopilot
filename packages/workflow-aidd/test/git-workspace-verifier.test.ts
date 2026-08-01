@@ -1,0 +1,69 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { GitWorkspaceVerifier } from "../src/index.js";
+
+const temporaryDirectories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+describe("GitWorkspaceVerifier", () => {
+  it("rejects a committed design-document directory", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const branch = await git(repository, ["branch", "--show-current"]);
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocument({
+      cwd: repository,
+      branch: branch.trim(),
+      path: "docs/design",
+    })).resolves.toBe(false);
+  });
+
+  it("rejects a committed design-document symlink outside the repository", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const externalDirectory = await temporaryDirectory();
+    const externalDocument = join(externalDirectory, "outside.md");
+    await writeFile(externalDocument, "outside\n");
+    await symlink(externalDocument, join(repository, "docs/design/external.md"));
+    await git(repository, ["add", "docs/design/external.md"]);
+    await git(repository, ["commit", "-m", "add external link"]);
+    const branch = await git(repository, ["branch", "--show-current"]);
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocument({
+      cwd: repository,
+      branch: branch.trim(),
+      path: "docs/design/external.md",
+    })).resolves.toBe(false);
+  });
+});
+
+async function repositoryWithDesignDirectory(): Promise<string> {
+  const repository = await temporaryDirectory();
+  await git(repository, ["init"]);
+  await git(repository, ["config", "user.name", "Workflow Test"]);
+  await git(repository, ["config", "user.email", "workflow@example.test"]);
+  await mkdir(join(repository, "docs/design"), { recursive: true });
+  await writeFile(join(repository, "docs/design/committed.md"), "design\n");
+  await git(repository, ["add", "docs/design/committed.md"]);
+  await git(repository, ["commit", "-m", "add design"]);
+  return repository;
+}
+
+async function temporaryDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "workflow-aidd-"));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
+async function git(cwd: string, arguments_: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("git", arguments_, { cwd }, (error, stdout, stderr) => {
+      if (error === null) resolve(stdout);
+      else reject(new Error(stderr || error.message));
+    });
+  });
+}
