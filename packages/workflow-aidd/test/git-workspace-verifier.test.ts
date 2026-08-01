@@ -12,6 +12,17 @@ afterEach(async () => {
 });
 
 describe("GitWorkspaceVerifier", () => {
+  it("accepts a committed regular design document inside the repository", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const branch = await git(repository, ["branch", "--show-current"]);
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocument({
+      cwd: repository,
+      branch: branch.trim(),
+      path: "docs/design/committed.md",
+    })).resolves.toBe(true);
+  });
+
   it("rejects a committed design-document directory", async () => {
     const repository = await repositoryWithDesignDirectory();
     const branch = await git(repository, ["branch", "--show-current"]);
@@ -37,6 +48,22 @@ describe("GitWorkspaceVerifier", () => {
       cwd: repository,
       branch: branch.trim(),
       path: "docs/design/external.md",
+    })).resolves.toBe(false);
+  });
+
+  it("rejects a committed in-repository symlink to an uncommitted target", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const target = join(repository, "docs/design/uncommitted.md");
+    await writeFile(target, "uncommitted\n");
+    await symlink("uncommitted.md", join(repository, "docs/design/link.md"));
+    await git(repository, ["add", "docs/design/link.md"]);
+    await git(repository, ["commit", "-m", "add link"]);
+    const branch = await git(repository, ["branch", "--show-current"]);
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocument({
+      cwd: repository,
+      branch: branch.trim(),
+      path: "docs/design/link.md",
     })).resolves.toBe(false);
   });
 });
