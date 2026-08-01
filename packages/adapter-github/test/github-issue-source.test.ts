@@ -41,6 +41,27 @@ describe("GitHubIssueSource", () => {
     }));
   });
 
+  it("paginates queued Issues so pull requests on an earlier page do not starve work", async () => {
+    const http = new FakeGitHubTransport();
+    http.issuePages = [
+      Array.from({ length: 100 }, (_, index) => ({
+        ...issue(index + 1, `Pull request ${index + 1}`),
+        pull_request: { url: `https://api.github.test/pulls/${index + 1}` },
+      })),
+      [issue(101, "Queued after pull requests")],
+    ];
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await expect(adapter.listQueued()).resolves.toEqual([{
+      provider: "github",
+      repository: "acme/widgets",
+      issue_number: 101,
+      display_name: "Queued after pull requests",
+    }]);
+    expect(http.requests.filter((request) => request.method === "GET" && request.path === "/repos/{owner}/{repo}/issues"))
+      .toHaveLength(2);
+  });
+
   it("fetches the Issue title, body, and complete comment author names", async () => {
     const http = new FakeGitHubTransport();
     http.issue = issue(42, "Broken widget", "Steps to reproduce");
@@ -155,6 +176,29 @@ describe("GitHubIssueSource", () => {
     ]);
   });
 
+  it("finds a durable PR marker on a later page before creating a new pull request", async () => {
+    const http = new FakeGitHubTransport();
+    http.pullPages = [
+      Array.from({ length: 100 }, (_, index) => ({
+        html_url: `https://github.test/acme/widgets/pull/${index + 1}`,
+        body: "unrelated",
+      })),
+      [{
+        html_url: "https://github.test/acme/widgets/pull/101",
+        body: "<!-- aidd-autopilot:run:run-42 -->",
+      }],
+    ];
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await expect(adapter.publishPullRequest(task, pullRequestInput)).resolves.toBe(
+      "https://github.test/acme/widgets/pull/101",
+    );
+
+    expect(http.createPullRequestCalls).toBe(0);
+    expect(http.requests.filter((request) => request.method === "GET" && request.path.endsWith("/pulls")))
+      .toHaveLength(2);
+  });
+
   it("marks done with the persisted pull request URL in a marker-tagged comment", async () => {
     const http = new FakeGitHubTransport();
     const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
@@ -185,21 +229,27 @@ class FakeGitHubTransport implements GitHubTransport {
   createPullRequestCalls = 0;
   patchFailures = 0;
   issues: Array<ReturnType<typeof issue> & { pull_request?: { url: string } }> = [];
+  issuePages?: Array<Array<ReturnType<typeof issue> & { pull_request?: { url: string } }>>;
   issue = issue(42, "Queued task");
   comments: Array<{ user: { login: string } | null; body: string | null }> = [];
   commentPages?: Array<Array<{ user: { login: string } | null; body: string | null }>>;
   pulls: Array<{ html_url: string; body: string | null }> = [];
+  pullPages?: Array<Array<{ html_url: string; body: string | null }>>;
 
   async request<T>(request: GitHubRequest): Promise<T> {
     this.requests.push(request);
     if (request.method === "GET" && request.path === "/repos/{owner}/{repo}/issues" && request.parameters.issue_number === undefined) {
-      return this.issues as T;
+      const page = typeof request.parameters.page === "number" ? request.parameters.page : 1;
+      return (this.issuePages?.[page - 1] ?? (page === 1 ? this.issues : [])) as T;
     }
     if (request.method === "GET" && request.path.endsWith("/comments")) {
       const page = typeof request.parameters.page === "number" ? request.parameters.page : 1;
       return (this.commentPages?.[page - 1] ?? (page === 1 ? this.comments : [])) as T;
     }
-    if (request.method === "GET" && request.path.endsWith("/pulls")) return this.pulls as T;
+    if (request.method === "GET" && request.path.endsWith("/pulls")) {
+      const page = typeof request.parameters.page === "number" ? request.parameters.page : 1;
+      return (this.pullPages?.[page - 1] ?? (page === 1 ? this.pulls : [])) as T;
+    }
     if (request.method === "GET" && request.path.includes("issues/{issue_number}")) return this.issue as T;
     if (request.method === "PATCH") {
       if (this.patchFailures > 0) {

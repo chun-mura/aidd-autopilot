@@ -236,9 +236,86 @@ describe("EgressProxy", () => {
       "network", "connect", "aidd-autopilot-egress", "aidd-autopilot-proxy",
     ]);
   });
+
+  it("replaces a running proxy when its image does not match the intended image", async () => {
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "true\n", stderr: "" },
+      {
+        exitCode: 0,
+        stdout: [
+          "true",
+          "image=proxy@sha256:wrong",
+          "privileged=false",
+          "cap_drop=ALL",
+          "security_opt=no-new-privileges",
+          "network=aidd-autopilot-egress",
+          "AP_EGRESS_DOMAINS=api.github.com",
+        ].join("\n"),
+        stderr: "",
+      },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "proxy-id\n", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+    ]);
+    const proxy = new EgressProxy({
+      commandRunner: commands,
+      domains: ["api.github.com"],
+      image: "proxy@sha256:expected",
+    });
+
+    await proxy.ensure();
+
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual([
+      "network", "inspect", "rm", "run", "network",
+    ]);
+  });
+
+  it("runs all proxy maintenance commands with a minimal Docker host environment", async () => {
+    const commands = new FakeCommandRunner([
+      { exitCode: 1, stdout: "", stderr: "not found" },
+      { exitCode: 0, stdout: "network-id", stderr: "" },
+      { exitCode: 1, stdout: "", stderr: "not found" },
+      { exitCode: 0, stdout: "proxy-id", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+    ]);
+    const proxy = new EgressProxy({
+      commandRunner: commands,
+      domains: ["api.github.com"],
+      image: "proxy@sha256:expected",
+      environment: { PATH: "/usr/bin:/bin", DOCKER_HOST: "unix:///docker.sock", SECRET: "must-not-leak" },
+    });
+
+    await proxy.ensure();
+
+    expect(commands.invocations.every((invocation) => invocation.environment?.SECRET === undefined)).toBe(true);
+    expect(commands.invocations[0]?.environment).toEqual({
+      PATH: "/usr/bin:/bin",
+      DOCKER_HOST: "unix:///docker.sock",
+    });
+  });
 });
 
 describe("reproducible image build", () => {
+  it("uses the verified vendor root as the Docker build context", async () => {
+    const root = await mkdtemp(join(tmpdir(), "aidd-build-context-"));
+    temporaryDirectories.push(root);
+    const contextRoot = join(root, "context");
+    await mkdir(join(contextRoot, "image"), { recursive: true });
+    await cp(join(repositoryRoot, "image", "vendor"), join(contextRoot, "image", "vendor"), {
+      recursive: true,
+      verbatimSymlinks: true,
+    });
+    await cp(join(repositoryRoot, "image", "Dockerfile"), join(contextRoot, "image", "Dockerfile"));
+    const environment = await fakeBuildEnvironment(root);
+
+    await execute(join(repositoryRoot, "scripts/build-image.sh"), {
+      ...environment,
+      AP_BUILD_CONTEXT: contextRoot,
+    });
+
+    expect(await readFile(environment.FAKE_DOCKER_LOG ?? "", "utf8")).toContain(contextRoot);
+  });
+
   it("tags the lock-derived image and records the built image digest for the controller", async () => {
     const root = await mkdtemp(join(tmpdir(), "aidd-build-image-"));
     temporaryDirectories.push(root);
@@ -307,7 +384,9 @@ printf '%s\\n' "$*" >> "$FAKE_NPM_LOG"
   ] as const)("rejects a vendored source with altered %s", async (_kind, tamper) => {
     const root = await mkdtemp(join(tmpdir(), "aidd-vendor-integrity-"));
     temporaryDirectories.push(root);
-    const vendorRoot = join(root, "vendor");
+    const contextRoot = join(root, "context");
+    const vendorRoot = join(contextRoot, "image", "vendor");
+    await mkdir(join(contextRoot, "image"), { recursive: true });
     await cp(join(repositoryRoot, "image", "vendor"), vendorRoot, {
       recursive: true,
       verbatimSymlinks: true,
@@ -316,7 +395,7 @@ printf '%s\\n' "$*" >> "$FAKE_NPM_LOG"
 
     await expect(execute(join(repositoryRoot, "scripts/build-image.sh"), {
       ...await fakeBuildEnvironment(root),
-      AP_VENDOR_ROOT: vendorRoot,
+      AP_BUILD_CONTEXT: contextRoot,
     })).rejects.toThrow();
   });
 });

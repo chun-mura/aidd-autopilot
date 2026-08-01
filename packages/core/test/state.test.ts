@@ -20,6 +20,7 @@ describe("transition", () => {
   it.each([
     ["queued", { type: "launch_requested" }, "starting"],
     ["starting", { type: "runner_started" }, "running"],
+    ["starting", { type: "launch_recovery_failed" }, "blocked"],
     ["running", { type: "collection_requested" }, "collecting"],
     ["collecting", { type: "result_received", status: "succeeded" }, "succeeded"],
     ["collecting", { type: "result_received", status: "needs_info" }, "needs_info"],

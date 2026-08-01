@@ -1,5 +1,5 @@
 import type { CommandRunner, EgressBinding } from "./docker-launcher.js";
-import { ExecFileCommandRunner } from "./docker-launcher.js";
+import { dockerHostEnvironment, ExecFileCommandRunner } from "./docker-launcher.js";
 
 const NETWORK_NAME = "aidd-autopilot-egress";
 const PROXY_NAME = "aidd-autopilot-proxy";
@@ -8,6 +8,7 @@ export interface EgressProxyOptions {
   domains: readonly string[];
   image: string;
   commandRunner?: CommandRunner;
+  environment?: NodeJS.ProcessEnv;
   runtime?: string;
 }
 
@@ -15,6 +16,7 @@ export class EgressProxy implements EgressBinding {
   private readonly commandRunner: CommandRunner;
   private readonly runtime: string;
   private readonly domains: string;
+  private readonly environment: NodeJS.ProcessEnv;
 
   constructor(private readonly options: EgressProxyOptions) {
     if (options.domains.length === 0) throw new Error("At least one egress domain is required");
@@ -23,6 +25,7 @@ export class EgressProxy implements EgressBinding {
     this.domains = domains.join(" ");
     this.commandRunner = options.commandRunner ?? new ExecFileCommandRunner();
     this.runtime = options.runtime ?? "docker";
+    this.environment = options.environment ?? process.env;
   }
 
   async ensure(): Promise<void> {
@@ -36,10 +39,10 @@ export class EgressProxy implements EgressBinding {
     const inspected = await this.run([
       "inspect",
       "--format",
-      "{{println .State.Running}}{{range .Config.Env}}{{println .}}{{end}}",
+      "{{println .State.Running}}{{println (printf \"image=%s\" .Config.Image)}}{{println (printf \"privileged=%t\" .HostConfig.Privileged)}}{{range .HostConfig.CapDrop}}{{println (printf \"cap_drop=%s\" .)}}{{end}}{{range .HostConfig.SecurityOpt}}{{println (printf \"security_opt=%s\" .)}}{{end}}{{range $name, $_ := .NetworkSettings.Networks}}{{println (printf \"network=%s\" $name)}}{{end}}{{range .Config.Env}}{{println .}}{{end}}",
       PROXY_NAME,
     ]);
-    if (inspected.exitCode === 0 && proxyMatches(inspected.stdout, this.domains)) return;
+    if (inspected.exitCode === 0 && proxyMatches(inspected.stdout, this.domains, this.options.image)) return;
     if (inspected.exitCode === 0) {
       this.requireSuccess(await this.run(["rm", "-f", PROXY_NAME]), "replace stale egress proxy");
     }
@@ -63,7 +66,11 @@ export class EgressProxy implements EgressBinding {
   }
 
   private run(arguments_: readonly string[]) {
-    return this.commandRunner.run({ command: this.runtime, arguments: arguments_ });
+    return this.commandRunner.run({
+      command: this.runtime,
+      arguments: arguments_,
+      environment: dockerHostEnvironment(this.environment),
+    });
   }
 
   private requireSuccess(result: { exitCode: number }, operation: string): void {
@@ -75,7 +82,13 @@ function isDomain(value: string): boolean {
   return /^(?:\*\.)?(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/.test(value);
 }
 
-function proxyMatches(output: string, domains: string): boolean {
+function proxyMatches(output: string, domains: string, image: string): boolean {
   const lines = output.trim().split("\n");
-  return lines[0] === "true" && lines.includes(`AP_EGRESS_DOMAINS=${domains}`);
+  return lines[0] === "true"
+    && lines.includes(`image=${image}`)
+    && lines.includes("privileged=false")
+    && lines.includes("cap_drop=ALL")
+    && lines.includes("security_opt=no-new-privileges")
+    && lines.includes(`network=${NETWORK_NAME}`)
+    && lines.includes(`AP_EGRESS_DOMAINS=${domains}`);
 }

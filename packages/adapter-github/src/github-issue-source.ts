@@ -57,19 +57,22 @@ export class GitHubIssueSource implements IssueSource {
     const queued: TaskRef[] = [];
     for (const repository of this.repositories) {
       const { owner, repo } = parseRepository(repository);
-      const issues = await this.transport.request<GitHubIssue[]>({
-        method: "GET",
-        path: "/repos/{owner}/{repo}/issues",
-        parameters: { owner, repo, labels: "aidd:run", state: "open", per_page: 100 },
-      });
-      for (const issue of issues) {
-        if (issue.pull_request !== undefined) continue;
-        queued.push({
-          provider: "github",
-          repository,
-          issue_number: issue.number,
-          display_name: issue.title,
+      for (let page = 1; ; page += 1) {
+        const issues = await this.transport.request<GitHubIssue[]>({
+          method: "GET",
+          path: "/repos/{owner}/{repo}/issues",
+          parameters: { owner, repo, labels: "aidd:run", state: "open", per_page: 100, page },
         });
+        for (const issue of issues) {
+          if (issue.pull_request !== undefined) continue;
+          queued.push({
+            provider: "github",
+            repository,
+            issue_number: issue.number,
+            display_name: issue.title,
+          });
+        }
+        if (issues.length < 100) break;
       }
     }
     return queued;
@@ -114,19 +117,23 @@ export class GitHubIssueSource implements IssueSource {
   async publishPullRequest(task: TaskRef, input: PullRequestInput): Promise<string> {
     const { owner, repo } = this.taskRepository(task);
     const marker = `<!-- aidd-autopilot:run:${encodeURIComponent(input.idempotency_key)} -->`;
-    const existing = await this.transport.request<GitHubPullRequest[]>({
-      method: "GET",
-      path: "/repos/{owner}/{repo}/pulls",
-      parameters: {
-        owner,
-        repo,
-        state: "all",
-        head: `${owner}:${input.branch}`,
-        per_page: 100,
-      },
-    });
-    const matching = existing.find((pullRequest) => pullRequest.body?.includes(marker) === true);
-    if (matching !== undefined) return matching.html_url;
+    for (let page = 1; ; page += 1) {
+      const existing = await this.transport.request<GitHubPullRequest[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/pulls",
+        parameters: {
+          owner,
+          repo,
+          state: "all",
+          head: `${owner}:${input.branch}`,
+          per_page: 100,
+          page,
+        },
+      });
+      const matching = existing.find((pullRequest) => pullRequest.body?.includes(marker) === true);
+      if (matching !== undefined) return matching.html_url;
+      if (existing.length < 100) break;
+    }
 
     const created = await this.transport.request<GitHubPullRequest>({
       method: "POST",
