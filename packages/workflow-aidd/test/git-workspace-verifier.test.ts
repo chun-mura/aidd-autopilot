@@ -12,6 +12,27 @@ afterEach(async () => {
 });
 
 describe("GitWorkspaceVerifier", () => {
+  it("normalizes SSH origin, configures token credentials, and explicitly pushes the requested branch", async () => {
+    const calls: Array<{ command: string; arguments_: string[] }> = [];
+    const verifier = new GitWorkspaceVerifier({
+      run: async (command, arguments_) => {
+        calls.push({ command, arguments_ });
+        if (arguments_.includes("get-url")) return "git@github.com:owner/repo.git\n";
+        if (arguments_.includes("--abbrev-ref")) return "aidd/issue-7\n";
+        return "";
+      },
+    });
+
+    await verifier.publishBranch({ cwd: "/work/repo", branch: "aidd/issue-7", repository: "owner/repo" });
+
+    expect(calls).toEqual([
+      { command: "git", arguments_: ["remote", "get-url", "origin"] },
+      { command: "git", arguments_: ["rev-parse", "--abbrev-ref", "HEAD"] },
+      { command: "gh", arguments_: ["auth", "setup-git"] },
+      { command: "git", arguments_: ["remote", "set-url", "origin", "https://github.com/owner/repo.git"] },
+      { command: "git", arguments_: ["push", "--set-upstream", "origin", "refs/heads/aidd/issue-7:refs/heads/aidd/issue-7"] },
+    ]);
+  });
   it("accepts a committed regular design document inside the repository", async () => {
     const repository = await repositoryWithDesignDirectory();
     const branch = await git(repository, ["branch", "--show-current"]);
@@ -21,6 +42,15 @@ describe("GitWorkspaceVerifier", () => {
       branch: branch.trim(),
       path: "docs/design/committed.md",
     })).resolves.toBe(true);
+  });
+
+  it("distinguishes an unreachable remote from a missing remote branch", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const branch = (await git(repository, ["branch", "--show-current"])).trim();
+    await git(repository, ["remote", "add", "origin", join(repository, "missing-origin.git")]);
+
+    await expect(new GitWorkspaceVerifier().inspectLocal({ cwd: repository, branch })).resolves.toEqual({ branch, clean: true });
+    await expect(new GitWorkspaceVerifier().inspect({ cwd: repository, branch })).rejects.toThrow();
   });
 
   it("rejects a committed design-document directory", async () => {

@@ -2,18 +2,29 @@ import { spawn } from "node:child_process";
 import type { ModelExecution, ModelExecutor } from "./model-executor.js";
 
 export class ClaudeCodeExecutor implements ModelExecutor {
+  private readonly run: (input: { prompt: string; cwd: string; maxTurns: number }) => Promise<ProcessResult>;
+
+  constructor(options: { run?: (input: { prompt: string; cwd: string; maxTurns: number }) => Promise<ProcessResult> } = {}) {
+    this.run = options.run ?? runClaude;
+  }
+
   async execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number }): Promise<ModelExecution> {
     let completed: ProcessResult;
     try {
-      completed = await runClaude(input);
+      completed = await this.run(input);
     } catch (error: unknown) {
       return failure("execution", error instanceof Error ? error.message : String(error));
     }
     const combined = `${completed.stdout}\n${completed.stderr}`;
+    const reportedCost = reportedCostUsd(completed.stdout);
     if (completed.exitCode !== 0 || isClaudeError(completed.stdout)) {
-      if (isAuthenticationFailure(combined)) return failure("authentication", `Claude authentication failed during ${input.phase}`);
-      if (isRateLimitFailure(combined)) return failure("rate_limit", `Claude rate limit reached during ${input.phase}`);
-      return failure("execution", `Claude failed during ${input.phase}: ${failureDescription(completed)}`);
+      if (isAuthenticationFailure(combined)) return failure("authentication", `Claude authentication failed during ${input.phase}`, reportedCost);
+      if (isRateLimitFailure(combined)) {
+        return reportedCost === undefined
+          ? failure("execution", `Claude rate-limit response omitted valid cost data during ${input.phase}`)
+          : failure("rate_limit", `Claude rate limit reached during ${input.phase}`, reportedCost);
+      }
+      return failure("execution", `Claude failed during ${input.phase}: ${failureDescription(completed)}`, reportedCost);
     }
 
     let response: unknown;
@@ -25,15 +36,18 @@ export class ClaudeCodeExecutor implements ModelExecutor {
     if (!isRecord(response) || typeof response.result !== "string") {
       return failure("execution", `Claude emitted no result text during ${input.phase}`);
     }
-    return { kind: "success", output: response.result };
+    if (typeof response.total_cost_usd !== "number" || !Number.isFinite(response.total_cost_usd) || response.total_cost_usd < 0) {
+      return failure("execution", `Claude emitted invalid cost data during ${input.phase}`);
+    }
+    return { kind: "success", output: response.result, costUsd: response.total_cost_usd };
   }
 }
 
-function failure(kind: "authentication" | "rate_limit" | "execution", message: string): ModelExecution {
-  return { kind: "failure", failure: { kind, message } };
+function failure(kind: "authentication" | "rate_limit" | "execution", message: string, costUsd?: number): ModelExecution {
+  return { kind: "failure", failure: { kind, message }, ...(costUsd === undefined ? {} : { costUsd }) };
 }
 
-interface ProcessResult {
+export interface ProcessResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
@@ -63,6 +77,17 @@ function isClaudeError(stdout: string): boolean {
     return isRecord(parsed) && parsed.is_error === true;
   } catch {
     return false;
+  }
+}
+
+function reportedCostUsd(stdout: string): number | undefined {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    if (!isRecord(parsed) || typeof parsed.total_cost_usd !== "number"
+      || !Number.isFinite(parsed.total_cost_usd) || parsed.total_cost_usd < 0) return undefined;
+    return parsed.total_cost_usd;
+  } catch {
+    return undefined;
   }
 }
 

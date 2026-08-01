@@ -1,0 +1,1 @@
+{"result":{"schema_version":1,"run_id":"run-1","status":"needs_info","finished_at":"2026-08-01T00:00:00.000Z","artifacts":{"questions":"[\"Which behavior is expected?\"]","total_cost":"0.20"}},"expected_issue_state":"needs_info","expected_run_state":"needs_info"}

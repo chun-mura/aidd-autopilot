@@ -4,9 +4,20 @@ import { isAbsolute, normalize, relative, resolve } from "node:path";
 import type { WorkspaceState, WorkspaceVerifier } from "./workspace-verifier.js";
 
 export class GitWorkspaceVerifier implements WorkspaceVerifier {
-  async inspect(input: { cwd: string; branch: string }): Promise<WorkspaceState> {
+  private readonly run: (command: string, arguments_: string[], cwd: string) => Promise<string>;
+
+  constructor(options: { run?: (command: string, arguments_: string[], cwd: string) => Promise<string> } = {}) {
+    this.run = options.run ?? runCommand;
+  }
+
+  async inspectLocal(input: { cwd: string; branch: string }): Promise<{ branch: string; clean: boolean }> {
     const branch = (await git(input.cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
     const clean = (await git(input.cwd, ["status", "--porcelain"])).trim().length === 0;
+    return { branch, clean };
+  }
+
+  async inspect(input: { cwd: string; branch: string }): Promise<WorkspaceState> {
+    const { branch, clean } = await this.inspectLocal(input);
     const localHead = (await git(input.cwd, ["rev-parse", "HEAD"])).trim();
     const remoteBranchPushed = (await remoteBranchHead(input.cwd, input.branch)) === localHead;
     return { branch, clean, remoteBranchPushed };
@@ -14,8 +25,8 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
 
   async verifyDesignDocument(input: { cwd: string; branch: string; path: string }): Promise<boolean> {
     if (!isSafeRelativePath(input.cwd, input.path)) return false;
-    const state = await this.inspect(input);
-    if (state.branch !== input.branch) return false;
+    const branch = (await git(input.cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    if (branch !== input.branch) return false;
     const documentPath = resolve(input.cwd, input.path);
     const linkStats = await lstat(documentPath).catch(() => undefined);
     if (linkStats === undefined || linkStats.isSymbolicLink()) return false;
@@ -33,6 +44,37 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
       && isAllowedRegularFileMode(headMode)
       && isAllowedRegularFileMode(indexMode);
   }
+
+  async publishBranch(input: { cwd: string; branch: string; repository: string }): Promise<void> {
+    if (!/^[^/\s]+\/[^/\s]+$/.test(input.repository)) throw new Error("Invalid repository for branch push");
+    const remote = (await this.run("git", ["remote", "get-url", "origin"], input.cwd)).trim();
+    if (githubRepositoryFromRemote(remote)?.toLowerCase() !== input.repository.toLowerCase()) {
+      throw new Error("Workspace origin does not match the requested repository");
+    }
+    const branch = (await this.run("git", ["rev-parse", "--abbrev-ref", "HEAD"], input.cwd)).trim();
+    if (branch !== input.branch) throw new Error("Workspace branch does not match the requested branch");
+    await this.run("gh", ["auth", "setup-git"], input.cwd);
+    await this.run("git", ["remote", "set-url", "origin", `https://github.com/${input.repository}.git`], input.cwd);
+    await this.run("git", [
+      "push",
+      "--set-upstream",
+      "origin",
+      `refs/heads/${input.branch}:refs/heads/${input.branch}`,
+    ], input.cwd);
+  }
+}
+
+function githubRepositoryFromRemote(remote: string): string | undefined {
+  return /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^/\s]+\/[^/\s]+?)(?:\.git)?$/.exec(remote)?.[1];
+}
+
+function runCommand(command: string, arguments_: string[], cwd: string): Promise<string> {
+  return new Promise((resolveOutput, reject) => {
+    execFile(command, arguments_, { cwd }, (error, stdout, stderr) => {
+      if (error !== null) reject(new Error(stderr.trim() || error.message));
+      else resolveOutput(stdout);
+    });
+  });
 }
 
 function isContainedPath(root: string, candidate: string): boolean {
@@ -41,12 +83,8 @@ function isContainedPath(root: string, candidate: string): boolean {
 }
 
 async function remoteBranchHead(cwd: string, branch: string): Promise<string | undefined> {
-  try {
-    const output = await git(cwd, ["ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`]);
-    return output.trim().split(/\s+/)[0];
-  } catch {
-    return undefined;
-  }
+  const output = await git(cwd, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`]);
+  return output.trim().length === 0 ? undefined : output.trim().split(/\s+/)[0];
 }
 
 function isSafeRelativePath(cwd: string, path: string): boolean {

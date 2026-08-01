@@ -1,6 +1,6 @@
 load test_helper
 
-GEN="$REPO_ROOT/image/proxy/generate-squid-conf.sh"
+GEN="$REPO_ROOT/../image/proxy/generate-squid-conf.sh"
 
 @test "squid conf allows listed domains including subdomains" {
   run "$GEN" "api.anthropic.com github.com"

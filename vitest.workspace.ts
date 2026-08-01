@@ -1,3 +1,19 @@
+import { fileURLToPath } from "node:url";
 import { defineWorkspace } from "vitest/config";
 
-export default defineWorkspace(["packages/*"]);
+export default defineWorkspace([
+  "packages/*",
+  "apps/*",
+  {
+    resolve: {
+      alias: {
+        "@aidd-autopilot/contracts": fileURLToPath(new URL("./packages/contracts/src/index.ts", import.meta.url)),
+        "@aidd-autopilot/core": fileURLToPath(new URL("./packages/core/src/index.ts", import.meta.url)),
+      },
+    },
+    test: {
+      name: "e2e",
+      include: ["tests/e2e/**/*.test.ts"],
+    },
+  },
+]);

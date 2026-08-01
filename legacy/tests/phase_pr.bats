@@ -45,6 +45,7 @@ EOF
   grep -q "pr create" "$MOCK_LOG"
   grep -q "Closes #5" "$BATS_TEST_TMPDIR/prbody.txt"
   grep -q "tests green" "$BATS_TEST_TMPDIR/prbody.txt"
+  cmp "$BATS_TEST_TMPDIR/prbody.txt" "$ART/pr_body.md"
   [ "$(cat "$ART/FINALIZED")" = "aidd:done" ]
 }
 

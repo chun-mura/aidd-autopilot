@@ -47,6 +47,18 @@ claude_call_count() {
   grep -q -- "--max-turns 30" "$MOCK_LOG"
 }
 
+@test "legacy shadow removes the GitHub credential from model execution" {
+  export AP_DRY_RUN=1 GH_TOKEN="runner-secret"
+  cat > "$MOCK_BIN/claude" <<'EOF'
+#!/bin/bash
+[ -z "${GH_TOKEN:-}" ] || { echo "GH_TOKEN leaked" >&2; exit 1; }
+echo '{"result":"ok","total_cost_usd":0}'
+EOF
+  chmod +x "$MOCK_BIN/claude"
+
+  ap_claude triage "$BATS_TEST_TMPDIR/p.md"
+}
+
 @test "ap_finish transitions label and writes FINALIZED" {
   ap_finish "aidd:done" "PR created"
   grep -q -- "--add-label aidd:done" "$MOCK_LOG"

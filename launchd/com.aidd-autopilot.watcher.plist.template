@@ -5,9 +5,9 @@
   <key>Label</key><string>com.aidd-autopilot.watcher</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>-lc</string>
-    <string>__AP_ROOT__/bin/aidd-autopilot poll</string>
+    <string>__NODE__</string>
+    <string>__AP_ROOT__/apps/controller/dist/main.js</string>
+    <string>tick</string>
   </array>
   <key>StartInterval</key><integer>60</integer>
   <key>StandardOutPath</key><string>__AP_HOME__/watcher.out.log</string>

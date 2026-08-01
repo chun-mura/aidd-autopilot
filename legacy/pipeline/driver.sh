@@ -13,7 +13,7 @@ finalize_blocked_on_error() {
   local code=$?
   [ -f "$ART/FINALIZED" ] && exit "$code"
   ap_log "driver failed (exit $code); finalizing as blocked" || true
-  if [ -d "$AP_WORKDIR/.git" ] && (cd "$AP_WORKDIR" && [ -n "$(git log origin/HEAD..HEAD 2>/dev/null || true)" ]); then
+  if [ "${AP_DRY_RUN:-0}" != "1" ] && [ -d "$AP_WORKDIR/.git" ] && (cd "$AP_WORKDIR" && [ -n "$(git log origin/HEAD..HEAD 2>/dev/null || true)" ]); then
     (cd "$AP_WORKDIR" && git push -u origin "$BRANCH" 2>/dev/null) || true
   fi
   local reason="パイプラインが異常終了しました (exit $code)。"
@@ -65,15 +65,6 @@ main() {
   local ambiguous size summary
   ambiguous=$(jq -r '.ambiguous' "$ART/triage.json")
   summary=$(jq -r '.summary' "$ART/triage.json")
-
-  if [ "${AP_DRY_RUN:-0}" = "1" ]; then
-    gh_comment "$AP_REPO" "$AP_ISSUE" "[dry-run] triage 結果:
-- 規模: $(jq -r '.size' "$ART/triage.json")
-- 曖昧: $ambiguous
-- 要約: $summary"
-    echo "dry-run" > "$ART/FINALIZED"
-    return
-  fi
 
   if [ "$ambiguous" = "true" ]; then
     if [ "$(gh_question_rounds "$AP_REPO" "$AP_ISSUE")" -ge 2 ]; then

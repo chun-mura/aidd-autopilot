@@ -22,7 +22,10 @@ export interface PullRequestInput {
 
 export interface IssueSource {
   listQueued(): Promise<TaskRef[]>;
+  listResumable(): Promise<TaskRef[]>;
+  questionRoundCount(task: TaskRef): Promise<number>;
   fetchContext(task: TaskRef): Promise<IssueContext>;
+  markQueued(task: TaskRef): Promise<void>;
   markRunning(task: TaskRef): Promise<void>;
   markNeedsInfo(task: TaskRef, questions: string[], idempotencyKey: string): Promise<void>;
   markBlocked(task: TaskRef, message: string, idempotencyKey: string): Promise<void>;

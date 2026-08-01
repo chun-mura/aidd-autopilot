@@ -37,7 +37,7 @@ export function retryableModelFailure(message: string, runId = "run-1"): RunResu
     run_id: runId,
     status: "failed",
     finished_at: finishedAt,
-    artifacts: { failure_kind: "retryable_model", message },
+    artifacts: { failure_kind: "retryable_model", message, total_cost: "0" },
   };
 }
 
@@ -56,7 +56,7 @@ export class FakeRunnerLauncher implements RunnerLauncher {
   readonly cleanedRuns: LaunchedRun[] = [];
 
   constructor(
-    private readonly result: unknown,
+    private readonly result: unknown | ((run: LaunchedRun) => unknown),
     private readonly options: FakeRunnerOptions = {},
   ) {}
 
@@ -67,13 +67,14 @@ export class FakeRunnerLauncher implements RunnerLauncher {
   async launch(requestPath: string): Promise<LaunchedRun> {
     this.launchedPaths.push(requestPath);
     if (this.options.launchError !== undefined) throw this.options.launchError;
-    return this.options.launchedRun ?? { run_id: "run-1" };
+    const inferredRunId = /\/([^/]+)\/request[.]json$/.exec(requestPath)?.[1] ?? "run-1";
+    return this.options.launchedRun ?? { run_id: inferredRunId };
   }
 
   async collect(run: LaunchedRun): Promise<unknown> {
     this.collectedRuns.push(run);
     if (this.options.collectError !== undefined) throw this.options.collectError;
-    return this.result;
+    return typeof this.result === "function" ? this.result(run) : this.result;
   }
 
   async cleanup(run: LaunchedRun): Promise<void> {

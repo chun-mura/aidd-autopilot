@@ -9,7 +9,9 @@
 # Defaults cover the pipeline's own needs (Anthropic API/auth, GitHub) and
 # the package registries the verify phase hits when target repos install
 # dependencies.
-AP_EGRESS_DEFAULT_DOMAINS="${AP_EGRESS_DEFAULT_DOMAINS:-api.anthropic.com console.anthropic.com claude.ai statsig.anthropic.com github.com api.github.com codeload.github.com objects.githubusercontent.com raw.githubusercontent.com registry.npmjs.org registry.yarnpkg.com pypi.org files.pythonhosted.org crates.io static.crates.io index.crates.io proxy.golang.org sum.golang.org repo.maven.apache.org rubygems.org}"
+AP_LEGACY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AP_EGRESS_DEFAULTS_FILE="${AP_EGRESS_DEFAULTS_FILE:-$AP_LEGACY_ROOT/../config/egress-default-domains.txt}"
+AP_EGRESS_DEFAULT_DOMAINS="${AP_EGRESS_DEFAULT_DOMAINS:-$(tr '\n' ' ' < "$AP_EGRESS_DEFAULTS_FILE")}"
 
 AP_EGRESS_NET="aidd-autopilot-egress"
 AP_EGRESS_PROXY="aidd-autopilot-proxy"
