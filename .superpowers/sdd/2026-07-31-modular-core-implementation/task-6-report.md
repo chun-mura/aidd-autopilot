@@ -117,3 +117,50 @@ verification:     120 TypeScript + 97 Bats + typecheck + clean install + image b
 ```
 
 The additional architecture finding for cached-container cleanup was fixed. The architecture review also noted the cost of retrieving all comments; this is retained because full pagination is an explicit Fix Round 1 requirement, while a bounded-context or summary policy would require a separate product decision. No unresolved high-confidence finding remains.
+
+## Fix Round 2
+
+Status: DONE
+
+Base commit: `70237580b279d5970c177ec91a6c4425ede716a8` (`docs: record adapter hardening fix round`).
+
+Implementation commit: `cdc0eeae6f2a1dfee4bf49c55bcd15728be78ce9` (`fix: harden adapter recovery boundaries`).
+
+### Changes
+
+- `scripts/build-image.sh` now derives both vendor verification and Docker build context from one canonical `AP_BUILD_CONTEXT`; the former `AP_VENDOR_ROOT`/`AP_VENDOR_LOCK` override path is gone, eliminating verification of one vendor tree while copying another into the image.
+- Starting records are cleanup-pending before launch. A post-launch persistence failure immediately attempts cleanup; a restart can recover the labeled container from a durable starting record, and the new explicit `launch_recovery_failed` state transition records the terminal outcome.
+- Unreadable/missing completed results and invalid results persist a cleanup-pending terminal record before notification and run cleanup even when `markBlocked` fails. Transient collection failures remain `collecting` so Docker wait/daemon recovery is not converted into a destructive terminal cleanup.
+- Existing egress proxies are reused only when running with the intended image, non-privileged mode, `cap_drop=ALL`, `no-new-privileges`, membership in the internal egress network, and the configured allowlist. Every Docker proxy maintenance subprocess receives the same minimal host environment used by runner operations.
+- GitHub adapter pagination now covers queued Issues and PR marker lookup, so a page full of pull requests cannot starve queued work and an older PR marker prevents duplicate creation.
+
+### TDD RED evidence
+
+1. A custom verified build context still produced Docker commands against the repository root; the regression expected the custom context path and received the original path.
+2. Before the cleanup changes, unreadable collection escaped without cleanup; `markBlocked` failure and running-state persistence failure left `cleanedRuns` empty; recovery left the record in `starting`. A transient collection regression also showed the old code terminally blocked instead of rethrowing and retaining `collecting`.
+3. A running proxy with the correct allowlist but wrong image was reused (`network`, `inspect` only), and proxy command invocations inherited no explicit environment.
+4. The proxy maintenance environment regression demonstrated that a host `SECRET` variable was not constrained by the previous invocation contract.
+5. PR marker lookup returned a newly created pull request URL from page one instead of the existing marker on page two.
+6. A first page containing 100 pull requests returned no queued work, instead of reaching the Issue on page two.
+
+### Verification
+
+- `~/.volta/bin/npm test -- --run` — 11 files, 131 tests passed.
+- `bats tests/*.bats` — 97 tests passed.
+- `~/.volta/bin/npm run typecheck` — passed for all packages.
+- `./scripts/build-image.sh` — passed with the canonical default build context, vendor provenance verification, runner/proxy builds, and in-image plugin load check. Runner digest: `sha256:2e57bffbe5f16787b1e3e010d53caac60b6c748e3eeef52718c5269ac0e70425`.
+- `git diff --check` — passed.
+
+### Check sign-off
+
+```text
+files changed:    10 (+326 -46)
+scope:            on target
+review depth:     standard
+hard stops:       2 found, 2 fixed (transient collection cleanup; unmodelled starting recovery transition)
+specialists:      security (clean), architecture
+new tests:        11
+verification:     131 TypeScript + 97 Bats + typecheck + image build -> pass
+```
+
+No unresolved high-confidence finding remains.
