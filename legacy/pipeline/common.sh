@@ -62,6 +62,8 @@ ap_claude() {
   local phase="$1" prompt_file="$2" max_turns="${3:-80}"
   local out="$ART/$phase.claude.json" err="$ART/$phase.claude.err"
   local attempt=1 rc=0 kind=""
+  local -a model_env=()
+  [ "${AP_DRY_RUN:-0}" = "1" ] && model_env=(env -u GH_TOKEN)
 
   while true; do
     ap_log "phase $phase: starting claude session (attempt $attempt)"
@@ -70,7 +72,7 @@ ap_claude() {
       printf 'Repository: %s\nIssue: #%s\nBranch: aidd/issue-%s\nArtifacts dir: %s\n\n' \
         "$AP_REPO" "$AP_ISSUE" "$AP_ISSUE" "$ART"
       cat "$prompt_file"
-    } | (cd "$AP_WORKDIR" && claude -p \
+    } | (cd "$AP_WORKDIR" && "${model_env[@]}" claude -p \
           --dangerously-skip-permissions \
           --output-format json \
           --max-turns "$max_turns") > "$out" 2> "$err"
@@ -113,6 +115,10 @@ ap_claude() {
 # an exited container without FINALIZED-driven label change as a crash.
 ap_finish() {
   local label="$1" body="$2" kind="${3:-}"
+  if [ "${AP_DRY_RUN:-0}" = "1" ]; then
+    echo "$label" > "$ART/FINALIZED"
+    return
+  fi
   gh_transition "$AP_REPO" "$AP_ISSUE" "$label"
   gh_comment "$AP_REPO" "$AP_ISSUE" "$body" "$kind"
   echo "$label" > "$ART/FINALIZED"

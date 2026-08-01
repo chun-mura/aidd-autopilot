@@ -24,6 +24,7 @@ interface GitHubIssue {
 interface GitHubComment {
   user: { login?: string } | null;
   body: string | null;
+  author_association?: string;
 }
 
 interface GitHubPullRequest {
@@ -54,6 +55,33 @@ export class GitHubIssueSource implements IssueSource {
   }
 
   async listQueued(): Promise<TaskRef[]> {
+    return this.listByLabel("aidd:run");
+  }
+
+  async listResumable(): Promise<TaskRef[]> {
+    const resumable: TaskRef[] = [];
+    for (const task of await this.listByLabel("aidd:needs-info")) {
+      const comments = await this.listComments(task);
+      let lastQuestion = -1;
+      comments.forEach((comment, index) => {
+        if (comment.body?.includes(QUESTION_MARKER) === true) lastQuestion = index;
+      });
+      const latest = comments.at(-1);
+      if (lastQuestion >= 0 && lastQuestion < comments.length - 1 && latest !== undefined
+        && latest.body !== null && latest.body.trim().length > 0
+        && !latest.body.includes(AGENT_MARKER)
+        && isTrustedAssociation(latest.author_association)) {
+        resumable.push(task);
+      }
+    }
+    return resumable;
+  }
+
+  async questionRoundCount(task: TaskRef): Promise<number> {
+    return (await this.listComments(task)).filter((comment) => comment.body?.includes(QUESTION_MARKER) === true).length;
+  }
+
+  private async listByLabel(label: "aidd:run" | "aidd:needs-info"): Promise<TaskRef[]> {
     const queued: TaskRef[] = [];
     for (const repository of this.repositories) {
       const { owner, repo } = parseRepository(repository);
@@ -61,7 +89,7 @@ export class GitHubIssueSource implements IssueSource {
         const issues = await this.transport.request<GitHubIssue[]>({
           method: "GET",
           path: "/repos/{owner}/{repo}/issues",
-          parameters: { owner, repo, labels: "aidd:run", state: "open", per_page: 100, page },
+          parameters: { owner, repo, labels: label, state: "open", per_page: 100, page },
         });
         for (const issue of issues) {
           if (issue.pull_request !== undefined) continue;
@@ -100,6 +128,10 @@ export class GitHubIssueSource implements IssueSource {
 
   markRunning(task: TaskRef): Promise<void> {
     return this.replaceStateLabel(task, "aidd:running");
+  }
+
+  markQueued(task: TaskRef): Promise<void> {
+    return this.replaceStateLabel(task, "aidd:run");
   }
 
   async markNeedsInfo(task: TaskRef, questions: string[], idempotencyKey: string): Promise<void> {
@@ -231,6 +263,10 @@ function labelName(label: string | { name?: string }): string | undefined {
 
 function isAiddStateLabel(label: string): boolean {
   return label.startsWith("aidd:") && !label.startsWith("aidd:size-");
+}
+
+function isTrustedAssociation(association: string | undefined): boolean {
+  return association === "OWNER" || association === "MEMBER" || association === "COLLABORATOR";
 }
 
 function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "done"): string {

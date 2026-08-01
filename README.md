@@ -1,7 +1,8 @@
 # aidd-autopilot
 
-GitHub Issue にラベルを付けると、隔離コンテナ内のヘッドレス Claude Code が
-triage→設計→実装→検証→PR作成まで自動で行う。マージ判断は人間が行う。
+GitHub Issue にラベルを付けると、TypeScript controller が状態と外部通知を一元管理し、
+隔離コンテナ内の workflow が triage→設計→実装→検証を実行する。PR 作成と Issue 更新は
+controller だけが行い、マージ判断は人間が行う。
 
 設計書: `docs/superpowers/specs/2026-07-12-aidd-autopilot-design.md`
 
@@ -52,17 +53,23 @@ content-addressed manifest は確定済み run の一部として扱わない。
    mkdir -p ~/.aidd-autopilot
    cat > ~/.aidd-autopilot/config.json <<'EOF'
    {
-     "repos": ["<owner>/<repo>"],
-     "github_token": "<fine-grained PAT>",
-     "anthropic_auth_mode": "oauth",
-     "anthropic_token": "<claude setup-token の出力>"
+     "repositories": ["<owner>/<repo>"],
+     "controller_github_token": "<Issues/PR write, Contents read PAT>",
+     "runner_github_token": "<working-branch Contents write PAT>",
+     "runner_model_token": "<Claude OAuth token or API key>",
+     "runner_model_auth_mode": "oauth",
+     "runner_image": "aidd-autopilot-runner@sha256:<64 hex digest>",
+     "repository_workspaces": {"<owner>/<repo>": "/absolute/path/to/target"},
+     "data_directory": "/absolute/path/to/.aidd-autopilot",
+     "egress": "allowlist",
+     "egress_allowlist": []
    }
    EOF
    chmod 600 ~/.aidd-autopilot/config.json
    ```
 
 2. イメージをビルド: `scripts/build-image.sh`
-3. 対象リポジトリにラベルを作成: `bin/aidd-autopilot init-repo <owner>/<repo>`
+3. controller をビルド: `npm run build --workspace @aidd-autopilot/controller`
 4. Watcher を常駐させる: `scripts/install-launchd.sh`
 
 ## 使い方
@@ -74,26 +81,41 @@ content-addressed manifest は確定済み run の一部として扱わない。
   対処後に `aidd:run` を付け直す
 - Claude のレート上限だけはセッション内で自動再試行する (1回・既定60秒待機)。
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
-- 安全確認だけしたい場合: `bin/aidd-autopilot run <repo> <issue> --dry-run`
-- 状況確認: `bin/aidd-autopilot status` (過去の実行履歴の集計も表示。
-  1タスク=1行の記録は `~/.aidd-autopilot/history.jsonl`)
+- 1回実行: `bin/aidd-autopilot controller tick`
+- 状況確認: `bin/aidd-autopilot controller status`
+- 外部更新を抑止する shadow 実行: `bin/aidd-autopilot controller dry-run`
+- 新旧 artifact 比較: `bin/aidd-autopilot controller compare <legacy.json> <controller.json>`
+
+shadow 実行は request、event、予測 result を owner-only artifact directory に残すが、ラベル変更、
+branch push、PR 作成は行わない。比較は terminal status、PR body、total cost の全項目が一致した場合だけ
+成功する。不一致時の終了コードは `3` である。
+
+切り戻し時は旧形式の設定を `~/.aidd-autopilot/legacy-config.json` に保持し、旧実装を
+`bin/aidd-autopilot legacy poll` で起動できる。別の場所を使う場合は
+`AIDD_AUTOPILOT_LEGACY_CONFIG` で指定する。旧コードと Bats テストは `legacy/` に保持し、
+移行検証完了までは削除しない。
 
 ## 設定項目 (config.json)
 
 | キー | デフォルト | 説明 |
 |------|-----------|------|
-| repos | (必須) | 監視対象リポジトリの配列 |
-| github_token | (必須) | fine-grained PAT |
-| anthropic_auth_mode | (必須) | `oauth` または `api_key` |
-| anthropic_token | (必須) | OAuth トークンまたは API キー |
+| repositories | (必須) | 監視対象リポジトリの配列 |
+| controller_github_token | (必須) | controller 専用の Issue / PR credential |
+| runner_github_token | (必須) | runner 専用の作業 branch credential |
+| runner_model_token | (必須) | runner 専用のモデル credential |
+| runner_model_auth_mode | (必須) | `oauth` または `api_key` |
 | container_runtime | docker | コンテナランタイムコマンド |
-| image | aidd-autopilot-runner:latest | Runner イメージ |
-| max_wall_clock_minutes | 120 | タスクの実行時間上限 |
+| runner_image | (必須) | `name@sha256:<64 hex>` 形式の Runner イメージ |
+| repository_workspaces | (必須) | 各 repository と基準 checkout 絶対パスの対応。origin を照合し、run ごとに独立 checkout を作る |
+| data_directory | (必須) | controller state / artifact の絶対パス |
+| max_wall_clock_seconds | 7200 | タスクの実行時間上限 |
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
+| max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | container_memory | 4g | コンテナのメモリ上限 (docker `--memory`) |
 | container_pids_limit | 512 | コンテナのプロセス数上限 (docker `--pids-limit`) |
 | egress | allowlist | `allowlist`: 許可ドメイン以外への外部通信を遮断 / `open`: 制限なし |
 | egress_allowlist | [] | 許可ドメインの追加分 (サブドメインも許可される)。社内APIや追加レジストリ用 |
+| allow_open_egress | false | `egress: open` を明示承認する安全確認。`true` が必須 |
 | proxy_image | aidd-autopilot-proxy:latest | Egress プロキシのイメージ |
 
 ## Egress 制限

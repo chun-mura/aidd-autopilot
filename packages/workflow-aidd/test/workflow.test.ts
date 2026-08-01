@@ -44,8 +44,9 @@ describe("aiddWorkflow", () => {
       }),
     });
     const events: unknown[] = [];
+    const workspace = new ScriptedWorkspace();
 
-    const result = await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+    const result = await aiddWorkflow(request(executor, workspace), async (event) => { events.push(event); });
 
     expect(result).toMatchObject({
       status: "succeeded",
@@ -56,7 +57,44 @@ describe("aiddWorkflow", () => {
       },
     });
     expect(executor.phases).toEqual(["triage", "implement", "verify-1", "review"]);
+    expect(workspace.published).toEqual([{ cwd: "/work/repository", branch: "aidd/issue-7", repository: "owner/repository" }]);
     expect(events).toHaveLength(8);
+  });
+
+  it("produces a comparable prediction without requiring a pushed branch in shadow mode", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }, 0.1),
+      implement: json({ summary: "実装しました" }, 0.4),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }, 0.2),
+      review: json({ findings: [], pr: { title: "変更する (#7)", body: "PR本文" } }, 0.3),
+    });
+    const workspace = new ScriptedWorkspace({ remoteBranchPushed: false });
+    const shadowRequest = {
+      ...request(executor, workspace),
+      shadow: true,
+    };
+
+    const result = await aiddWorkflow(shadowRequest, async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "succeeded",
+      artifacts: { total_cost: "1", validation_summary: "tests passed", pr_body: "PR本文" },
+    });
+    expect(workspace.published).toEqual([]);
+  });
+
+  it("stops before the next phase when cumulative model cost exceeds the task budget", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }, 0.6),
+    });
+    const events: Array<{ type: string }> = [];
+    const budgetRequest = { ...request(executor), limits: { max_usd: 0.5, max_wall_clock_seconds: 60, max_attempts: 1 } };
+
+    const result = await aiddWorkflow(budgetRequest, async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "budget_exceeded", total_cost: "0.6" } });
+    expect(executor.phases).toEqual(["triage"]);
+    expect(events.map(({ type }) => type)).toContain("budget_exceeded");
   });
 
   it("limits design reviews to three and fix sessions to two", async () => {
@@ -181,6 +219,32 @@ describe("aiddWorkflow", () => {
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "workspace_not_ready" } });
   });
 
+  it("returns a retryable external result when the explicit branch push fails", async () => {
+    const workspace = new ScriptedWorkspace({ publishError: new Error("GitHub unavailable") });
+
+    const result = await aiddWorkflow(request(successfulSExecutor(), workspace), async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      artifacts: {
+        failure_code: "branch_push_failed",
+        failure_kind: "retryable_external",
+        total_cost: "0",
+      },
+    });
+  });
+
+  it("returns a retryable external result when post-push remote verification is unavailable", async () => {
+    const workspace = new ScriptedWorkspace({ postPublishInspectError: new Error("GitHub unavailable") });
+
+    const result = await aiddWorkflow(request(successfulSExecutor(), workspace), async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      artifacts: { failure_code: "workspace_inspection_failed", failure_kind: "retryable_external", total_cost: "0" },
+    });
+  });
+
   it("uses the model-neutral failure kind from an alternative executor", async () => {
     const executor: ModelExecutor = {
       async execute() {
@@ -191,6 +255,19 @@ describe("aiddWorkflow", () => {
     const result = await aiddWorkflow(request(executor), async () => undefined);
 
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "model_authentication_failed" } });
+  });
+
+  it("returns the shared retryable result contract for model rate limits", async () => {
+    const executor: ModelExecutor = {
+      async execute() { return { kind: "failure", failure: { kind: "rate_limit", message: "slow down" }, costUsd: 0 }; },
+    };
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      artifacts: { failure_code: "model_rate_limit_failed", failure_kind: "retryable_model" },
+    });
   });
 
   it("does not enter design review for an unsafe design document path", async () => {
@@ -207,9 +284,11 @@ describe("aiddWorkflow", () => {
 });
 
 class ScriptedWorkspace implements WorkspaceVerifier {
-  constructor(private readonly state: { branch?: string; clean?: boolean; remoteBranchPushed?: boolean; designDocumentVerified?: boolean } = {}) {}
+  readonly published: Array<{ cwd: string; branch: string; repository: string }> = [];
+  constructor(private readonly state: { branch?: string; clean?: boolean; remoteBranchPushed?: boolean; designDocumentVerified?: boolean; publishError?: Error; postPublishInspectError?: Error } = {}) {}
 
   async inspect(input: { cwd: string; branch: string }) {
+    if (this.state.postPublishInspectError !== undefined && this.published.length > 0) throw this.state.postPublishInspectError;
     return {
       branch: this.state.branch ?? input.branch,
       clean: this.state.clean ?? true,
@@ -217,8 +296,20 @@ class ScriptedWorkspace implements WorkspaceVerifier {
     };
   }
 
+  async inspectLocal(input: { cwd: string; branch: string }) {
+    return {
+      branch: this.state.branch ?? input.branch,
+      clean: this.state.clean ?? true,
+    };
+  }
+
   async verifyDesignDocument(): Promise<boolean> {
     return this.state.designDocumentVerified ?? true;
+  }
+
+  async publishBranch(input: { cwd: string; branch: string; repository: string }): Promise<void> {
+    if (this.state.publishError !== undefined) throw this.state.publishError;
+    this.published.push(input);
   }
 }
 
@@ -249,6 +340,6 @@ function successfulSExecutor(): ScriptedExecutor {
   });
 }
 
-function json(value: unknown): ModelExecution {
-  return { kind: "success", output: JSON.stringify(value) };
+function json(value: unknown, costUsd = 0): ModelExecution {
+  return { kind: "success", output: JSON.stringify(value), costUsd };
 }

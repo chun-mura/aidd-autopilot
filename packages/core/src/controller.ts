@@ -28,11 +28,86 @@ export class Controller {
   }
 
   async tick(): Promise<void> {
-    const task = (await this.dependencies.issue.listQueued())[0];
+    const resumable = (await this.dependencies.issue.listResumable())[0];
+    const task = resumable ?? (await this.dependencies.issue.listQueued())[0];
     if (task === undefined) return;
 
     const context = await this.dependencies.issue.fetchContext(task);
+    if (resumable !== undefined) {
+      if (await this.dependencies.issue.questionRoundCount(task) >= 2) {
+        await this.dependencies.issue.markBlocked(
+          task,
+          "Question round limit exhausted; clarify the requirements before requeueing",
+          `question-limit:${task.repository}:${task.issue_number}`,
+        );
+        return;
+      }
+      await this.dependencies.issue.markQueued(task);
+    }
+    await this.start(task, context, 0, true);
+  }
+
+  async retry(runId: string): Promise<void> {
+    const record = await this.dependencies.store.load(runId);
+    if (record === undefined || record.request === undefined) throw new Error(`Run record not found: ${runId}`);
+    if (record.state !== "retry_wait") throw new Error(`Cannot retry run in state ${record.state}`);
+    const taskLimits = record.task_limits ?? record.request.limits;
+    if (record.attempt >= taskLimits.max_attempts) {
+      await this.dependencies.issue.markBlocked(record.request.task, "Runner retry limit exhausted", record.run_id);
+      await this.dependencies.store.save({
+        ...record,
+        state: "blocked",
+        state_changed_at: this.now().toISOString(),
+      });
+      return;
+    }
+    const consumedUsd = record.consumed_usd ?? 0;
+    const remainingUsd = taskLimits.max_usd - consumedUsd;
+    const startedAt = Date.parse(record.started_at ?? record.state_changed_at);
+    const elapsedSeconds = Math.max(0, Math.floor((this.now().getTime() - startedAt) / 1000));
+    const remainingSeconds = taskLimits.max_wall_clock_seconds - elapsedSeconds;
+    if (remainingUsd <= 0 || remainingSeconds <= 0) {
+      await this.dependencies.issue.markBlocked(record.request.task, "Task budget or wall-clock limit exhausted", record.run_id);
+      await this.dependencies.store.save({
+        ...record,
+        state: "blocked",
+        state_changed_at: this.now().toISOString(),
+      });
+      return;
+    }
+    const executionId = this.createRunId();
+    if ((record.execution_ids ?? [record.request.run_id]).includes(executionId)) {
+      throw new Error(`Retry execution id must be unique: ${executionId}`);
+    }
+    const retryRequest: RunRequest = {
+      ...record.request,
+      run_id: executionId,
+      limits: {
+        ...taskLimits,
+        max_usd: remainingUsd,
+        max_wall_clock_seconds: remainingSeconds,
+      },
+      workspace: this.dependencies.workspace(record.request.task, executionId),
+    };
+    const requestPath = await this.dependencies.artifacts.writeRequest(retryRequest);
+    const { result: _previousResult, pull_request_url: _previousPullRequestUrl, ...retrying } = transition(
+      record,
+      { type: "launch_requested" },
+      this.now(),
+    );
+    const starting: RunRecord = {
+      ...retrying,
+      request: retryRequest,
+      execution_ids: [...(record.execution_ids ?? [record.request.run_id]), executionId],
+      runner_cleanup_completed: false,
+    };
+    await this.dependencies.store.save(starting);
+    await this.launch(record.request.task, starting, requestPath, false);
+  }
+
+  private async start(task: TaskRef, context: RunRequest["issue_context"], attempt: number, markRunning: boolean): Promise<void> {
     const runId = this.createRunId();
+    const startedAt = this.now().toISOString();
     const request: RunRequest = {
       schema_version: 1,
       run_id: runId,
@@ -46,16 +121,24 @@ export class Controller {
     const starting: RunRecord = {
       run_id: runId,
       state: "starting",
-      state_changed_at: this.now().toISOString(),
-      attempt: 0,
+      state_changed_at: startedAt,
+      attempt,
       workflow: this.dependencies.workflow,
       runner_image_digest: this.dependencies.runnerImageDigest,
       adapter_versions: this.dependencies.adapterVersions,
       request,
+      execution_ids: [runId],
+      started_at: startedAt,
+      task_limits: this.dependencies.limits,
+      consumed_usd: 0,
       runner_cleanup_completed: false,
     };
     await this.dependencies.store.save(starting);
-    await this.dependencies.issue.markRunning(task);
+    await this.launch(task, starting, requestPath, markRunning);
+  }
+
+  private async launch(task: TaskRef, starting: RunRecord, requestPath: string, markRunning: boolean): Promise<void> {
+    if (markRunning) await this.dependencies.issue.markRunning(task);
 
     let launched;
     try {
@@ -64,7 +147,7 @@ export class Controller {
       await this.blockStarting(task, starting, errorMessage("Runner launch failed", error));
       return;
     }
-    if (launched.run_id !== runId) {
+    if (launched.run_id !== (starting.request?.run_id ?? starting.run_id)) {
       await this.blockStarting(task, starting, `Runner launched unexpected run_id ${launched.run_id}`);
       return;
     }
@@ -73,13 +156,13 @@ export class Controller {
       await this.dependencies.store.save(running);
     } catch (error: unknown) {
       try {
-        await this.dependencies.runner.cleanup({ run_id: runId });
+        await this.dependencies.runner.cleanup({ run_id: starting.request?.run_id ?? starting.run_id });
       } catch {
         // The persisted starting record retains its cleanup-pending marker for recovery.
       }
       throw error;
     }
-    await this.reconcile(launched.run_id);
+    await this.reconcile(starting.run_id);
   }
 
   async reconcile(runId: string): Promise<void> {
@@ -115,7 +198,7 @@ export class Controller {
     if (result === undefined) {
       let untrusted: unknown;
       try {
-        untrusted = await this.dependencies.runner.collect({ run_id: runId });
+        untrusted = await this.dependencies.runner.collect({ run_id: request.run_id });
       } catch (error: unknown) {
         if (!isUnreadableResultError(error)) throw error;
         await this.blockCollectedResult(request.task, record, errorMessage("Runner result is unreadable", error));
@@ -126,13 +209,24 @@ export class Controller {
         await this.blockCollectedResult(request.task, record, `Invalid run result: ${validation.errors.join(", ")}`);
         return;
       }
-      if (validation.value.run_id !== runId) {
-        await this.blockCollectedResult(request.task, record, `Invalid run result: expected run_id ${runId}`);
+      if (validation.value.run_id !== request.run_id) {
+        await this.blockCollectedResult(request.task, record, `Invalid run result: expected run_id ${request.run_id}`);
+        return;
+      }
+      const resultCost = resultCostUsd(validation.value);
+      if (isRetryableFailure(validation.value)
+        && resultCost === undefined) {
+        await this.blockCollectedResult(request.task, record, "Invalid retryable result: total_cost is required");
         return;
       }
 
       result = validation.value;
-      record = { ...record, result, runner_cleanup_completed: false };
+      record = {
+        ...record,
+        result,
+        consumed_usd: (record.consumed_usd ?? 0) + (resultCost ?? 0),
+        runner_cleanup_completed: false,
+      };
       await this.dependencies.store.save(record);
     }
 
@@ -200,7 +294,7 @@ export class Controller {
       return;
     }
 
-    if (result.status === "failed" && result.artifacts.failure_kind === "retryable_model") {
+    if (isRetryableFailure(result)) {
       await this.dependencies.store.save(transition(record, { type: "retryable_failure" }, this.now()));
       return;
     }
@@ -250,7 +344,8 @@ export class Controller {
   }
 
   private async cleanupRunner(record: RunRecord): Promise<RunRecord> {
-    await this.dependencies.runner.cleanup({ run_id: record.run_id });
+    if (record.request === undefined) throw new Error(`Run request not found: ${record.run_id}`);
+    await this.dependencies.runner.cleanup({ run_id: record.request.run_id });
     const cleaned = { ...record, runner_cleanup_completed: true };
     await this.dependencies.store.save(cleaned);
     return cleaned;
@@ -277,4 +372,16 @@ function errorMessage(prefix: string, error: unknown): string {
 
 function isUnreadableResultError(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith("Runner exited without a readable result");
+}
+
+function resultCostUsd(result: RunResult): number | undefined {
+  const raw = result.artifacts.total_cost;
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function isRetryableFailure(result: RunResult): boolean {
+  return result.status === "failed"
+    && (result.artifacts.failure_kind === "retryable_model" || result.artifacts.failure_kind === "retryable_external");
 }

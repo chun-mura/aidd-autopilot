@@ -25,6 +25,10 @@ export interface RunRecord {
   runner_image_digest: string;
   adapter_versions: Record<string, string>;
   request?: RunRequest;
+  execution_ids?: string[];
+  started_at?: string;
+  task_limits?: RunRequest["limits"];
+  consumed_usd?: number;
   result?: RunResult;
   pull_request_url?: string;
   runner_cleanup_completed?: boolean;

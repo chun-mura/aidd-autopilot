@@ -35,6 +35,8 @@ export interface DockerRunnerLauncherOptions {
   targetWorkDirectory: string;
   commandRunner?: CommandRunner;
   egressProxy: EgressBinding;
+  egressMode?: "allowlist" | "open";
+  shadowMode?: boolean;
   environment?: NodeJS.ProcessEnv;
   runtime?: string;
   memory?: string;
@@ -76,7 +78,9 @@ export class DockerRunnerLauncher implements RunnerLauncher {
     const request = await this.readRequest(requestPath);
     if (this.activeRuns.has(request.run_id)) throw new Error(`Runner is already active: ${request.run_id}`);
     const childEnvironment = this.dockerEnvironment();
-    await this.options.egressProxy.ensure();
+    const egressMode = this.options.egressMode ?? "allowlist";
+    const shadowMode = this.options.shadowMode ?? false;
+    if (egressMode === "allowlist") await this.options.egressProxy.ensure();
 
     const artifactDirectory = resolve(request.workspace.artifact_dir);
     const workDirectory = resolve(this.options.targetWorkDirectory);
@@ -99,18 +103,19 @@ export class DockerRunnerLauncher implements RunnerLauncher {
       this.memory,
       "--pids-limit",
       String(this.pidsLimit),
-      "--network",
-      NETWORK_NAME,
-      "-e",
-      "GH_TOKEN",
+      ...(egressMode === "allowlist" ? ["--network", NETWORK_NAME] : []),
+      ...(shadowMode ? [] : ["-e", "GH_TOKEN"]),
       "-e",
       this.modelCredentialEnvironmentName,
-      "-e",
-      `HTTP_PROXY=${PROXY_URL}`,
-      "-e",
-      `HTTPS_PROXY=${PROXY_URL}`,
-      "-e",
-      "NO_PROXY=localhost,127.0.0.1",
+      ...(shadowMode ? ["-e", "AIDD_AUTOPILOT_SHADOW"] : []),
+      ...(egressMode === "allowlist" ? [
+        "-e",
+        `HTTP_PROXY=${PROXY_URL}`,
+        "-e",
+        `HTTPS_PROXY=${PROXY_URL}`,
+        "-e",
+        "NO_PROXY=localhost,127.0.0.1",
+      ] : []),
       "--mount",
       bindMount(artifactDirectory),
       "--mount",
@@ -220,13 +225,18 @@ export class DockerRunnerLauncher implements RunnerLauncher {
   private dockerEnvironment(): Readonly<Record<string, string>> {
     const githubToken = this.environment[this.runnerGitHubCredential];
     const modelToken = this.environment[this.runnerModelCredential];
-    if (githubToken === undefined || githubToken.length === 0 || modelToken === undefined || modelToken.length === 0) {
+    const shadowMode = this.options.shadowMode ?? false;
+    if ((!shadowMode && (githubToken === undefined || githubToken.length === 0)) || modelToken === undefined || modelToken.length === 0) {
       throw new Error("Both runner credentials are required");
     }
+    const credentials: Record<string, string> = {
+      [this.modelCredentialEnvironmentName]: modelToken,
+    };
+    if (shadowMode) credentials.AIDD_AUTOPILOT_SHADOW = "1";
+    else credentials.GH_TOKEN = githubToken as string;
     return {
       ...dockerHostEnvironment(this.environment),
-      GH_TOKEN: githubToken,
-      [this.modelCredentialEnvironmentName]: modelToken,
+      ...credentials,
     };
   }
 }

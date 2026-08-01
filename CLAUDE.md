@@ -4,21 +4,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repository is
 
-This is **not** a Claude Code plugin. It is an operational tool: a host-side watcher plus a
-pipeline that runs *inside* a disposable Docker container to drive headless Claude Code
-sessions. Labeling a GitHub Issue `aidd:run` causes this tool to launch an isolated container
-that runs triage → design → implement → verify → PR-creation, unattended, with
-`--dangerously-skip-permissions`. A human only writes the issue, answers agent questions, and
-reviews/merges the resulting PR. Design rationale lives in
+This is **not** a Claude Code plugin. It is an operational tool with a TypeScript controller,
+versioned request/result artifacts, a Docker runner, and an aidd workflow pack. The controller
+is the only owner of task state, GitHub labels/comments, and PR creation. A human writes the
+issue, answers questions, and reviews/merges the resulting PR. Design rationale lives in
 `docs/superpowers/specs/2026-07-12-aidd-autopilot-design.md` (Phase 1) and
 `docs/superpowers/specs/2026-07-13-phase2-backlog-design.md` (future work).
 
-Two execution contexts share this one repo — keep changes scoped to the right one:
+The active modular implementation is split across these boundaries:
 
-- **Host side** (`bin/aidd-autopilot`, `lib/*.sh`, `scripts/*`, `launchd/*`): runs on the
-  developer's Mac via `bash` + `gh` + `jq`, outside any container.
-- **Container side** (`pipeline/*.sh`, `pipeline/prompts/*`, `image/*`): baked into the runner
-  image and executed as the container's `ENTRYPOINT`, with no access to host state.
+- **Controller** (`apps/controller`, `packages/core`, `packages/adapter-github`): host-side
+  state, GitHub notification, configuration, status, and cutover commands.
+- **Runner** (`packages/runner`, `packages/platform-docker`, `image`): isolated execution and
+  artifact finalization.
+- **Workflow** (`packages/workflow-aidd`): model phases without GitHub state mutation.
+- **Rollback only** (`legacy/bin`, `legacy/lib`, `legacy/pipeline`, `legacy/tests`): retained
+  Bash implementation. Do not delete it before cutover verification is recorded.
 
 `lib/github.sh` is the only file shared by both sides (sourced directly by `bin/aidd-autopilot`
 and copied into the image for `pipeline/common.sh`).
@@ -26,17 +27,20 @@ and copied into the image for `pipeline/common.sh`).
 ## Common commands
 
 ```bash
-bats tests/*.bats                 # full unit test suite (mocked gh/docker/claude via PATH shims)
-bats tests/driver.bats            # single suite, e.g. driver state machine
+npm test                         # TypeScript unit/integration tests
+npm run test:e2e                # controller-runner fixture migration tests
+npm run typecheck               # all workspace typechecks
+bats legacy/tests/*.bats        # rollback implementation tests
 scripts/build-image.sh            # builds aidd-autopilot-runner:latest and aidd-autopilot-proxy:latest
-bin/aidd-autopilot init-repo <owner>/<repo>   # creates the aidd:* labels on a target repo
-bin/aidd-autopilot run <owner>/<repo> <issue> --dry-run   # foreground, triage-only, no container reuse
-bin/aidd-autopilot status         # lists in-flight tasks + history.jsonl aggregate
+bin/aidd-autopilot controller tick
+bin/aidd-autopilot controller status
+bin/aidd-autopilot controller dry-run
+bin/aidd-autopilot legacy poll    # rollback only
 scripts/install-launchd.sh        # renders launchd/*.plist.template and (re)loads the watcher agent
 ```
 
-There is no build step for the shell code itself; `bats` is the test runner and
-`tests/test_helper.bash`'s `setup_mock_bin` is the pattern every suite uses to stub `gh`,
+The remainder of this document describes rollback behavior under `legacy/`. There is no build
+step for that shell code; `legacy/tests/test_helper.bash`'s `setup_mock_bin` stubs `gh`,
 `docker`, and `claude` as PATH-shadowing mock binaries logged to `MOCK_LOG`.
 
 ## Architecture
@@ -127,7 +131,7 @@ Setting `egress: "open"` skips all of this and uses the default Docker bridge �
 in the sandbox, not just a config toggle, so treat it as a deliberate trust decision, never a
 default for a new repo.
 
-### Config surface (`~/.aidd-autopilot/config.json`, chmod 600 enforced by `lib/config.sh`)
+### Legacy config surface (`~/.aidd-autopilot/legacy-config.json`, chmod 600 enforced by `legacy/lib/config.sh`)
 
 `config_load` type-checks every field before use — a stringly-typed number (e.g.
 `max_usd_per_task: "10"`) would otherwise silently compare `false` forever and disable the

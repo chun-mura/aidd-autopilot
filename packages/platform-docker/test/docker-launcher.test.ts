@@ -56,6 +56,58 @@ describe("DockerRunnerLauncher", () => {
     });
   });
 
+  it("uses Docker's default network only after composition selects acknowledged open egress", async () => {
+    const fixture = await writeRequest();
+    const commands = new FakeCommandRunner([{ exitCode: 0, stdout: "container-1\n", stderr: "" }]);
+    let proxyEnsures = 0;
+    const launcher = new DockerRunnerLauncher({
+      commandRunner: commands,
+      egressProxy: { ensure: async () => { proxyEnsures += 1; } },
+      egressMode: "open",
+      image: "aidd-autopilot-runner@sha256:abc",
+      targetWorkDirectory: fixture.workingDirectory,
+      environment: {
+        PATH: "/usr/bin:/bin",
+        AIDD_RUNNER_GITHUB_TOKEN: "github-secret-value",
+        AIDD_RUNNER_MODEL_TOKEN: "model-secret-value",
+      },
+    });
+
+    await launcher.launch(fixture.requestPath);
+
+    const arguments_ = commands.invocations[0]?.arguments ?? [];
+    expect(proxyEnsures).toBe(0);
+    expect(arguments_).not.toContain("--network");
+    expect(arguments_).not.toContain("HTTP_PROXY=http://aidd-autopilot-proxy:3128");
+    expect(arguments_).not.toContain("HTTPS_PROXY=http://aidd-autopilot-proxy:3128");
+  });
+
+  it("removes branch-push credentials while preserving model credentials in shadow mode", async () => {
+    const fixture = await writeRequest();
+    const commands = new FakeCommandRunner([{ exitCode: 0, stdout: "container-1\n", stderr: "" }]);
+    const launcher = new DockerRunnerLauncher({
+      commandRunner: commands,
+      egressProxy: { ensure: async () => undefined },
+      shadowMode: true,
+      image: "aidd-autopilot-runner@sha256:abc",
+      targetWorkDirectory: fixture.workingDirectory,
+      environment: {
+        PATH: "/usr/bin:/bin",
+        AIDD_RUNNER_MODEL_TOKEN: "model-secret-value",
+      },
+    });
+
+    await launcher.launch(fixture.requestPath);
+
+    const invocation = commands.invocations[0]!;
+    expect(invocation.arguments).not.toContain("GH_TOKEN");
+    expect(invocation.arguments).toContain("AIDD_AUTOPILOT_SHADOW");
+    expect(invocation.environment).toMatchObject({
+      CLAUDE_CODE_OAUTH_TOKEN: "model-secret-value",
+      AIDD_AUTOPILOT_SHADOW: "1",
+    });
+  });
+
   it("mounts only the run artifact directory and configured target work directory", async () => {
     const fixture = await writeRequest();
     const commands = new FakeCommandRunner([{ exitCode: 0, stdout: "container-1\n", stderr: "" }]);

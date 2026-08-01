@@ -57,6 +57,8 @@ interface FakeIssueOptions {
   fetchContextError?: Error;
   markDoneFailures?: number;
   markBlockedFailures?: number;
+  resumable?: boolean;
+  questionRounds?: number;
 }
 
 class FakeIssueSource implements IssueSource {
@@ -67,8 +69,12 @@ class FakeIssueSource implements IssueSource {
   constructor(private readonly options: FakeIssueOptions = {}) {}
 
   async listQueued(): Promise<TaskRef[]> {
-    return [task];
+    return this.options.resumable === true ? [] : [task];
   }
+
+  async listResumable(): Promise<TaskRef[]> { return this.options.resumable === true ? [task] : []; }
+
+  async questionRoundCount(): Promise<number> { return this.options.questionRounds ?? 0; }
 
   async fetchContext(): Promise<IssueContext> {
     if (this.options.fetchContextError !== undefined) throw this.options.fetchContextError;
@@ -78,6 +84,8 @@ class FakeIssueSource implements IssueSource {
   async markRunning(): Promise<void> {
     this.calls.push("markRunning");
   }
+
+  async markQueued(): Promise<void> { this.calls.push("markQueued"); }
 
   async markNeedsInfo(_task: TaskRef, questions: string[]): Promise<void> {
     this.calls.push("markNeedsInfo");
@@ -112,18 +120,19 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
   const runner = new FakeRunnerLauncher(result, options.runner);
   const store = new MemoryRunStore();
   const artifacts = new MemoryArtifacts();
+  let runSequence = 0;
   return {
     issue,
     runner,
     store,
     artifacts,
-    createRunId: () => "run-1",
+    createRunId: () => `run-${++runSequence}`,
     now: () => new Date("2026-07-31T00:00:00.000Z"),
     workflow: { id: "aidd", version: "1" },
     runnerImageDigest: "sha256:runner",
     adapterVersions: { issue: "fake-1", runner: "fake-1" },
     limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 3 },
-    workspace: () => ({ branch: "aidd/issue-7", artifact_dir: "/artifacts/run-1" }),
+    workspace: (_task: TaskRef, _runId: string) => ({ branch: "aidd/issue-7", artifact_dir: "/artifacts/run-1" }),
   };
 }
 
@@ -152,6 +161,27 @@ describe("Controller", () => {
     await new Controller(ports).tick();
 
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
+  });
+
+  it("requeues a needs-info task after a verified human reply", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      issue: { resumable: true },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.calls).toEqual(["markQueued", "markRunning", "publishPullRequest", "markDone"]);
+  });
+
+  it("blocks a needs-info task after two durable question rounds", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      issue: { resumable: true, questionRounds: 2 },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.calls).toEqual(["markBlocked"]);
+    expect(ports.runner.launches).toBe(0);
   });
 
   it("cleans up the runner only after the collected result is durably saved", async () => {
@@ -414,6 +444,89 @@ describe("Controller", () => {
 
     expect(ports.issue.calls).toEqual(["markRunning"]);
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "retry_wait", attempt: 1 });
+  });
+
+  it("moves a retryable external failure to retry_wait", async () => {
+    const ports = makePorts({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "failed",
+      finished_at: "2026-07-31T00:00:00.000Z",
+      artifacts: { failure_kind: "retryable_external", failure_code: "branch_push_failed", total_cost: "0" },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.calls).toEqual(["markRunning"]);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "retry_wait", attempt: 1 });
+  });
+
+  it("fails closed when a durable retry_wait record exhausts its attempt limit", async () => {
+    const ports = makePorts(retryableModelFailure("rate limited"));
+    ports.limits.max_attempts = 1;
+    const controller = new Controller(ports);
+    await controller.tick();
+
+    await controller.retry("run-1");
+
+    expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+    expect(ports.runner.launches).toBe(1);
+  });
+
+  it("keeps the retry scheduled when persisting the atomic relaunch transition fails", async () => {
+    const ports = makePorts(retryableModelFailure("rate limited"));
+    const controller = new Controller(ports);
+    await controller.tick();
+    ports.store.failOnSaveCalls.add(ports.store.saveCalls + 1);
+
+    await expect(controller.retry("run-1")).rejects.toThrow("state persistence failed");
+
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "retry_wait", attempt: 1 });
+    expect(ports.store.records.size).toBe(1);
+  });
+
+  it("uses a fresh execution id and artifact directory for each retry attempt", async () => {
+    let nextId = 0;
+    let currentTime = new Date("2026-07-31T00:00:00.000Z");
+    const ports = makePorts((run: { run_id: string }) => {
+      if (run.run_id !== "execution-1") {
+        return succeededResult({ runId: run.run_id, branch: `aidd/${run.run_id}`, pr: { title: "x", body: "y" } });
+      }
+      const failure = retryableModelFailure("rate limited", run.run_id);
+      return { ...failure, artifacts: { ...failure.artifacts, total_cost: "9" } };
+    });
+    ports.createRunId = () => `execution-${++nextId}`;
+    ports.now = () => currentTime;
+    ports.limits.max_usd = 10;
+    ports.limits.max_wall_clock_seconds = 60;
+    ports.workspace = (_task: TaskRef, executionId: string) => ({
+      branch: `aidd/${executionId}`,
+      artifact_dir: `/artifacts/${executionId}`,
+    });
+    const controller = new Controller(ports);
+
+    await controller.tick();
+    currentTime = new Date("2026-07-31T00:00:20.000Z");
+    await controller.retry("execution-1");
+
+    expect(ports.artifacts.requests.map(({ run_id }) => run_id)).toEqual(["execution-1", "execution-2"]);
+    expect(ports.runner.launchedPaths).toEqual([
+      "/artifacts/execution-1/request.json",
+      "/artifacts/execution-2/request.json",
+    ]);
+    expect(ports.store.records.size).toBe(1);
+    expect(ports.store.records.get("execution-1")).toMatchObject({
+      state: "succeeded",
+      execution_ids: ["execution-1", "execution-2"],
+      request: { run_id: "execution-2" },
+      consumed_usd: 9,
+    });
+    expect(ports.artifacts.requests[1]?.limits).toEqual({
+      max_usd: 1,
+      max_wall_clock_seconds: 40,
+      max_attempts: 3,
+    });
   });
 
   it("reuses a recorded PR URL after a crash instead of creating another PR", async () => {

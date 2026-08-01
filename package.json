@@ -9,9 +9,9 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json && tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p packages/runner/tsconfig.json && tsc --noEmit -p packages/workflow-aidd/tsconfig.json && tsc --noEmit -p packages/adapter-github/tsconfig.json && tsc --noEmit -p packages/platform-docker/tsconfig.json",
-    "test": "vitest --workspace vitest.workspace.ts",
-    "test:e2e": "vitest --workspace vitest.workspace.ts --project e2e"
+    "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json && tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p packages/runner/tsconfig.json && tsc --noEmit -p packages/workflow-aidd/tsconfig.json && tsc --noEmit -p packages/adapter-github/tsconfig.json && tsc --noEmit -p packages/platform-docker/tsconfig.json && tsc --noEmit -p apps/controller/tsconfig.json",
+    "test": "CI=true vitest --workspace vitest.workspace.ts",
+    "test:e2e": "CI=true vitest --workspace vitest.workspace.ts --project e2e"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

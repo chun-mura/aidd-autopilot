@@ -18,6 +18,7 @@ export type WorkflowRunRequest = Omit<RunRequest, "workspace"> & {
 export type WorkflowRequest = WorkflowRunRequest & {
   executor: ModelExecutor;
   workspaceVerifier: WorkspaceVerifier;
+  shadow?: boolean;
   now?: () => Date;
 };
 
@@ -30,7 +31,8 @@ const maxVerificationAttempts = 3;
 export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEvent): Promise<RunResult> {
   const now = request.now ?? (() => new Date());
   const artifacts: Record<string, string> = {};
-  const execute = phaseExecutor(request, emitEvent, now, artifacts);
+  const cost = { usd: 0 };
+  const execute = phaseExecutor(request, emitEvent, now, artifacts, cost);
 
   try {
     const triage = await execute("triage", 40, isTriageArtifact);
@@ -54,15 +56,30 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
 
     const verification = await runVerification(execute);
     artifacts.verification = JSON.stringify(verification);
+    artifacts.validation_summary = verification.details;
     if (verification.status === "fail") {
       artifacts.failure_code = "verification_failed";
       return result(request.run_id, "blocked", artifacts, now);
     }
 
     const review = await execute("review", 120, isReviewArtifact);
-    const workspace = await request.workspaceVerifier.inspect(workspaceInput(request));
-    if (workspace.branch !== request.workspace.branch || !workspace.clean || !workspace.remoteBranchPushed) {
+    const localWorkspace = await inspectLocalWorkspace(request);
+    if (localWorkspace.branch !== request.workspace.branch || !localWorkspace.clean) {
       throw new WorkspaceError("workspace_not_ready");
+    }
+    if (!request.shadow) {
+      try {
+        await request.workspaceVerifier.publishBranch({
+          ...workspaceInput(request),
+          repository: request.task.repository,
+        });
+      } catch {
+        throw new RetryableExternalError("branch_push_failed");
+      }
+      const workspace = await inspectWorkspace(request);
+      if (workspace.branch !== request.workspace.branch || !workspace.clean || !workspace.remoteBranchPushed) {
+        throw new WorkspaceError("workspace_not_ready");
+      }
     }
     artifacts.review = JSON.stringify(review.findings);
     artifacts.branch = request.workspace.branch;
@@ -72,12 +89,32 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
   } catch (error: unknown) {
     const failureCode = error instanceof WorkflowArtifactError
       ? error.code
+      : error instanceof BudgetExceededError
+        ? "budget_exceeded"
+      : error instanceof RetryableExternalError
+        ? error.code
       : error instanceof ModelFailureError
         ? `model_${error.kind}_failed`
         : error instanceof WorkspaceError
           ? error.code
           : "model_execution_failed";
-    await emitEvent(event(request.run_id, "external_failure", now, "workflow", { failure_code: failureCode }));
+    if (!(error instanceof BudgetExceededError)) {
+      await emitEvent(event(request.run_id, "external_failure", now, "workflow", { failure_code: failureCode }));
+    }
+    if (error instanceof ModelFailureError && error.kind === "rate_limit") {
+      return result(request.run_id, "failed", {
+        ...artifacts,
+        failure_code: failureCode,
+        failure_kind: "retryable_model",
+      }, now);
+    }
+    if (error instanceof RetryableExternalError) {
+      return result(request.run_id, "failed", {
+        ...artifacts,
+        failure_code: error.code,
+        failure_kind: "retryable_external",
+      }, now);
+    }
     return result(request.run_id, "blocked", { ...artifacts, failure_code: failureCode }, now);
   }
 }
@@ -106,7 +143,12 @@ export async function runWorkflowProcess(
     if (!validated.ok) throw new Error(`Invalid event: ${validated.errors.join("; ")}`);
     output.write(`${JSON.stringify({ protocol_version: 1, kind: "event", payload: validated.value })}\n`);
   };
-  const result = await aiddWorkflow({ ...raw, executor, workspaceVerifier }, emit);
+  const result = await aiddWorkflow({
+    ...raw,
+    executor,
+    workspaceVerifier,
+    ...(process.env.AIDD_AUTOPILOT_SHADOW === "1" ? { shadow: true } : {}),
+  }, emit);
   const validated = validateRunResult(result);
   if (!validated.ok) throw new Error(`Invalid result: ${validated.errors.join("; ")}`);
   output.write(`${JSON.stringify({ protocol_version: 1, kind: "result", payload: validated.value })}\n`);
@@ -121,10 +163,11 @@ function phaseExecutor(
   emitEvent: EmitEvent,
   now: () => Date,
   artifacts: Record<string, string>,
+  cost: { usd: number },
 ): ExecutePhase {
   return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>): Promise<T> => {
     await emitEvent(event(request.run_id, "phase_started", now, phase));
-    const workspace = await request.workspaceVerifier.inspect(workspaceInput(request));
+    const workspace = await inspectLocalWorkspace(request);
     if (workspace.branch !== request.workspace.branch) throw new WorkspaceError("workspace_branch_mismatch");
     const execution = await request.executor.execute({
       phase,
@@ -132,7 +175,22 @@ function phaseExecutor(
       cwd: request.workspace.working_dir ?? process.cwd(),
       maxTurns,
     });
-    if (execution.kind === "failure") throw new ModelFailureError(execution.failure.kind);
+    if (execution.kind === "failure") {
+      if (execution.costUsd !== undefined) {
+        cost.usd += execution.costUsd;
+        artifacts.total_cost = String(cost.usd);
+      }
+      throw new ModelFailureError(execution.failure.kind);
+    }
+    cost.usd += execution.costUsd;
+    artifacts.total_cost = String(cost.usd);
+    if (cost.usd > request.limits.max_usd) {
+      await emitEvent(event(request.run_id, "budget_exceeded", now, phase, {
+        total_cost_usd: cost.usd,
+        max_usd: request.limits.max_usd,
+      }));
+      throw new BudgetExceededError();
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(execution.output);
@@ -174,6 +232,22 @@ async function verifyDesignDocument(request: WorkflowRequest, path: string): Pro
 
 function workspaceInput(request: WorkflowRequest): { cwd: string; branch: string } {
   return { cwd: request.workspace.working_dir ?? process.cwd(), branch: request.workspace.branch };
+}
+
+async function inspectWorkspace(request: WorkflowRequest): Promise<Awaited<ReturnType<WorkspaceVerifier["inspect"]>>> {
+  try {
+    return await request.workspaceVerifier.inspect(workspaceInput(request));
+  } catch {
+    throw new RetryableExternalError("workspace_inspection_failed");
+  }
+}
+
+async function inspectLocalWorkspace(request: WorkflowRequest): Promise<Awaited<ReturnType<WorkspaceVerifier["inspectLocal"]>>> {
+  try {
+    return await request.workspaceVerifier.inspectLocal(workspaceInput(request));
+  } catch {
+    throw new WorkspaceError("workspace_local_inspection_failed");
+  }
 }
 
 function isSafeRelativePath(path: string): boolean {
@@ -244,6 +318,20 @@ class WorkflowArtifactError extends Error {
   constructor(readonly code: string) {
     super(code);
     this.name = "WorkflowArtifactError";
+  }
+}
+
+class BudgetExceededError extends Error {
+  constructor() {
+    super("budget_exceeded");
+    this.name = "BudgetExceededError";
+  }
+}
+
+class RetryableExternalError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "RetryableExternalError";
   }
 }
 

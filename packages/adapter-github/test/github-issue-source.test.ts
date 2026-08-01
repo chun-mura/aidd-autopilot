@@ -100,6 +100,21 @@ describe("GitHubIssueSource", () => {
       .toHaveLength(2);
   });
 
+  it("lists needs-info Issues only when the latest comment is a trusted human reply", async () => {
+    const http = new FakeGitHubTransport();
+    http.issues = [issue(42, "Awaiting answer")];
+    http.comments = [
+      { user: { login: "aidd-autopilot" }, body: "question <!-- aidd-autopilot:question -->", author_association: "NONE" },
+      { user: { login: "maintainer" }, body: "Use Node 22", author_association: "MEMBER" },
+    ];
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await expect(adapter.listResumable()).resolves.toEqual([expect.objectContaining({ issue_number: 42 })]);
+    await expect(adapter.questionRoundCount(task)).resolves.toBe(1);
+    http.comments.push({ user: { login: "stranger" }, body: "Actually use Node 18", author_association: "NONE" });
+    await expect(adapter.listResumable()).resolves.toEqual([]);
+  });
+
   it("atomically removes prior aidd state labels before marking running", async () => {
     const http = new FakeGitHubTransport();
     http.issue = {
@@ -231,8 +246,8 @@ class FakeGitHubTransport implements GitHubTransport {
   issues: Array<ReturnType<typeof issue> & { pull_request?: { url: string } }> = [];
   issuePages?: Array<Array<ReturnType<typeof issue> & { pull_request?: { url: string } }>>;
   issue = issue(42, "Queued task");
-  comments: Array<{ user: { login: string } | null; body: string | null }> = [];
-  commentPages?: Array<Array<{ user: { login: string } | null; body: string | null }>>;
+  comments: Array<{ user: { login: string } | null; body: string | null; author_association?: string }> = [];
+  commentPages?: Array<Array<{ user: { login: string } | null; body: string | null; author_association?: string }>>;
   pulls: Array<{ html_url: string; body: string | null }> = [];
   pullPages?: Array<Array<{ html_url: string; body: string | null }>>;
 

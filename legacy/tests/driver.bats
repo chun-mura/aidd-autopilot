@@ -65,17 +65,24 @@ EOF
   [ "$(cat "$ART/FINALIZED")" = "aidd:blocked" ]
 }
 
-@test "dry run comments triage and exits without label change" {
+@test "dry run executes every phase and records the prediction without remote mutations" {
   export AP_DRY_RUN=1
   cat > "$BATS_TEST_TMPDIR/phases.sh" <<'EOF'
 phase_triage() { echo '{"ambiguous":false,"questions":[],"size":"M","summary":"dry"}' > "$ART/triage.json"; }
+phase_design() { echo design >> "$ART/calls"; }
+phase_implement() { echo implement >> "$ART/calls"; }
+phase_verify() { echo verify >> "$ART/calls"; }
+phase_review_and_pr() { echo review >> "$ART/calls"; ap_finish "aidd:done" "predicted"; }
 EOF
   export AP_PHASES_OVERRIDE="$BATS_TEST_TMPDIR/phases.sh"
   run_driver
   [ "$status" -eq 0 ]
   run grep -q -- "--add-label" "$MOCK_LOG"
   [ "$status" -ne 0 ]
-  grep -q "issue comment" "$MOCK_LOG"
+  run grep -q "issue comment" "$MOCK_LOG"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$ART/FINALIZED")" = "aidd:done" ]
+  [ "$(cat "$ART/calls")" = $'design\nimplement\nverify\nreview' ]
 }
 
 @test "design rejection reason reaches the blocked comment" {
