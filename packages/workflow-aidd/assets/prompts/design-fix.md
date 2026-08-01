@@ -1,2 +1,2 @@
-Address the preceding design review findings and commit the design update. Return exactly:
+Address every preceding critical design-review finding, commit the design update on the requested branch, and return exactly:
 {"fixed":true}

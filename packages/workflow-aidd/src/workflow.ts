@@ -7,12 +7,9 @@ import {
   validateRunEvent,
   validateRunResult,
 } from "@aidd-autopilot/contracts";
-import {
-  type ModelExecutor,
-  ModelAuthenticationError,
-  ModelRateLimitError,
-} from "./claude-executor.js";
+import type { ModelExecutor } from "./model-executor.js";
 import { type ReviewDisposition, validateDisposition, validateDispositions } from "./review-disposition.js";
+import type { WorkspaceVerifier } from "./workspace-verifier.js";
 
 export type WorkflowRunRequest = Omit<RunRequest, "workspace"> & {
   workspace: Omit<RunRequest["workspace"], "artifact_dir">;
@@ -20,6 +17,7 @@ export type WorkflowRunRequest = Omit<RunRequest, "workspace"> & {
 
 export type WorkflowRequest = WorkflowRunRequest & {
   executor: ModelExecutor;
+  workspaceVerifier: WorkspaceVerifier;
   now?: () => Date;
 };
 
@@ -43,7 +41,7 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     }
 
     if (triage.size !== "S") {
-      const design = await runDesign(execute);
+      const design = await runDesign(execute, request);
       artifacts.design = JSON.stringify(design);
       if (design.status === "rejected") {
         artifacts.failure_code = "design_rejected";
@@ -62,6 +60,10 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     }
 
     const review = await execute("review", 120, isReviewArtifact);
+    const workspace = await request.workspaceVerifier.inspect(workspaceInput(request));
+    if (workspace.branch !== request.workspace.branch || !workspace.clean || !workspace.remoteBranchPushed) {
+      throw new WorkspaceError("workspace_not_ready");
+    }
     artifacts.review = JSON.stringify(review.findings);
     artifacts.branch = request.workspace.branch;
     artifacts.pr_title = review.pr.title;
@@ -70,10 +72,10 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
   } catch (error: unknown) {
     const failureCode = error instanceof WorkflowArtifactError
       ? error.code
-      : error instanceof ModelAuthenticationError
-        ? "model_authentication_failed"
-        : error instanceof ModelRateLimitError
-          ? "model_rate_limited"
+      : error instanceof ModelFailureError
+        ? `model_${error.kind}_failed`
+        : error instanceof WorkspaceError
+          ? error.code
           : "model_execution_failed";
     await emitEvent(event(request.run_id, "external_failure", now, "workflow", { failure_code: failureCode }));
     return result(request.run_id, "blocked", { ...artifacts, failure_code: failureCode }, now);
@@ -85,6 +87,7 @@ export async function runWorkflowProcess(
   output: NodeJS.WritableStream = process.stdout,
   errorOutput: NodeJS.WritableStream = process.stderr,
   executor: ModelExecutor,
+  workspaceVerifier: WorkspaceVerifier,
 ): Promise<number> {
   let raw: unknown;
   try {
@@ -103,7 +106,7 @@ export async function runWorkflowProcess(
     if (!validated.ok) throw new Error(`Invalid event: ${validated.errors.join("; ")}`);
     output.write(`${JSON.stringify({ protocol_version: 1, kind: "event", payload: validated.value })}\n`);
   };
-  const result = await aiddWorkflow({ ...raw, executor }, emit);
+  const result = await aiddWorkflow({ ...raw, executor, workspaceVerifier }, emit);
   const validated = validateRunResult(result);
   if (!validated.ok) throw new Error(`Invalid result: ${validated.errors.join("; ")}`);
   output.write(`${JSON.stringify({ protocol_version: 1, kind: "result", payload: validated.value })}\n`);
@@ -121,12 +124,15 @@ function phaseExecutor(
 ): ExecutePhase {
   return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>): Promise<T> => {
     await emitEvent(event(request.run_id, "phase_started", now, phase));
+    const workspace = await request.workspaceVerifier.inspect(workspaceInput(request));
+    if (workspace.branch !== request.workspace.branch) throw new WorkspaceError("workspace_branch_mismatch");
     const execution = await request.executor.execute({
       phase,
       prompt: await promptFor(phase, request, artifacts),
       cwd: request.workspace.working_dir ?? process.cwd(),
       maxTurns,
     });
+    if (execution.kind === "failure") throw new ModelFailureError(execution.failure.kind);
     let parsed: unknown;
     try {
       parsed = JSON.parse(execution.output);
@@ -140,14 +146,39 @@ function phaseExecutor(
   };
 }
 
-async function runDesign(execute: ExecutePhase): Promise<{ status: "approved"; doc_path: string } | { status: "rejected"; doc_path: string }> {
+async function runDesign(
+  execute: ExecutePhase,
+  request: WorkflowRequest,
+): Promise<{ status: "approved"; doc_path: string } | { status: "rejected"; doc_path: string }> {
   const generated = await execute("design-generate", 120, isDesignDocumentArtifact);
+  await verifyDesignDocument(request, generated.doc_path);
   for (let reviewNumber = 1; reviewNumber <= maxDesignReviews; reviewNumber += 1) {
     const review = await execute(`design-review-${reviewNumber}`, 120, isDesignReviewArtifact);
     if (!review.critical) return { status: "approved", doc_path: generated.doc_path };
-    if (reviewNumber <= maxDesignFixes) await execute(`design-fix-${reviewNumber}`, 120, isDesignFixArtifact);
+    if (reviewNumber <= maxDesignFixes) {
+      await execute(`design-fix-${reviewNumber}`, 120, isDesignFixArtifact);
+      await verifyDesignDocument(request, generated.doc_path);
+    }
   }
   return { status: "rejected", doc_path: generated.doc_path };
+}
+
+async function verifyDesignDocument(request: WorkflowRequest, path: string): Promise<void> {
+  if (!isSafeRelativePath(path)) throw new WorkspaceError("invalid_design_document_path");
+  const verified = await request.workspaceVerifier.verifyDesignDocument({
+    ...workspaceInput(request),
+    path,
+  });
+  if (!verified) throw new WorkspaceError("design_document_unverified");
+}
+
+function workspaceInput(request: WorkflowRequest): { cwd: string; branch: string } {
+  return { cwd: request.workspace.working_dir ?? process.cwd(), branch: request.workspace.branch };
+}
+
+function isSafeRelativePath(path: string): boolean {
+  return path.length > 0 && !path.startsWith("/") && !path.includes("\\")
+    && path.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
 }
 
 async function runVerification(execute: ExecutePhase): Promise<VerificationArtifact> {
@@ -216,6 +247,20 @@ class WorkflowArtifactError extends Error {
   }
 }
 
+class ModelFailureError extends Error {
+  constructor(readonly kind: "authentication" | "rate_limit" | "execution") {
+    super(kind);
+    this.name = "ModelFailureError";
+  }
+}
+
+class WorkspaceError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "WorkspaceError";
+  }
+}
+
 interface TriageArtifact { ambiguous: boolean; questions: string[]; size: "S" | "M" | "L"; summary: string; }
 interface DesignDocumentArtifact { doc_path: string; }
 interface DesignReviewArtifact { critical: boolean; findings: string[]; }
@@ -226,6 +271,7 @@ interface ReviewArtifact { findings: ReviewDisposition[]; pr: { title: string; b
 
 function isTriageArtifact(value: unknown): value is TriageArtifact {
   return isRecord(value) && typeof value.ambiguous === "boolean" && isStringArray(value.questions)
+    && (!value.ambiguous || value.questions.some((question) => question.length > 0))
     && (value.size === "S" || value.size === "M" || value.size === "L") && isString(value.summary);
 }
 function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
@@ -233,7 +279,8 @@ function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact {
 function isDesignFixArtifact(value: unknown): value is DesignFixArtifact { return isRecord(value) && typeof value.fixed === "boolean"; }
 function isImplementationArtifact(value: unknown): value is ImplementationArtifact { return isRecord(value) && isString(value.summary); }
 function isVerificationArtifact(value: unknown): value is VerificationArtifact {
-  return isRecord(value) && (value.status === "pass" || value.status === "fail") && isString(value.details) && isStringArray(value.checks);
+  return isRecord(value) && (value.status === "pass" || value.status === "fail") && isString(value.details) && isStringArray(value.checks)
+    && (value.status !== "pass" || value.checks.some((check) => check.length > 0));
 }
 function isReviewArtifact(value: unknown): value is ReviewArtifact {
   if (!isRecord(value) || !Array.isArray(value.findings) || !value.findings.every(validateDisposition)) return false;
