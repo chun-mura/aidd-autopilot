@@ -39,8 +39,10 @@ content-addressed manifest は確定済み run の一部として扱わない。
 - macOS + Docker (または OrbStack)
 - `gh` `jq` `python3` (`brew install gh jq`; python3 は scripts/install-launchd.sh が使用)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
-- GitHub: controller 用 fine-grained PAT (Issues / Pull requests の Read+Write、Contents / Metadata の Read。
-  classic branch protection を使う場合は Administration の Read も必要) と、runner 用 PAT
+- GitHub: controller 用 fine-grained PAT (Issues / Pull requests の Read+Write、Contents の Read、
+  Administration の Read+Write) と、runner 用 PAT。Administration の Write は active ruleset の
+  `bypass_actors` を取得するために必要であり、PAT の発行ユーザーにも repository admin または
+  `edit repository rules` カスタムロールが必要。Metadata Read だけではこのフィールドを確認できない
   (Contents の Read+Write)
 - 対象リポジトリの main に pull request を必須とするブランチ保護 (直 push 禁止) を設定しておくこと
   (ruleset の bypass actor は空、classic protection は管理者にも適用し、PR bypass allowance は空にする)
@@ -57,7 +59,7 @@ content-addressed manifest は確定済み run の一部として扱わない。
    cat > ~/.aidd-autopilot/config.json <<'EOF'
    {
      "repositories": ["<owner>/<repo>"],
-     "controller_github_token": "<Issues/PR write, Contents/Metadata read; classic protection requires Administration read PAT>",
+     "controller_github_token": "<Issues/PR write, Contents read, Administration write PAT>",
      "runner_github_token": "<working-branch Contents write PAT>",
      "runner_model_token": "<Claude OAuth token or API key>",
      "runner_model_auth_mode": "oauth",
@@ -103,7 +105,7 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 | キー | デフォルト | 説明 |
 |------|-----------|------|
 | repositories | (必須) | 監視対象リポジトリの配列 |
-| controller_github_token | (必須) | controller 専用の Issue / PR credential。target branch 照会には Contents Read、active rules 照会には Metadata Read、classic protection の fallback 照会には Administration Read が必要 |
+| controller_github_token | (必須) | controller 専用の Issue / PR credential。fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、Administration Read+Write が必要。発行ユーザーにも repository admin または `edit repository rules` カスタムロールが必要。これらは ruleset 詳細の `bypass_actors` を取得するための要件で、Metadata Read だけでは不十分 |
 | runner_github_token | (必須) | runner 専用の作業 branch credential |
 | runner_model_token | (必須) | runner 専用のモデル credential |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |

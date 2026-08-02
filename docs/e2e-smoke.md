@@ -10,8 +10,10 @@ fixture リポジトリを使い、3経路 (done / needs-info / blocked) を実�
    `required_pull_request_reviews` を含む classic branch protection を設定する。ruleset の bypass actor
    は空にする。classic protection は管理者にも適用し、PR bypass allowance は空にする
 3. `config.json` の `repositories` と `repository_workspaces` に fixture リポジトリを追加する。
-   controller の fine-grained PAT には Contents / Metadata Read を付与し、classic protection を使う場合は
-   Administration Read も付与する
+   controller の fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、
+   Administration Read+Write を付与し、repository admin または `edit repository rules` カスタムロールを
+   持つユーザーが発行する。ruleset への write access がない場合は詳細の `bypass_actors` が返らないため、
+   Metadata Read だけでは production release gate を通過できない
 4. `npm --prefix apps/controller run build` を実行する
 
 ## シナリオ 1: 明確な S タスク → done
