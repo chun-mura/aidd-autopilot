@@ -83,6 +83,22 @@ fi
 digest_tag="aidd-autopilot-runner:sha256-${image_digest#sha256:}"
 docker tag aidd-autopilot-runner:latest "$digest_tag"
 
+for workflow_prompt in triage design-generate design-review design-fix implement verify review; do
+  prompt_path="/opt/assets/prompts/$workflow_prompt.md"
+  docker run --rm --entrypoint test aidd-autopilot-runner:latest -r "$prompt_path" || {
+    echo "build-image: workflow prompt asset failed the runtime load check: $workflow_prompt" >&2
+    exit 1
+  }
+  docker run --rm --entrypoint test aidd-autopilot-runner:latest ! -w "$prompt_path" || {
+    echo "build-image: workflow prompt asset is writable by the runner: $workflow_prompt" >&2
+    exit 1
+  }
+done
+docker run --rm --entrypoint test aidd-autopilot-runner:latest ! -w /opt/assets/prompts || {
+  echo "build-image: workflow prompt directory is writable by the runner" >&2
+  exit 1
+}
+
 docker build \
   -f "$AP_ROOT/image/Dockerfile.legacy" \
   -t aidd-autopilot-legacy:latest \

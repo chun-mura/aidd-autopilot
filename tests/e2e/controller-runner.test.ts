@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -166,6 +166,36 @@ describe("hard cutover verification", () => {
       },
     })).rejects.toThrow("durable result");
   });
+
+  it("initializes fixture repositories without host global Git template hooks", async () => {
+    const fixture = await cutoverFixture();
+    const root = join(fixture.config.dataDirectory, "host-git-template-test");
+    const template = join(root, "template");
+    const globalConfig = join(root, "gitconfig");
+    await mkdir(join(template, "hooks"), { recursive: true });
+    await writeFile(join(template, "hooks", "prepare-commit-msg"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+    await writeFile(globalConfig, `[init]\n\ttemplateDir = ${template}\n`, { mode: 0o600 });
+    const previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    try {
+      await verifyCutover(fixture.config, {
+        legacyConfigPath: fixture.legacyConfig,
+        repositoryRoot: fileURLToPath(new URL("../..", import.meta.url)),
+        compareArtifacts,
+        environment: { ...process.env, CUTOVER_DOCKER_LOG: fixture.dockerLog },
+      });
+    } finally {
+      if (previousGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = previousGlobalConfig;
+    }
+
+    const verificationIds = await readdir(join(fixture.config.dataDirectory, "cutover-verification"));
+    expect(verificationIds).toHaveLength(1);
+    for (const workspace of ["controller-workspace", "legacy-workspace"] as const) {
+      const hook = join(fixture.config.dataDirectory, "cutover-verification", verificationIds[0]!, "clear-s", workspace, ".git", "hooks", "prepare-commit-msg");
+      await expect(stat(hook)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  }, 15_000);
 
   it("isolates concurrent verification workspaces and serializes approval publication", async () => {
     const fixture = await cutoverFixture();

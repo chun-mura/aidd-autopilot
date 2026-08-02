@@ -75,3 +75,17 @@ Independent architecture and security reviews examined the complete staged chang
 ### Environment constraint
 
 The Docker 29.4.0 client is installed, but the local OrbStack daemon socket is absent. Therefore a real image build and daemon-backed `verify-cutover` execution could not be run in this environment. The verifier invokes the actual Docker CLI contract and image entrypoints in production; deterministic process-level Docker tests exercised all four fixtures, expected artifacts, exit contracts, concurrency, and hard-gate failure paths.
+
+## Fix Round 2: daemon-backed cutover validation
+
+The OrbStack daemon became available and exposed two portability defects that the process-level Docker double could not reproduce. Fixture repositories inherited the host's global Git template hooks, causing the legacy fixture commit to invoke an unavailable `git-secrets` command. The modular image also omitted the workflow prompt assets expected by the bundled workflow at `/opt/assets/prompts`, so triage failed before model execution.
+
+The verifier now initializes both fixture repositories with an explicitly empty Git template directory. The modular image copies root-owned workflow assets to their runtime-relative path, and the image build proves the prompts are readable but not writable by the runner before producing the legacy image. Deterministic regressions cover both boundaries.
+
+### Daemon-backed verification
+
+- Runner image: `sha256:a1ecd3892c6968f67436e6b3538ccc152c9c5f9224b348bbed706522670fb02f`.
+- Legacy image: `sha256:8091d2af2a7c7ca2baec579bd5c6693acaf212456676d4fbb7882dc95f4640d5`.
+- `controller verify-cutover` — all four fixtures matched their expected canonical artifacts: `clear-s` (0/0), `ambiguous-s` (0/0), `design-blocked-m` (0/1), and `runner-crash` (0/70), where each pair is modular/legacy exit code.
+- `npm test` — 15 files, 204 tests passed; `npm run test:e2e` — 12 tests passed; `bats legacy/tests/*.bats` — 101 tests passed.
+- `npm run typecheck`, controller/runner/workflow builds, shell syntax checks, launchd plist validation, and `git diff --check` — passed.
