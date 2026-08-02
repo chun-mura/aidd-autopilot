@@ -464,6 +464,18 @@ printf '%s\\n' "$*" >> "$FAKE_NPM_LOG"
     expect(await readFile(dockerLog, "utf8")).toContain(
       "run --rm --entrypoint claude aidd-autopilot-runner:latest plugin list",
     );
+    expect(await readFile(dockerLog, "utf8")).toContain(
+      "run --rm --entrypoint test aidd-autopilot-runner:latest -r /opt/assets/prompts/triage.md",
+    );
+    expect(await readFile(dockerLog, "utf8")).toContain(
+      "run --rm --entrypoint test aidd-autopilot-runner:latest ! -w /opt/assets/prompts/triage.md",
+    );
+    expect(await readFile(dockerLog, "utf8")).toContain(
+      "run --rm --entrypoint test aidd-autopilot-runner:latest -r /opt/assets/prompts/review.md",
+    );
+    expect(await readFile(dockerLog, "utf8")).toContain(
+      "run --rm --entrypoint test aidd-autopilot-runner:latest ! -w /opt/assets/prompts",
+    );
   });
 
   it.each([

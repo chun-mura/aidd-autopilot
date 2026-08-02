@@ -225,7 +225,7 @@ async function prepareFixture(root: string, fixture: CutoverFixture): Promise<Fi
 }
 
 async function initializeRepository(directory: string, branch: string): Promise<void> {
-  await executeContainer("git", ["init", "-q", "-b", branch, directory], process.env);
+  await executeContainer("git", ["init", "-q", "-b", branch, "--template=", directory], process.env);
   await executeContainer("git", ["-C", directory, "config", "user.name", "aidd-cutover"], process.env);
   await executeContainer("git", ["-C", directory, "config", "user.email", "aidd-cutover@example.invalid"], process.env);
   await open(join(directory, "README.md"), constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o600)

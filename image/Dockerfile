@@ -37,6 +37,7 @@ RUN cp -R /opt/aidd-autopilot/vendor/superpowers /opt/aidd-autopilot/superpowers
 # Docker build. GitHub Issue/PR code is deliberately absent from this image.
 COPY --chown=runner packages/runner/dist/cli.js /opt/aidd-autopilot/runner.js
 COPY --chown=runner packages/workflow-aidd/dist/cli.js /opt/aidd-autopilot/workflow.js
+COPY packages/workflow-aidd/assets/ /opt/assets/
 ENV AIDD_RUNNER_WORKFLOW_COMMAND=/usr/local/bin/node
 ENV AIDD_RUNNER_WORKFLOW_ARGUMENTS='["/opt/aidd-autopilot/workflow.js"]'
 
