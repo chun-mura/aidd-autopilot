@@ -39,11 +39,14 @@ content-addressed manifest は確定済み run の一部として扱わない。
 - macOS + Docker (または OrbStack)
 - `gh` `jq` `python3` (`brew install gh jq`; python3 は scripts/install-launchd.sh が使用)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
-- GitHub: controller 用 fine-grained PAT (Issues / Pull requests の Read+Write、Contents の Read、
-  Administration の Read+Write) と、runner 用 PAT。Administration の Write は active ruleset の
-  `bypass_actors` を取得するために必要であり、PAT の発行ユーザーにも repository admin または
-  `edit repository rules` カスタムロールが必要。Metadata Read だけではこのフィールドを確認できない
-  (Contents の Read+Write)
+- GitHub: controller 専用の fine-grained PAT (Issues / Pull requests の Read+Write、Contents の Read、
+  Administration の Read+Write) と、runner 専用の別 PAT (Contents の Read+Write)。runner PAT を
+  controller に使ったり、controller PAT を runner に渡したりしない。controller が repository-level
+  ruleset の `bypass_actors` を取得するには、PAT の発行ユーザーにも repository admin または
+  `edit repository rules` カスタムロールが必要。org / enterprise から継承した ruleset の
+  `bypass_actors` を取得するには、その親 ruleset への write access も必要になる。repository admin と
+  `edit repository rules` は repository-level ruleset だけを対象とし、親 ruleset の権限を付与しない。
+  Metadata Read だけではこのフィールドを確認できない
 - 対象リポジトリの main に pull request を必須とするブランチ保護 (直 push 禁止) を設定しておくこと
   (ruleset の bypass actor は空、classic protection は管理者にも適用し、PR bypass allowance は空にする)
 - 本ツールはプライベートリポジトリ、または issue コメント投稿者を全員信頼できるリポジトリでのみ使用すること
@@ -105,8 +108,8 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 | キー | デフォルト | 説明 |
 |------|-----------|------|
 | repositories | (必須) | 監視対象リポジトリの配列 |
-| controller_github_token | (必須) | controller 専用の Issue / PR credential。fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、Administration Read+Write が必要。発行ユーザーにも repository admin または `edit repository rules` カスタムロールが必要。これらは ruleset 詳細の `bypass_actors` を取得するための要件で、Metadata Read だけでは不十分 |
-| runner_github_token | (必須) | runner 専用の作業 branch credential |
+| controller_github_token | (必須) | controller 専用の Issue / PR credential。fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、Administration Read+Write が必要。repository-level ruleset の `bypass_actors` を取得するには、発行ユーザーにも repository admin または `edit repository rules` カスタムロールが必要。継承した org / enterprise ruleset には、その親 ruleset への write access も必要。repository admin と `edit repository rules` が対象とするのは repository-level ruleset だけであり、Metadata Read だけでも不十分 |
+| runner_github_token | (必須) | runner 専用の作業 branch credential。Contents Read+Write だけを付与し、controller には使わない |
 | runner_model_token | (必須) | runner 専用のモデル credential |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |
 | container_runtime | docker | コンテナランタイムコマンド |

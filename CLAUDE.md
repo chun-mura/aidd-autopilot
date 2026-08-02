@@ -69,11 +69,14 @@ production dispatch gate rejects it.
 Credentials are injected at container start and must never be placed in command arguments, image
 layers, artifacts, or logs. Use distinct least-privilege credentials:
 
-- controller token: Issue and pull-request read/write, Contents read, and Administration
-  read/write, issued by a user with repository admin access or a custom role that can edit
-  repository rules. Ruleset `bypass_actors` are visible only with ruleset write access, so
-  Metadata read alone cannot satisfy the production release gate;
-- runner token: working-branch contents access only;
+- controller token: a dedicated fine-grained PAT with Issue and pull-request read/write, Contents
+  read, and Administration read/write. For repository-level rulesets, the issuing user also needs
+  repository admin access or a custom role that can edit repository rules. For rulesets inherited
+  from an organization or enterprise, the issuing user also needs write access to that parent
+  ruleset to read `bypass_actors`. Repository admin access and the edit-repository-rules role cover
+  repository-level rulesets only. Metadata read alone cannot satisfy the production release gate;
+- runner token: a separate PAT with working-branch Contents read/write only. Never use it as the
+  controller token or expose the controller token to the runner;
 - model token: runner-only OAuth token or API key.
 
 Configuration and controller data directories are owner-only because they contain secrets or
