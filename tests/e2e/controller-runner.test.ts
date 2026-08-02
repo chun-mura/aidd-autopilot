@@ -167,14 +167,17 @@ describe("hard cutover verification", () => {
     })).rejects.toThrow("durable result");
   });
 
-  it("initializes fixture repositories without host global Git template hooks", async () => {
+  it("initializes and commits fixture repositories without host global Git hooks", async () => {
     const fixture = await cutoverFixture();
     const root = join(fixture.config.dataDirectory, "host-git-template-test");
     const template = join(root, "template");
+    const hooks = join(root, "hooks");
     const globalConfig = join(root, "gitconfig");
     await mkdir(join(template, "hooks"), { recursive: true });
+    await mkdir(hooks, { recursive: true });
     await writeFile(join(template, "hooks", "prepare-commit-msg"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
-    await writeFile(globalConfig, `[init]\n\ttemplateDir = ${template}\n`, { mode: 0o600 });
+    await writeFile(join(hooks, "prepare-commit-msg"), "#!/bin/sh\nexit 98\n", { mode: 0o700 });
+    await writeFile(globalConfig, `[init]\n\ttemplateDir = ${template}\n[core]\n\thooksPath = ${hooks}\n`, { mode: 0o600 });
     const previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
     process.env.GIT_CONFIG_GLOBAL = globalConfig;
     try {
