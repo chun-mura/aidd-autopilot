@@ -169,7 +169,12 @@ describe("shadow execution", () => {
 
     const exitCode = await runCli(["dry-run"], {
       load: async () => config,
-      compose: () => ({ controller, stateDirectory, shadow }),
+      compose: () => ({
+        controller,
+        pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
+        stateDirectory,
+        shadow,
+      }),
       stderr: captureStream().stream,
       stdout: captureStream().stream,
     });
@@ -208,6 +213,7 @@ describe("production command gate", () => {
           retry: async (runId: string) => { calls.push(`retry:${runId}`); },
           tick: async () => { calls.push("tick"); },
         } as never,
+        pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
         stateDirectory,
       }),
       stderr: stderr.stream,
@@ -216,6 +222,56 @@ describe("production command gate", () => {
     expect(exitCode).toBe(1);
     expect(calls).toEqual(["reconcile:run-1"]);
     expect(stderr.text()).toContain("allowlist");
+  });
+
+  it.each([
+    "target branch does not require pull requests",
+    "target branch is missing",
+    "active branch rules are inaccessible",
+  ])("reconciles terminal cleanup but blocks retry and dispatch when %s", async (gateFailure) => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-branch-gate-")));
+    temporaryDirectories.push(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await writeFile(join(stateDirectory, "cleanup.json"), JSON.stringify({
+      run_id: "run-cleanup",
+      state: "succeeded",
+      state_changed_at: "2026-08-01T00:00:00.000Z",
+      runner_cleanup_completed: false,
+    }));
+    await writeFile(join(stateDirectory, "retry.json"), JSON.stringify({
+      run_id: "run-retry",
+      state: "retry_wait",
+      state_changed_at: "2026-08-01T00:00:01.000Z",
+      runner_cleanup_completed: true,
+    }));
+    const calls: string[] = [];
+    const stderr = captureStream();
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => config,
+      compose: () => ({
+        controller: {
+          reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
+          retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+          tick: async () => { calls.push("tick"); },
+        } as never,
+        pullRequestPolicy: {
+          assertPullRequestRequired: async (repository: string, branch: string) => {
+            calls.push(`protect:${repository}:${branch}`);
+            throw new Error(gateFailure);
+          },
+        },
+        stateDirectory,
+      }),
+      stderr: stderr.stream,
+    });
+
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual(["reconcile:run-cleanup", "protect:owner/repo:main"]);
+    expect(stderr.text()).toContain(gateFailure);
   });
 
 });

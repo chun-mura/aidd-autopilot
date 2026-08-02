@@ -33,6 +33,10 @@ export interface IssueSource {
   markDone(task: TaskRef, pullRequestUrl: string, idempotencyKey: string): Promise<void>;
 }
 
+export interface PullRequestPolicySource {
+  assertPullRequestRequired(repository: string, branch: string): Promise<void>;
+}
+
 export interface LaunchedRun {
   run_id: string;
 }

@@ -39,8 +39,11 @@ content-addressed manifest は確定済み run の一部として扱わない。
 - macOS + Docker (または OrbStack)
 - `gh` `jq` `python3` (`brew install gh jq`; python3 は scripts/install-launchd.sh が使用)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
-- GitHub: fine-grained PAT (対象リポジトリの contents / pull requests / issues の Read+Write のみ)
+- GitHub: controller 用 fine-grained PAT (Issues / Pull requests の Read+Write、Contents / Metadata の Read。
+  classic branch protection を使う場合は Administration の Read も必要) と、runner 用 PAT
+  (Contents の Read+Write)
 - 対象リポジトリの main に pull request を必須とするブランチ保護 (直 push 禁止) を設定しておくこと
+  (ruleset の bypass actor は空、classic protection は管理者にも適用し、PR bypass allowance は空にする)
 - 本ツールはプライベートリポジトリ、または issue コメント投稿者を全員信頼できるリポジトリでのみ使用すること
   (issue・コメント本文は自動承認されたエージェントセッションにそのまま渡され、
   needs-info 状態のタスクはリポジトリメンバー (OWNER/MEMBER/COLLABORATOR) のコメントで再開できるため)
@@ -54,7 +57,7 @@ content-addressed manifest は確定済み run の一部として扱わない。
    cat > ~/.aidd-autopilot/config.json <<'EOF'
    {
      "repositories": ["<owner>/<repo>"],
-     "controller_github_token": "<Issues/PR write, Contents read PAT>",
+     "controller_github_token": "<Issues/PR write, Contents/Metadata read; classic protection requires Administration read PAT>",
      "runner_github_token": "<working-branch Contents write PAT>",
      "runner_model_token": "<Claude OAuth token or API key>",
      "runner_model_auth_mode": "oauth",
@@ -82,7 +85,7 @@ content-addressed manifest は確定済み run の一部として扱わない。
 - Issue に `aidd:run` ラベルを付けると自動で着手される
 - 規模を指定したい場合は `aidd:size-S/M/L` ラベルを併用 (無指定なら自動判定；S の場合は設計フェーズを省略)
 - エージェントが質問した場合 (`aidd:needs-info`) はリポジトリメンバーがコメントで回答すると自動再開
-- 詰まった場合 (`aidd:blocked`) は報告コメントとログ (`~/.aidd-autopilot/logs/`) を確認し、
+- 詰まった場合 (`aidd:blocked`) は報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、
   対処後に `aidd:run` を付け直す
 - Claude のレート上限だけはセッション内で自動再試行する (1回・既定60秒待機)。
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
@@ -100,7 +103,7 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 | キー | デフォルト | 説明 |
 |------|-----------|------|
 | repositories | (必須) | 監視対象リポジトリの配列 |
-| controller_github_token | (必須) | controller 専用の Issue / PR credential |
+| controller_github_token | (必須) | controller 専用の Issue / PR credential。target branch 照会には Contents Read、active rules 照会には Metadata Read、classic protection の fallback 照会には Administration Read が必要 |
 | runner_github_token | (必須) | runner 専用の作業 branch credential |
 | runner_model_token | (必須) | runner 専用のモデル credential |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |
@@ -129,3 +132,11 @@ internal ネットワークに置かれ、squid サイドカー経由でのみ�
 対象リポジトリが他のドメインへ通信する場合 (社内API、その他のレジストリ等) は
 必要なドメインだけを `egress_allowlist` に追加する。`egress: "open"` は明示承認しても production
 dispatch gate で拒否される（既存 run の reconciliation と status のため config 読み込み自体は可能）。
+
+production の `controller tick` は、新規 dispatch と `retry_wait` 再試行の直前に、PR の target
+branch である `main` を GitHub から照会する。適用中の active ruleset に `pull_request` rule があるか、
+classic branch protection の `required_pull_request_reviews` が有効な場合だけ処理を続ける。ruleset
+の bypass actor が空でない場合、または classic protection が管理者に適用されない・PR bypass
+allowance が空でない場合は拒否する。target branch や rule が無い場合、または API を
+権限不足・通信障害などで確認できない場合は fail closed で dispatch を止める。既存 run の
+reconciliation と terminal runner cleanup は、この gate より前に引き続き実行する。

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequestInput, TaskRef } from "@aidd-autopilot/core";
 import {
+  GitHubBranchProtection,
   GitHubIssueSource,
   type GitHubRequest,
   type GitHubTransport,
@@ -227,6 +228,125 @@ describe("GitHubIssueSource", () => {
   });
 });
 
+describe("GitHubBranchProtection", () => {
+  it("accepts an active pull-request rule on the target branch", async () => {
+    const http = new BranchProtectionTransport({
+      activeRules: [{ type: "pull_request", ruleset_id: 7 }],
+      rulesets: { 7: { bypass_actors: [] } },
+    });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main")).resolves.toBeUndefined();
+    expect(http.requests).toEqual([
+      expect.objectContaining({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/branches/{branch}",
+        parameters: expect.objectContaining({ branch: "main" }),
+      }),
+      expect.objectContaining({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/rules/branches/{branch}",
+        parameters: expect.objectContaining({ owner: "acme", repo: "widgets", branch: "main" }),
+      }),
+      expect.objectContaining({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/rulesets/{ruleset_id}",
+        parameters: expect.objectContaining({ owner: "acme", repo: "widgets", ruleset_id: 7 }),
+      }),
+    ]);
+  });
+
+  it("accepts classic branch protection when no active ruleset applies", async () => {
+    const http = new BranchProtectionTransport({
+      activeRules: [],
+      classicProtection: {
+        enforce_admins: { enabled: true },
+        required_pull_request_reviews: { required_approving_review_count: 1 },
+      },
+    });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main")).resolves.toBeUndefined();
+    expect(http.requests.at(-1)).toEqual(expect.objectContaining({
+      path: "/repos/{owner}/{repo}/branches/{branch}/protection",
+      parameters: expect.objectContaining({ branch: "main" }),
+    }));
+  });
+
+  it("rejects a pull-request ruleset with a bypass actor", async () => {
+    const http = new BranchProtectionTransport({
+      activeRules: [{ type: "pull_request", ruleset_id: 7 }],
+      rulesets: { 7: { bypass_actors: [{ actor_id: 5, actor_type: "User", bypass_mode: "always" }] } },
+    });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main"))
+      .rejects.toThrow("without bypass actors");
+  });
+
+  it.each([
+    {
+      name: "admins can bypass",
+      classicProtection: {
+        enforce_admins: { enabled: false },
+        required_pull_request_reviews: { required_approving_review_count: 1 },
+      },
+    },
+    {
+      name: "a user can bypass",
+      classicProtection: {
+        enforce_admins: { enabled: true },
+        required_pull_request_reviews: {
+          required_approving_review_count: 1,
+          bypass_pull_request_allowances: { users: [{ login: "runner" }], teams: [], apps: [] },
+        },
+      },
+    },
+  ])("rejects classic protection when $name", async ({ classicProtection }) => {
+    const http = new BranchProtectionTransport({ activeRules: [], classicProtection });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main"))
+      .rejects.toThrow("without bypass actors");
+  });
+
+  it("rejects active rules that do not require pull requests", async () => {
+    const http = new BranchProtectionTransport({
+      activeRules: [{ type: "deletion", ruleset_id: 7 }],
+      classicProtection: {},
+    });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main"))
+      .rejects.toThrow("pull requests");
+  });
+
+  it("fails closed when the target branch has neither active rules nor classic protection", async () => {
+    const http = new BranchProtectionTransport({ activeRules: [] });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main"))
+      .rejects.toThrow("pull requests");
+  });
+
+  it("fails closed when the target branch is missing", async () => {
+    const http = new BranchProtectionTransport({ branchError: new Error("404 Not Found") });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main"))
+      .rejects.toThrow("target branch");
+  });
+
+  it("fails closed when active branch rules cannot be read", async () => {
+    const http = new BranchProtectionTransport({ rulesError: new Error("403 Forbidden") });
+    const protection = new GitHubBranchProtection({ transport: http });
+
+    await expect(protection.assertPullRequestRequired("acme/widgets", "main"))
+      .rejects.toThrow("active branch rules");
+    expect(http.requests).toHaveLength(2);
+  });
+});
+
 function issue(number: number, title: string, body = "") {
   return {
     number,
@@ -294,6 +414,40 @@ class FakeGitHubTransport implements GitHubTransport {
       const pull = { html_url: "https://github.test/acme/widgets/pull/7", body };
       this.pulls.push(pull);
       return pull as T;
+    }
+    throw new Error(`Unhandled request: ${request.method} ${request.path}`);
+  }
+}
+
+class BranchProtectionTransport implements GitHubTransport {
+  readonly requests: GitHubRequest[] = [];
+
+  constructor(private readonly fixture: {
+    activeRules?: Array<{ type: string; ruleset_id: number }>;
+    rulesets?: Record<number, Record<string, unknown>>;
+    classicProtection?: Record<string, unknown>;
+    branchError?: Error;
+    rulesError?: Error;
+  }) {}
+
+  async request<T>(request: GitHubRequest): Promise<T> {
+    this.requests.push(request);
+    if (request.path === "/repos/{owner}/{repo}/branches/{branch}") {
+      if (this.fixture.branchError !== undefined) throw this.fixture.branchError;
+      return { name: request.parameters.branch, protected: true } as T;
+    }
+    if (request.path === "/repos/{owner}/{repo}/rules/branches/{branch}") {
+      if (this.fixture.rulesError !== undefined) throw this.fixture.rulesError;
+      return (this.fixture.activeRules ?? []) as T;
+    }
+    if (request.path === "/repos/{owner}/{repo}/rulesets/{ruleset_id}") {
+      const id = request.parameters.ruleset_id;
+      if (typeof id !== "number" || this.fixture.rulesets?.[id] === undefined) throw new Error("404 Not Found");
+      return this.fixture.rulesets[id] as T;
+    }
+    if (request.path === "/repos/{owner}/{repo}/branches/{branch}/protection") {
+      if (this.fixture.classicProtection === undefined) throw new Error("404 Not Found");
+      return this.fixture.classicProtection as T;
     }
     throw new Error(`Unhandled request: ${request.method} ${request.path}`);
   }

@@ -1,4 +1,5 @@
 import type {
+  PullRequestPolicySource,
   IssueContext,
   IssueSource,
   PullRequestInput,
@@ -12,6 +13,7 @@ import {
 
 const AGENT_MARKER = "<!-- aidd-autopilot -->";
 const QUESTION_MARKER = "<!-- aidd-autopilot:question -->";
+export const GITHUB_PULL_REQUEST_BASE_BRANCH = "main";
 
 interface GitHubIssue {
   number: number;
@@ -36,6 +38,81 @@ export interface GitHubIssueSourceOptions {
   repositories: readonly string[];
   transport?: GitHubTransport;
   token?: string;
+}
+
+export interface GitHubBranchProtectionOptions {
+  transport?: GitHubTransport;
+  token?: string;
+}
+
+export class GitHubBranchProtection implements PullRequestPolicySource {
+  private readonly transport: GitHubTransport;
+
+  constructor(options: GitHubBranchProtectionOptions) {
+    if (options.transport !== undefined) {
+      this.transport = options.transport;
+    } else {
+      if (options.token === undefined) throw new Error("GitHub token is required");
+      this.transport = new OctokitGitHubTransport({ token: options.token });
+    }
+  }
+
+  async assertPullRequestRequired(repository: string, branch: string): Promise<void> {
+    const { owner, repo } = parseRepository(repository);
+    try {
+      await this.transport.request<unknown>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/branches/{branch}",
+        parameters: { owner, repo, branch },
+      });
+    } catch (error: unknown) {
+      throw new Error(`Cannot verify target branch ${repository}:${branch}`, { cause: error });
+    }
+
+    let activeRules: unknown;
+    try {
+      activeRules = await this.transport.request<unknown>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/rules/branches/{branch}",
+        parameters: { owner, repo, branch, per_page: 100 },
+      });
+    } catch (error: unknown) {
+      throw new Error(`Cannot verify active branch rules for ${repository}:${branch}`, { cause: error });
+    }
+    if (!Array.isArray(activeRules)) {
+      throw new Error(`GitHub returned invalid active branch rules for ${repository}:${branch}`);
+    }
+    for (const rule of activeRules) {
+      if (!isPullRequestRule(rule)) continue;
+      const rulesetId = rule.ruleset_id;
+      if (!Number.isInteger(rulesetId)) continue;
+      let ruleset: unknown;
+      try {
+        ruleset = await this.transport.request<unknown>({
+          method: "GET",
+          path: "/repos/{owner}/{repo}/rulesets/{ruleset_id}",
+          parameters: { owner, repo, ruleset_id: rulesetId },
+        });
+      } catch (error: unknown) {
+        throw new Error(`Cannot verify ruleset bypass actors for ${repository}:${branch}`, { cause: error });
+      }
+      if (isRecord(ruleset) && Array.isArray(ruleset.bypass_actors) && ruleset.bypass_actors.length === 0) return;
+    }
+
+    let classicProtection: unknown;
+    try {
+      classicProtection = await this.transport.request<unknown>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/branches/{branch}/protection",
+        parameters: { owner, repo, branch },
+      });
+    } catch (error: unknown) {
+      throw new Error(`Production dispatch requires pull requests without bypass actors on ${repository}:${branch}`, { cause: error });
+    }
+    if (!classicRequiresPullRequestsWithoutBypass(classicProtection)) {
+      throw new Error(`Production dispatch requires pull requests without bypass actors on ${repository}:${branch}`);
+    }
+  }
 }
 
 export class GitHubIssueSource implements IssueSource {
@@ -174,7 +251,7 @@ export class GitHubIssueSource implements IssueSource {
         owner,
         repo,
         head: input.branch,
-        base: "main",
+        base: GITHUB_PULL_REQUEST_BASE_BRANCH,
         title: input.title,
         body: `${input.body}\n\n${marker}`,
       },
@@ -255,6 +332,24 @@ function parseRepository(repository: string): { owner: string; repo: string } {
     throw new Error(`Invalid GitHub repository: ${repository}`);
   }
   return { owner, repo };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPullRequestRule(value: unknown): value is Record<string, unknown> & { type: "pull_request" } {
+  return isRecord(value) && value.type === "pull_request";
+}
+
+function classicRequiresPullRequestsWithoutBypass(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.enforce_admins) || value.enforce_admins.enabled !== true
+    || !isRecord(value.required_pull_request_reviews)) return false;
+  const allowances = value.required_pull_request_reviews.bypass_pull_request_allowances;
+  if (allowances === undefined) return true;
+  if (!isRecord(allowances)) return false;
+  return [allowances.users, allowances.teams, allowances.apps]
+    .every((actors) => Array.isArray(actors) && actors.length === 0);
 }
 
 function labelName(label: string | { name?: string }): string | undefined {
