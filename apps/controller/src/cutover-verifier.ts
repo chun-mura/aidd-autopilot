@@ -231,7 +231,7 @@ async function initializeRepository(directory: string, branch: string): Promise<
   await open(join(directory, "README.md"), constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o600)
     .then(async (file) => { try { await file.writeFile("cutover fixture\n"); } finally { await file.close(); } });
   await executeContainer("git", ["-C", directory, "add", "README.md"], process.env);
-  await executeContainer("git", ["-C", directory, "commit", "-q", "-m", "fixture"], process.env);
+  await executeContainer("git", ["-c", "core.hooksPath=/dev/null", "-C", directory, "commit", "-q", "-m", "fixture"], process.env);
 }
 
 function modularArguments(
