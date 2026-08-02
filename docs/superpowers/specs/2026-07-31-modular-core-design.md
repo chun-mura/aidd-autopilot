@@ -100,7 +100,7 @@ runner は `RunRequest` 以外の Issue 状態を参照しない。
 - push 済みブランチ、コミット SHA、PR の title / body などの生成物参照
 - 構造化された質問または失敗理由
 - フェーズごとの検証結果、レビュー処置、コスト、終了時刻
-- artifact 完全性を確認する content-addressed manifest の file と SHA-256（旧 result はこの参照を省略可能）
+- artifact 完全性を確認する content-addressed manifest の file と SHA-256（schema version 1 の初期 result はこの参照を省略可能）
 
 ### RunEvent
 
@@ -132,7 +132,7 @@ controller は runner が停止した場合、`RunResult` とイベント manife
 - JSON Schema を成果物契約の正本にし、TypeScript 型は schema から生成する。
 - Vitest を unit / integration / contract test に使う。
 - Bash は launchd 起動など OS 固有の薄いラッパーだけに残す。
-- 現行 Bats テストは移行互換 adapter の削除まで維持し、各振る舞いを Vitest に移管した後に削除する。
+- 運用上必要な振る舞いは Vitest の unit / integration / e2e suite で継続検証する。
 
 Node.js 22 は既存 runner image に含まれる。controller 側にも Node.js 22 と package manager を導入する。
 
@@ -150,13 +150,13 @@ GitHub adapter と launchd adapter は core の初期 adapter として開始し
 
 - controller は workflow version、runner image digest、adapter version を各 `RunRecord` に固定して記録する。
 - runner image は aidd / superpowers のソースを固定コミットで取り込み、ビルド時に任意の marketplace HEAD を取得しない。
-- egress allowlist、最小権限 token、main への直 push 禁止、人間によるマージ判断を維持する。
+- production config は digest-pinned runner image、egress allowlist、非空の絶対
+  controller audit directory を必須とする。main への pull request 必須ルールは GitHub の
+  active branch rules から実 private fixture smoke 前に確認し、人間によるマージ判断を維持する。
 - `RunRequest`、`RunResult`、`RunEvent` の schema 違反は安全上の失敗として扱う。
 - runner が外部に書き込める対象は、作業ブランチと artifact に限定する。Issue の状態変更と PR 作成は controller の最小権限 token だけが行う。
 
-## テストと移行完了条件
-
-新旧の振る舞いを移行中に並走検証する。
+## テストと移行記録
 
 - contract test: request / result / event の各 schema と後方互換性を検証する。
 - controller test: 状態遷移、再試行、予算、時間超過、通知の単体テストを行う。
@@ -164,11 +164,15 @@ GitHub adapter と launchd adapter は core の初期 adapter として開始し
 - runner test: workflow の成功、質問、品質ゲート不合格、schema 違反を検証する。
 - e2e test: 明確な S、曖昧、M/L、外部障害、runner crash の fixture Issue を使う。
 
-移行は、初期 adapter による dry-run で artifact 契約を検証し、同一 fixture に対する旧 pipeline と新 pipeline の終端結果・PR本文・予算記録が一致した時点で本実行へ切り替える。旧 Bash 実装は、すべての既存テストが TypeScript の同等テストへ移管され、実利用の dry-run が連続して成功した後に削除する。
+移行時には実 Docker entrypoint を使う4 fixture の比較と自動 suite が成功した。一方、private
+repository での clear S / ambiguous S smoke は、必要な外部権限・secret・費用を与えずに進める
+という明示的な判断により実施していない。この例外、削除権限、保持したローカル証跡、残存リスク、
+運用上の推奨事項は `docs/verification/2026-07-31-modular-core-cutover.md` に記録する。出荷後の
+production 実行経路は modular controller のみとする。
 
 ## 攻撃面の評価
 
 - 外部依存の停止: controller が外部障害を retry_wait に遷移させ、runner を二重実行しない。
 - 10倍の実行量: キューと scheduler を controller に閉じ込め、workflow と runner を変更せずに並列実行 policy を置換できる。
-- 切り戻し: workflow version と runner image digest を `RunRecord` に保存するため、以前の組合せを再選択できる。GitHub の状態と artifact は削除しない。
-- 前提崩壊: artifact 契約が不足していた場合、contract test と manifest 検証が runner の結果受理を止める。新しいフィールドは schema version を上げ、旧 controller は未知の version を実行しない。
+- 切り戻し: migration commit を revert し、レビュー済みの pinned image / configuration を再配備する。GitHub の状態と artifact は削除しない。
+- 前提崩壊: artifact 契約が不足していた場合、contract test と manifest 検証が runner の結果受理を止める。新しいフィールドは schema version を上げ、未対応 controller は未知の version を実行しない。

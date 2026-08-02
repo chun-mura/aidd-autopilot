@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -28,21 +28,20 @@ it("routes the production controller command to the built Node entrypoint", asyn
   expect(await readFile(log, "utf8")).toMatch(/apps\/controller\/dist\/main\.js tick/);
 });
 
-it("uses a separately selected legacy config for the rollback command", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "aidd-controller-rollback-"));
-  temporaryDirectories.push(directory);
-  const legacyConfig = join(directory, "legacy-config.json");
-  await writeFile(legacyConfig, `{"repos":["owner/repo"],"image":"sha256:${"a".repeat(64)}","github_token":"legacy-gh","anthropic_auth_mode":"oauth","anthropic_token":"legacy-model"}\n`, { mode: 0o600 });
-  await chmod(legacyConfig, 0o600);
+it("ships only the modular production execution path", async () => {
+  const result = await execute(resolve("bin/aidd-autopilot"), ["legacy", "status"], process.env);
 
-  const result = await execute(resolve("bin/aidd-autopilot"), ["legacy", "status"], {
-    ...process.env,
-    HOME: directory,
-    AP_CONFIG: join(directory, "new-controller-config.json"),
-    AIDD_AUTOPILOT_LEGACY_CONFIG: legacyConfig,
-  });
+  expect(result.code).toBe(2);
+  expect(result.stderr).toContain("aidd-autopilot controller <command>");
+  await expect(stat(resolve("legacy"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(resolve("image/Dockerfile.legacy"))).rejects.toMatchObject({ code: "ENOENT" });
+});
 
-  expect(result.code).toBe(0);
+it("routes current operator documentation only through the modular controller", async () => {
+  for (const path of ["README.md", "CLAUDE.md"]) {
+    const contents = await readFile(resolve(path), "utf8");
+    expect(contents).not.toMatch(/aidd-autopilot legacy|legacy-config|verify-cutover|Dockerfile\.legacy|legacy\/tests/);
+  }
 });
 
 function execute(file: string, arguments_: string[], environment: NodeJS.ProcessEnv): Promise<{ code: number; stderr: string }> {
