@@ -38,9 +38,10 @@ it("ships only the modular production execution path", async () => {
 });
 
 it("routes current operator documentation only through the modular controller", async () => {
-  for (const path of ["README.md", "CLAUDE.md"]) {
+  for (const path of ["README.md", "CLAUDE.md", "docs/e2e-smoke.md"]) {
     const contents = await readFile(resolve(path), "utf8");
     expect(contents).not.toMatch(/aidd-autopilot legacy|legacy-config|verify-cutover|Dockerfile\.legacy|legacy\/tests/);
+    expect(contents).not.toMatch(/aidd-autopilot poll|aidd-autopilot run|bats tests\/|usage\.json|~\/\.aidd-autopilot\/(?:logs|state)\//);
   }
 });
 

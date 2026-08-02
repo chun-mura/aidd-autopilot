@@ -9,6 +9,7 @@ import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autop
 import {
   Controller,
   FileRunStore,
+  type PullRequestPolicySource,
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
@@ -17,7 +18,7 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GitHubIssueSource } from "@aidd-autopilot/adapter-github";
+import { GITHUB_PULL_REQUEST_BASE_BRANCH, GitHubBranchProtection, GitHubIssueSource } from "@aidd-autopilot/adapter-github";
 import { DockerRunnerLauncher } from "@aidd-autopilot/platform-docker";
 import { EgressProxy } from "@aidd-autopilot/platform-docker/egress-proxy";
 import { assertProductionReleaseConfig, loadConfig, type ControllerConfig } from "./config.js";
@@ -90,6 +91,7 @@ class FileRunArtifacts implements RunArtifacts {
 
 interface ControllerSystem {
   controller: Controller;
+  pullRequestPolicy: PullRequestPolicySource;
   stateDirectory: string;
   shadow?: ShadowIssueSource;
 }
@@ -210,6 +212,7 @@ export class GitWorkspaceManager {
 
 export function composeController(config: ControllerConfig, shadowMode = false): ControllerSystem {
   const productionIssue = new GitHubIssueSource({ repositories: config.repositories, token: config.controllerGithubToken });
+  const branchProtection = new GitHubBranchProtection({ token: config.controllerGithubToken });
   const shadow = shadowMode ? new ShadowIssueSource(productionIssue) : undefined;
   const issue = shadow ?? productionIssue;
   const modeDirectory = shadowMode ? "shadow" : "production";
@@ -242,7 +245,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     }),
     createRunId: randomUUID,
   });
-  return { controller, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
+  return { controller, pullRequestPolicy: branchProtection, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
 }
 
 export interface CliDependencies {
@@ -275,6 +278,10 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
             await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory));
             assertProductionReleaseConfig(config);
             await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
+            await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
+              repository,
+              GITHUB_PULL_REQUEST_BASE_BRANCH,
+            )));
             await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory));
             await system.controller.tick();
           });
