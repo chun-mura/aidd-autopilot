@@ -95,6 +95,10 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   };
 }
 
+export function assertProductionReleaseConfig(config: ControllerConfig): void {
+  if (config.egress !== "allowlist") throw new Error("Production dispatch requires egress allowlist mode");
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

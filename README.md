@@ -37,10 +37,10 @@ content-addressed manifest は確定済み run の一部として扱わない。
 ## 前提
 
 - macOS + Docker (または OrbStack)
-- `gh` `jq` `bats` `python3` (`brew install gh jq bats-core`; python3 は scripts/install-launchd.sh が使用)
+- `gh` `jq` `python3` (`brew install gh jq`; python3 は scripts/install-launchd.sh が使用)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
 - GitHub: fine-grained PAT (対象リポジトリの contents / pull requests / issues の Read+Write のみ)
-- 対象リポジトリの main にブランチ保護 (直 push 禁止) を設定しておくこと
+- 対象リポジトリの main に pull request を必須とするブランチ保護 (直 push 禁止) を設定しておくこと
 - 本ツールはプライベートリポジトリ、または issue コメント投稿者を全員信頼できるリポジトリでのみ使用すること
   (issue・コメント本文は自動承認されたエージェントセッションにそのまま渡され、
   needs-info 状態のタスクはリポジトリメンバー (OWNER/MEMBER/COLLABORATOR) のコメントで再開できるため)
@@ -68,18 +68,14 @@ content-addressed manifest は確定済み run の一部として扱わない。
    chmod 600 ~/.aidd-autopilot/config.json
    ```
 
-2. modular/legacy イメージをビルドし、両設定を更新:
+2. runner / proxy イメージをビルドし、controller 設定を更新:
 
    ```bash
-   AP_CONTROLLER_CONFIG="$HOME/.aidd-autopilot/config.json" \
-   AP_LEGACY_CONFIG="$HOME/.aidd-autopilot/legacy-config.json" \
-   scripts/build-image.sh
+   AP_CONTROLLER_CONFIG="$HOME/.aidd-autopilot/config.json" scripts/build-image.sh
    ```
 
-3. controller をビルド: `npm run build --workspace @aidd-autopilot/controller`
-4. 4 fixture を両イメージで実行し cutover approval を作成:
-   `bin/aidd-autopilot controller verify-cutover`
-5. Watcher を常駐させる: `scripts/install-launchd.sh`
+3. controller をビルド: `npm --prefix apps/controller run build`
+4. Watcher を常駐させる: `scripts/install-launchd.sh`
 
 ## 使い方
 
@@ -93,22 +89,11 @@ content-addressed manifest は確定済み run の一部として扱わない。
 - 1回実行: `bin/aidd-autopilot controller tick`
 - 状況確認: `bin/aidd-autopilot controller status`
 - 外部更新を抑止する shadow 実行: `bin/aidd-autopilot controller dry-run`
-- 4 fixture の legacy dry-run / modular Docker shadow 検証:
-  `bin/aidd-autopilot controller verify-cutover`
-- 新旧 artifact 比較: `bin/aidd-autopilot controller compare <legacy.json> <controller.json>`
 
 shadow 実行は request、event、予測 result を owner-only artifact directory に残すが、ラベル変更、
-branch push、PR 作成は行わない。比較は terminal status、PR body、total cost の全項目が一致した場合だけ
-成功する。不一致時の終了コードは `3` である。production `controller tick` は、全4 fixture が
-各 fixture の期待結果と一致し、かつ現在の modular/legacy 両 image、fixture、比較契約に結び付いた
-owner-only `cutover-approved.json` が存在しない限り新規 dispatch しない。承認失効中でも既存 run の回収と cleanup は継続する。
-イメージ再ビルド後は `verify-cutover` を再実行する。
-
-切り戻し時は旧形式の設定を `~/.aidd-autopilot/legacy-config.json` に保持し、旧実装を
-`bin/aidd-autopilot legacy poll` で起動できる。別の場所を使う場合は
-`AIDD_AUTOPILOT_LEGACY_CONFIG` で指定する。旧コードと Bats テストは `legacy/` に保持し、
-移行検証完了までは削除しない。legacy 設定の `image` は必須で、専用 `aidd-autopilot-legacy` image の
-raw `sha256:<64 hex>` ID または registry digest のみを許容する。legacy launcher は起動前に entrypoint を検査し、modular runner image を拒否する。
+branch push、PR 作成は行わない。本番実行経路は `controller tick` のみであり、移行時の比較経路は
+削除済みである。移行判断と未実施の private smoke に伴う残存リスクは
+`docs/verification/2026-07-31-modular-core-cutover.md` に記録している。
 
 ## 設定項目 (config.json)
 
@@ -128,9 +113,8 @@ raw `sha256:<64 hex>` ID または registry digest のみを許容する。legac
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | container_memory | 4g | コンテナのメモリ上限 (docker `--memory`) |
 | container_pids_limit | 512 | コンテナのプロセス数上限 (docker `--pids-limit`) |
-| egress | allowlist | `allowlist`: 許可ドメイン以外への外部通信を遮断 / `open`: 制限なし |
+| egress | allowlist | production dispatch の release gate で `allowlist` のみ許可。許可ドメイン以外への外部通信を遮断 |
 | egress_allowlist | [] | 許可ドメインの追加分 (サブドメインも許可される)。社内APIや追加レジストリ用 |
-| allow_open_egress | false | `egress: open` を明示承認する安全確認。`true` が必須 |
 | proxy_image | aidd-autopilot-proxy:latest | Egress プロキシのイメージ |
 
 ## Egress 制限
@@ -143,4 +127,5 @@ internal ネットワークに置かれ、squid サイドカー経由でのみ�
 (拒否ログはプロキシコンテナ `aidd-autopilot-proxy` の docker logs で確認可能)。
 
 対象リポジトリが他のドメインへ通信する場合 (社内API、その他のレジストリ等) は
-`egress_allowlist` に追加するか、`egress: "open"` で制限を無効化する。
+必要なドメインだけを `egress_allowlist` に追加する。`egress: "open"` は明示承認しても production
+dispatch gate で拒否される（既存 run の reconciliation と status のため config 読み込み自体は可能）。

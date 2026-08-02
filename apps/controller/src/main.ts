@@ -4,7 +4,7 @@ import { constants, readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   Controller,
@@ -20,12 +20,7 @@ import {
 import { GitHubIssueSource } from "@aidd-autopilot/adapter-github";
 import { DockerRunnerLauncher } from "@aidd-autopilot/platform-docker";
 import { EgressProxy } from "@aidd-autopilot/platform-docker/egress-proxy";
-import { loadConfig, type ControllerConfig } from "./config.js";
-import {
-  assertCutoverApproved,
-  verifyCutover as executeCutoverVerification,
-  type CutoverApproval,
-} from "./cutover-verifier.js";
+import { assertProductionReleaseConfig, loadConfig, type ControllerConfig } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 
 const DEFAULT_EGRESS_DOMAINS = readFileSync(
@@ -42,6 +37,13 @@ export interface PredictedTerminalResult {
   pr_body?: string;
   questions?: string[];
   message?: string;
+}
+
+export interface ShadowProjection {
+  terminal_status: string;
+  pr_body: string | null;
+  total_cost: number;
+  validation_summary: string;
 }
 
 export class ShadowIssueSource implements IssueSource {
@@ -63,123 +65,6 @@ export class ShadowIssueSource implements IssueSource {
   }
   async markDone(_task: TaskRef, _pullRequestUrl: string, _idempotencyKey: string): Promise<void> {}
   predictedTerminalResult(): PredictedTerminalResult { return structuredClone(this.predicted); }
-}
-
-export interface MigrationArtifact {
-  terminal_status: string;
-  pr_body: string | null;
-  total_cost: number;
-  validation_summary: string;
-}
-
-export interface ArtifactComparison {
-  equal: boolean;
-  mismatches: Array<{ field: "terminal_status" | "pr_body" | "total_cost" | "validation_summary"; legacy: unknown; controller: unknown }>;
-}
-
-export async function compareArtifacts(legacyPath: string, controllerPath: string): Promise<ArtifactComparison> {
-  const legacy = await readMigrationArtifact(legacyPath);
-  const controller = await readMigrationArtifact(controllerPath);
-  const mismatches: ArtifactComparison["mismatches"] = [];
-  for (const field of ["terminal_status", "pr_body", "total_cost", "validation_summary"] as const) {
-    if (legacy[field] !== controller[field]) mismatches.push({ field, legacy: legacy[field], controller: controller[field] });
-  }
-  return { equal: mismatches.length === 0, mismatches };
-}
-
-async function readMigrationArtifact(path: string): Promise<MigrationArtifact> {
-  const metadata = await lstat(path);
-  if (metadata.isDirectory()) return readLegacyArtifactDirectory(path);
-  let value: unknown;
-  try { value = JSON.parse(await readFile(path, "utf8")) as unknown; } catch (error: unknown) {
-    throw new Error(`Migration artifact is not readable JSON: ${path}`, { cause: error });
-  }
-  if (typeof value !== "object" || value === null) throw new Error(`Invalid migration artifact: ${path}`);
-  const artifact = value as Record<string, unknown>;
-  if (typeof artifact.status === "string" && isRecord(artifact.artifacts)) {
-    const nativeArtifacts = artifact.artifacts;
-    const rawTotalCost = nativeArtifacts.total_cost ?? 0;
-    const totalCost = typeof rawTotalCost === "string" ? Number(rawTotalCost) : rawTotalCost;
-    if ((nativeArtifacts.pr_body !== undefined && typeof nativeArtifacts.pr_body !== "string")
-      || typeof totalCost !== "number" || !Number.isFinite(totalCost)
-      || (nativeArtifacts.validation_summary !== undefined
-        && (typeof nativeArtifacts.validation_summary !== "string" || nativeArtifacts.validation_summary.length === 0))) {
-      throw new Error(`Invalid controller result for migration comparison: ${path}`);
-    }
-    const terminalStatus = normalizeTerminalStatus(artifact.status);
-    return {
-      terminal_status: terminalStatus,
-      pr_body: nativeArtifacts.pr_body ?? null,
-      total_cost: totalCost,
-      validation_summary: typeof nativeArtifacts.validation_summary === "string"
-        ? nativeArtifacts.validation_summary
-        : terminalStatus,
-    };
-  }
-  if (typeof artifact.terminal_status !== "string" || artifact.terminal_status.length === 0
-    || (artifact.pr_body !== null && typeof artifact.pr_body !== "string")
-    || typeof artifact.total_cost !== "number" || !Number.isFinite(artifact.total_cost)
-    || typeof artifact.validation_summary !== "string" || artifact.validation_summary.length === 0) {
-    throw new Error(`Invalid migration artifact: ${path}`);
-  }
-  return {
-    terminal_status: normalizeTerminalStatus(artifact.terminal_status),
-    pr_body: artifact.pr_body,
-    total_cost: artifact.total_cost,
-    validation_summary: artifact.validation_summary,
-  };
-}
-
-async function readLegacyArtifactDirectory(directory: string): Promise<MigrationArtifact> {
-  const finalized = await readOptionalText(join(directory, "FINALIZED"));
-  const driverLog = await readOptionalText(join(directory, "driver.log"));
-  const containerLog = await readOptionalText(join(directory, "container.log"));
-  if (finalized === undefined && driverLog === undefined && containerLog === undefined) {
-    throw new Error(`Legacy migration artifacts are incomplete: ${directory}`);
-  }
-  const usage = await readOptionalJson(join(directory, "usage.json"));
-  const verification = await readOptionalJson(join(directory, "verify_result.json"));
-  if ((usage !== undefined && (!isRecord(usage) || typeof usage.total_usd !== "number" || !Number.isFinite(usage.total_usd)))
-    || (verification !== undefined && (!isRecord(verification) || typeof verification.details !== "string" || verification.details.length === 0))) {
-    throw new Error(`Legacy migration artifacts are invalid: ${directory}`);
-  }
-  const terminalStatus = normalizeTerminalStatus(finalized?.trim() ?? "blocked");
-  const prBody = await readOptionalText(join(directory, "pr_body.md")) ?? null;
-  return {
-    terminal_status: terminalStatus,
-    pr_body: prBody,
-    total_cost: isRecord(usage) && typeof usage.total_usd === "number" ? usage.total_usd : 0,
-    validation_summary: isRecord(verification) && typeof verification.details === "string"
-      ? verification.details
-      : terminalStatus,
-  };
-}
-
-async function readOptionalText(path: string): Promise<string | undefined> {
-  try { return await readFile(path, "utf8"); } catch (error: unknown) {
-    if (isErrorCode(error, "ENOENT")) return undefined;
-    throw error;
-  }
-}
-
-async function readOptionalJson(path: string): Promise<unknown | undefined> {
-  const text = await readOptionalText(path);
-  if (text === undefined) return undefined;
-  try { return JSON.parse(text) as unknown; } catch (error: unknown) {
-    throw new Error(`Legacy migration artifact is not valid JSON: ${path}`, { cause: error });
-  }
-}
-
-function normalizeTerminalStatus(status: string): string {
-  if (status === "done" || status === "aidd:done") return "succeeded";
-  if (status === "dry-run") return "succeeded";
-  if (status === "needs-info" || status === "aidd:needs-info") return "needs_info";
-  if (status.startsWith("aidd:")) return status.slice("aidd:".length);
-  return status;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 class FileRunArtifacts implements RunArtifacts {
@@ -366,43 +251,17 @@ export interface CliDependencies {
   stderr?: NodeJS.WritableStream;
   load?: (path: string) => Promise<ControllerConfig>;
   compose?: (config: ControllerConfig, shadowMode: boolean) => ControllerSystem;
-  verifyCutover?: (config: ControllerConfig, legacyConfigPath: string) => Promise<CutoverApproval>;
 }
 
 export async function runCli(arguments_: string[], dependencies: CliDependencies = {}): Promise<number> {
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const command = arguments_[0];
-  if (command === "compare") {
-    const legacyPath = arguments_[1];
-    const controllerPath = arguments_[2];
-    if (legacyPath === undefined || controllerPath === undefined) return usage(stderr);
-    try {
-      const comparison = await compareArtifacts(legacyPath, controllerPath);
-      stdout.write(`${JSON.stringify(comparison)}\n`);
-      return comparison.equal ? 0 : 3;
-    } catch (error: unknown) {
-      stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-      return 1;
-    }
-  }
-  if (command !== "tick" && command !== "dry-run" && command !== "status" && command !== "verify-cutover") return usage(stderr);
+  if (command !== "tick" && command !== "dry-run" && command !== "status") return usage(stderr);
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
-    const legacyConfigPath = process.env.AIDD_AUTOPILOT_LEGACY_CONFIG
-      ?? join(homedir(), ".aidd-autopilot", "legacy-config.json");
-    const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
-    if (command === "verify-cutover") {
-      const verify = dependencies.verifyCutover ?? ((input: ControllerConfig, legacyPath: string) => executeCutoverVerification(input, {
-        legacyConfigPath: legacyPath,
-        repositoryRoot,
-        compareArtifacts,
-      }));
-      stdout.write(`${JSON.stringify(await verify(config, legacyConfigPath))}\n`);
-      return 0;
-    }
     if (command === "dry-run") {
       await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
     }
@@ -414,7 +273,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         if (command === "tick") {
           await withTickLock(config.dataDirectory, async () => {
             await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory));
-            await assertCutoverApproved(config, { legacyConfigPath, repositoryRoot });
+            assertProductionReleaseConfig(config);
             await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
             await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory));
             await system.controller.tick();
@@ -437,7 +296,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   }
 }
 
-async function persistShadowPrediction(system: ControllerSystem): Promise<MigrationArtifact | undefined> {
+async function persistShadowPrediction(system: ControllerSystem): Promise<ShadowProjection | undefined> {
   if (system.shadow === undefined) return undefined;
   const latest = (await readStatuses(system.stateDirectory)).at(-1);
   if (latest?.request === undefined) return undefined;
@@ -457,16 +316,16 @@ async function persistShadowPrediction(system: ControllerSystem): Promise<Migrat
   return projection;
 }
 
-function terminalState(state: RunRecord["state"]): MigrationArtifact["terminal_status"] | undefined {
+function terminalState(state: RunRecord["state"]): ShadowProjection["terminal_status"] | undefined {
   return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" ? state : undefined;
 }
 
-export function projectRunResult(result: RunResult): MigrationArtifact {
+export function projectRunResult(result: RunResult): ShadowProjection {
   const totalCost = Number(result.artifacts.total_cost ?? "0");
   const validationSummary = result.artifacts.validation_summary
     ?? result.status;
   return {
-    terminal_status: normalizeTerminalStatus(result.status),
+    terminal_status: result.status,
     pr_body: result.artifacts.pr_body ?? null,
     total_cost: Number.isFinite(totalCost) ? totalCost : 0,
     validation_summary: validationSummary,
@@ -589,7 +448,7 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
 }
 
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|status|dry-run|verify-cutover|compare LEGACY CONTROLLER>\n");
+  output.write("Usage: aidd-autopilot controller <tick|status|dry-run>\n");
   return 2;
 }
 

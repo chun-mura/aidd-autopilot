@@ -9,12 +9,8 @@ case "$command" in
   controller)
     exec node "$AP_ROOT/apps/controller/dist/main.js" "$@"
     ;;
-  legacy)
-    export AP_CONFIG="${AIDD_AUTOPILOT_LEGACY_CONFIG:-$HOME/.aidd-autopilot/legacy-config.json}"
-    exec "$AP_ROOT/legacy/bin/aidd-autopilot" "$@"
-    ;;
   *)
-    echo "Usage: aidd-autopilot <controller|legacy> <command>" >&2
+    echo "Usage: aidd-autopilot controller <command>" >&2
     exit 2
     ;;
 esac

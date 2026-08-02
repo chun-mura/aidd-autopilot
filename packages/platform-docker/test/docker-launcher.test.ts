@@ -400,7 +400,6 @@ describe("reproducible image build", () => {
       verbatimSymlinks: true,
     });
     await cp(join(repositoryRoot, "image", "Dockerfile"), join(contextRoot, "image", "Dockerfile"));
-    await cp(join(repositoryRoot, "image", "Dockerfile.legacy"), join(contextRoot, "image", "Dockerfile.legacy"));
     const environment = await fakeBuildEnvironment(root);
 
     await execute(join(repositoryRoot, "scripts/build-image.sh"), {
@@ -419,16 +418,11 @@ describe("reproducible image build", () => {
     const dockerLog = join(root, "docker.log");
     const npmLog = join(root, "npm.log");
     const controllerConfig = join(root, "controller.json");
-    const legacyConfig = join(root, "legacy.json");
     await writeFile(controllerConfig, "{}\n");
-    await writeFile(legacyConfig, "{}\n");
     await writeExecutable(join(fakeBin, "docker"), `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 if [ "$1 $2 $3" = "image inspect --format" ]; then
-  case "$*" in
-    *aidd-autopilot-legacy:latest) printf '%s\\n' 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ;;
-    *) printf '%s\\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
-  esac
+  printf '%s\\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 fi
 if [ "$1 $2 $3" = "run --rm --entrypoint" ]; then
   printf '%s\\n' 'aidd@aidd superpowers@superpowers-marketplace'
@@ -444,23 +438,15 @@ printf '%s\\n' "$*" >> "$FAKE_NPM_LOG"
       FAKE_DOCKER_LOG: dockerLog,
       FAKE_NPM_LOG: npmLog,
       AP_CONTROLLER_CONFIG: controllerConfig,
-      AP_LEGACY_CONFIG: legacyConfig,
     });
 
     const config = JSON.parse(await readFile(controllerConfig, "utf8")) as Record<string, unknown>;
-    const legacy = JSON.parse(await readFile(legacyConfig, "utf8")) as Record<string, unknown>;
     expect(config.runner_image_digest).toBe("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     expect(config.runner_image).toBe("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    expect(legacy.image).toBe("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     expect(await readFile(dockerLog, "utf8")).toContain(
       "tag aidd-autopilot-runner:latest aidd-autopilot-runner:sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
-    expect(await readFile(dockerLog, "utf8")).toContain(
-      "build -f " + join(repositoryRoot, "image", "Dockerfile.legacy") + " -t aidd-autopilot-legacy:latest",
-    );
-    expect(await readFile(dockerLog, "utf8")).toContain(
-      "tag aidd-autopilot-legacy:latest aidd-autopilot-legacy:sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    );
+    expect(await readFile(dockerLog, "utf8")).not.toContain("aidd-autopilot-legacy");
     expect(await readFile(dockerLog, "utf8")).toContain(
       "run --rm --entrypoint claude aidd-autopilot-runner:latest plugin list",
     );

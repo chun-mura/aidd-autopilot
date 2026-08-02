@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { loadConfig, type ControllerConfig } from "../src/config.js";
-import { compareArtifacts, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
+import { controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -117,7 +117,7 @@ describe("controller configuration", () => {
   });
 });
 
-describe("shadow and migration comparison", () => {
+describe("shadow execution", () => {
   it("records predicted mutations without changing the issue or creating a PR", async () => {
     const real = new RecordingIssueSource();
     const shadow = new ShadowIssueSource(real);
@@ -129,117 +129,6 @@ describe("shadow and migration comparison", () => {
 
     expect(real.mutations).toEqual([]);
     expect(shadow.predictedTerminalResult()).toEqual({ state: "succeeded", pr_body: "B" });
-  });
-
-  it("reports terminal status, PR body, and total-cost mismatches", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "aidd-controller-compare-"));
-    temporaryDirectories.push(directory);
-    const legacy = join(directory, "legacy.json");
-    const controller = join(directory, "controller.json");
-    await writeFile(legacy, JSON.stringify({ terminal_status: "done", pr_body: "old", total_cost: 1.2, validation_summary: "pass" }));
-    await writeFile(controller, JSON.stringify({ terminal_status: "blocked", pr_body: "new", total_cost: 2.4, validation_summary: "pass" }));
-
-    const comparison = await compareArtifacts(legacy, controller);
-
-    expect(comparison.equal).toBe(false);
-    expect(comparison.mismatches.map(({ field }) => field)).toEqual(["terminal_status", "pr_body", "total_cost"]);
-    expect(JSON.parse(await readFile(controller, "utf8"))).toMatchObject({ terminal_status: "blocked" });
-  });
-
-  it("rejects cutover when validation summaries differ", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "aidd-controller-validation-"));
-    temporaryDirectories.push(directory);
-    const legacy = join(directory, "legacy.json");
-    const controller = join(directory, "controller.json");
-    await writeFile(legacy, JSON.stringify({ terminal_status: "done", pr_body: "body", total_cost: 1, validation_summary: "12 checks passed" }));
-    await writeFile(controller, JSON.stringify({ terminal_status: "done", pr_body: "body", total_cost: 1, validation_summary: "11 checks passed" }));
-
-    const comparison = await compareArtifacts(legacy, controller);
-
-    expect(comparison.equal).toBe(false);
-    expect(comparison.mismatches.map(({ field }) => field)).toEqual(["validation_summary"]);
-  });
-
-  it("normalizes a native controller RunResult before comparison", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "aidd-controller-native-result-"));
-    temporaryDirectories.push(directory);
-    const legacy = join(directory, "legacy.json");
-    const controller = join(directory, "result.json");
-    await writeFile(legacy, JSON.stringify({ terminal_status: "done", pr_body: "body", total_cost: 1.5, validation_summary: "pass" }));
-    await writeFile(controller, JSON.stringify({
-      schema_version: 1,
-      run_id: "run-1",
-      status: "succeeded",
-      finished_at: "2026-08-01T00:00:00.000Z",
-      artifacts: { pr_body: "body", total_cost: "1.5", validation_summary: "pass" },
-    }));
-
-    await expect(compareArtifacts(legacy, controller)).resolves.toEqual({ equal: true, mismatches: [] });
-  });
-
-  it.each(["needs_info", "blocked"])("normalizes a native pre-verification controller %s result", async (status) => {
-    const directory = await mkdtemp(join(tmpdir(), "aidd-controller-native-terminal-"));
-    temporaryDirectories.push(directory);
-    const legacy = join(directory, "legacy.json");
-    const controller = join(directory, "result.json");
-    await writeFile(legacy, JSON.stringify({ terminal_status: status, pr_body: null, total_cost: 0, validation_summary: status }));
-    await writeFile(controller, JSON.stringify({
-      schema_version: 1,
-      run_id: "run-1",
-      status,
-      finished_at: "2026-08-01T00:00:00.000Z",
-      artifacts: {},
-    }));
-
-    await expect(compareArtifacts(legacy, controller)).resolves.toEqual({ equal: true, mismatches: [] });
-  });
-
-  it("projects a native legacy artifact directory before comparison", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "aidd-controller-legacy-artifacts-"));
-    temporaryDirectories.push(directory);
-    const legacy = join(directory, "legacy");
-    const controller = join(directory, "controller.json");
-    await mkdir(legacy);
-    await writeFile(join(legacy, "FINALIZED"), "aidd:done\n");
-    await writeFile(join(legacy, "usage.json"), '{"total_usd":1.5}\n');
-    await writeFile(join(legacy, "pr_body.md"), "body\n");
-    await writeFile(join(legacy, "verify_result.json"), '{"status":"pass","details":"pass"}\n');
-    await writeFile(controller, JSON.stringify({ terminal_status: "succeeded", pr_body: "body\n", total_cost: 1.5, validation_summary: "pass" }));
-
-    await expect(compareArtifacts(legacy, controller)).resolves.toEqual({ equal: true, mismatches: [] });
-  });
-
-  it.each([
-    ["dry-run", "succeeded"],
-    ["aidd:needs-info", "needs_info"],
-    ["aidd:blocked", "blocked"],
-  ])("projects a pre-verification legacy %s result", async (legacyStatus, terminalStatus) => {
-    const directory = await mkdtemp(join(tmpdir(), "aidd-controller-legacy-terminal-"));
-    temporaryDirectories.push(directory);
-    const legacy = join(directory, "legacy");
-    const controller = join(directory, "controller.json");
-    await mkdir(legacy);
-    await writeFile(join(legacy, "FINALIZED"), `${legacyStatus}\n`);
-    await writeFile(controller, JSON.stringify({
-      terminal_status: terminalStatus,
-      pr_body: null,
-      total_cost: 0,
-      validation_summary: terminalStatus,
-    }));
-
-    await expect(compareArtifacts(legacy, controller)).resolves.toEqual({ equal: true, mismatches: [] });
-  });
-
-  it("projects a legacy runner crash without requiring FINALIZED or verification output", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "aidd-controller-legacy-crash-"));
-    temporaryDirectories.push(directory);
-    const legacy = join(directory, "legacy");
-    const controller = join(directory, "controller.json");
-    await mkdir(legacy);
-    await writeFile(join(legacy, "container.log"), "runner exited unexpectedly\n");
-    await writeFile(controller, JSON.stringify({ terminal_status: "blocked", pr_body: null, total_cost: 0, validation_summary: "blocked" }));
-
-    await expect(compareArtifacts(legacy, controller)).resolves.toEqual({ equal: true, mismatches: [] });
   });
 
   it.each([
@@ -295,32 +184,9 @@ describe("shadow and migration comparison", () => {
   });
 });
 
-describe("cutover command gate", () => {
-  it("blocks new production dispatch after composition when cutover approval is missing", async () => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-")));
-    temporaryDirectories.push(directory);
-    const stderr = captureStream();
-    let composed = false;
-
-    const exitCode = await runCli(["tick"], {
-      load: async () => controllerConfigAt(directory),
-      compose: () => {
-        composed = true;
-        return {
-          controller: { tick: async () => { throw new Error("must not dispatch"); } } as never,
-          stateDirectory: join(directory, "production", "runs"),
-        };
-      },
-      stderr: stderr.stream,
-    });
-
-    expect(exitCode).toBe(1);
-    expect(stderr.text()).toContain("cutover approval");
-    expect(composed).toBe(true);
-  });
-
-  it("reconciles cleanup-pending runs even when cutover approval is missing", async () => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-recovery-")));
+describe("production command gate", () => {
+  it("reconciles cleanup before the production allowlist gate blocks dispatch", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-release-gate-")));
     temporaryDirectories.push(directory);
     const stateDirectory = join(directory, "production", "runs");
     await mkdir(stateDirectory, { recursive: true });
@@ -330,16 +196,12 @@ describe("cutover command gate", () => {
       state_changed_at: "2026-08-01T00:00:00.000Z",
       runner_cleanup_completed: false,
     }));
-    await writeFile(join(stateDirectory, "run-2.json"), JSON.stringify({
-      run_id: "run-2",
-      state: "retry_wait",
-      state_changed_at: "2026-08-01T00:00:01.000Z",
-      runner_cleanup_completed: true,
-    }));
     const calls: string[] = [];
+    const stderr = captureStream();
+    const config = { ...controllerConfigAt(directory), egress: "open" as const };
 
     const exitCode = await runCli(["tick"], {
-      load: async () => controllerConfigAt(directory),
+      load: async () => config as unknown as ControllerConfig,
       compose: () => ({
         controller: {
           reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
@@ -348,46 +210,14 @@ describe("cutover command gate", () => {
         } as never,
         stateDirectory,
       }),
-      stderr: captureStream().stream,
+      stderr: stderr.stream,
     });
 
     expect(exitCode).toBe(1);
     expect(calls).toEqual(["reconcile:run-1"]);
+    expect(stderr.text()).toContain("allowlist");
   });
 
-  it("exposes the four-fixture verifier as a controller command", async () => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-verify-cutover-")));
-    temporaryDirectories.push(directory);
-    const stdout = captureStream();
-    let invoked = false;
-
-    const exitCode = await runCli(["verify-cutover"], {
-      load: async () => controllerConfigAt(directory),
-      stdout: stdout.stream,
-      verifyCutover: async () => {
-        invoked = true;
-        return {
-          schema_version: 1 as const,
-          verifier_version: 1 as const,
-          comparison_contract_version: 1 as const,
-          runner_image: `sha256:${"a".repeat(64)}`,
-          legacy_image: `sha256:${"b".repeat(64)}`,
-          fixture_suite_sha256: `sha256:${"c".repeat(64)}`,
-          verified_at: "2026-08-01T00:00:00.000Z",
-          fixtures: [
-            { name: "clear-s" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 0 },
-            { name: "ambiguous-s" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 0 },
-            { name: "design-blocked-m" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 1 },
-            { name: "runner-crash" as const, equal: true as const, modular_exit_code: 0 as const, legacy_exit_code: 70 },
-          ],
-        };
-      },
-    });
-
-    expect(exitCode).toBe(0);
-    expect(invoked).toBe(true);
-    expect(JSON.parse(stdout.text())).toMatchObject({ schema_version: 1, fixtures: expect.any(Array) });
-  });
 });
 
 describe("scheduled tick locking", () => {
