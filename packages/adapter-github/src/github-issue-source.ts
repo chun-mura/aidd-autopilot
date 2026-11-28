@@ -170,11 +170,13 @@ export class GitHubIssueSource implements IssueSource {
         });
         for (const issue of issues) {
           if (issue.pull_request !== undefined) continue;
+          const size = sizeOverride(issue.labels);
           queued.push({
             provider: "github",
             repository,
             issue_number: issue.number,
             display_name: issue.title,
+            ...(size === undefined ? {} : { size }),
           });
         }
         if (issues.length < 100) break;
@@ -199,7 +201,7 @@ export class GitHubIssueSource implements IssueSource {
       comments: comments.map((comment) => ({
         author: comment.user?.login ?? "ghost",
         body: comment.body ?? "",
-      })),
+      })).filter((_comment, index) => isTrustedAssociation(comments[index]?.author_association)),
     };
   }
 
@@ -362,6 +364,15 @@ function isAiddStateLabel(label: string): boolean {
 
 function isTrustedAssociation(association: string | undefined): boolean {
   return association === "OWNER" || association === "MEMBER" || association === "COLLABORATOR";
+}
+
+function sizeOverride(labels: GitHubIssue["labels"]): "S" | "M" | "L" | undefined {
+  const sizes = [...new Set(labels.flatMap((label) => {
+    const match = /^aidd:size-([sml])$/i.exec(labelName(label) ?? "");
+    return match?.[1] === undefined ? [] : [match[1].toUpperCase() as "S" | "M" | "L"];
+  }))];
+  if (sizes.length > 1) throw new Error("Issue has conflicting size labels");
+  return sizes[0];
 }
 
 function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "done"): string {

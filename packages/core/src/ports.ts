@@ -5,6 +5,7 @@ export interface TaskRef {
   repository: string;
   issue_number: number;
   display_name?: string;
+  size?: "S" | "M" | "L";
 }
 
 export interface IssueContext {

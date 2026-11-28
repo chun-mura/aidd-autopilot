@@ -44,7 +44,7 @@ async function fixtureSystem(name: string) {
     issue,
     runner: new FixtureRunner(fixture),
     store: runStore,
-    artifacts: new FixtureArtifacts(),
+    artifacts: new FixtureArtifacts(fixture.result),
     workflow: { id: "aidd", version: "1" },
     runnerImageDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     adapterVersions: { issue: "fixture-1", runner: "fixture-1" },
@@ -86,8 +86,9 @@ class FixtureRunStore implements RunStore {
 }
 
 class FixtureArtifacts implements RunArtifacts {
+  constructor(private readonly result: RunResult | undefined) {}
   async writeRequest(request: RunRequest): Promise<string> { return `/artifacts/${request.run_id}/request.json`; }
-  async readResult(): Promise<unknown> { return undefined; }
+  async readResult(): Promise<unknown> { return this.result; }
   async writeResult(): Promise<void> {}
 }
 

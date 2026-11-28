@@ -196,12 +196,18 @@ export class Controller {
     let record = collecting;
     let result = record.result;
     if (result === undefined) {
-      let untrusted: unknown;
       try {
-        untrusted = await this.dependencies.runner.collect({ run_id: request.run_id });
+        await this.dependencies.runner.collect({ run_id: request.run_id });
       } catch (error: unknown) {
         if (!isUnreadableResultError(error)) throw error;
         await this.blockCollectedResult(request.task, record, errorMessage("Runner result is unreadable", error));
+        return;
+      }
+      let untrusted: unknown;
+      try {
+        untrusted = await this.dependencies.artifacts.readResult(request.run_id);
+      } catch (error: unknown) {
+        await this.blockCollectedResult(request.task, record, errorMessage("Runner artifact authentication failed", error));
         return;
       }
       const validation = validateRunResult(untrusted);

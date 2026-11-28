@@ -12,12 +12,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && apt-get update && apt-get install -y gh \
  && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code@2.1.207
+RUN npm install -g @anthropic-ai/claude-code@2.1.216
 
 RUN useradd -m runner
 # Pre-create /work owned by runner so clones and bind mounts work on hosts
 # where the directory would otherwise default to root ownership.
 RUN mkdir -p /work && chown runner /work
+RUN mkdir -p /run/aidd-input /run/aidd-output && chmod 700 /run/aidd-input /run/aidd-output
 USER runner
 ENV HOME=/home/runner
 
