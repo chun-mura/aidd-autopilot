@@ -173,7 +173,16 @@ describe.skipIf(!DOCKER_ENABLED)("host exposure and credential handling (AC-PRIV
         }
         expect(stage.inspect, stage.name).not.toContain(FAKE_SSH_SOCKET);
         expect(stage.inspect, stage.name).not.toContain("docker.sock");
-        expect(stage.inspect, stage.name).not.toContain(homedir());
+        // Host paths enter only as bind mounts of this run's own prepared directory: never the
+        // home directory or anything outside the run, and read-only except the ingest quarantine
+        // and this test's local bare remote (the test-only publish target, unused in production).
+        const mounts = (JSON.parse(stage.inspect) as { Mounts: { Type: string; Source: string; RW: boolean }[] }).Mounts;
+        for (const mount of mounts.filter((entry) => entry.Type === "bind")) {
+          expect(mount.Source, stage.name).not.toBe(homedir());
+          expect(mount.Source.startsWith(`${root}/`), `${stage.name} ${mount.Source}`).toBe(true);
+          const writable = stage.name.endsWith("-ingest") || (stage.name.endsWith("-publish") && mount.Source === join(root, "remote.git"));
+          if (!writable) expect(mount.RW, `${stage.name} ${mount.Source}`).toBe(false);
+        }
       }
 
       // Each credential is sent on stdin to the one stage that needs it.
