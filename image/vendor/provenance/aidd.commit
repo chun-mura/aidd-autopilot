@@ -1,6 +1,26 @@
-tree 440ff0f1e5e75495469e624edb948fae169681af
-parent 3aa5777771a4ee4701ba3dfcc6585f437d88b401
-author kohki-nakamura <42920380+kohki-nakamura@users.noreply.github.com> 1785544528 +0900
-committer kohki-nakamura <42920380+kohki-nakamura@users.noreply.github.com> 1785544528 +0900
+tree 2a10cf170b171fb08bc48ba6ed6e576944e5660c
+parent 8e59226a8726f648b511b034c70e32e9fe7cb19f
+parent d2d7c198ab1adfba3e2639613839c40358f987bd
+author chun-mura <42920380+chun-mura@users.noreply.github.com> 1795908675 +0900
+committer GitHub <noreply@github.com> 1795908675 +0900
+gpgsig -----BEGIN PGP SIGNATURE-----
+ 
+ wsFcBAABCAAQBQJrC2RDCRC1aQ7uu5UhlAAAbO8QAAmjjyvGsRfieMxZpRmqbW0M
+ B/e1fTmY8LCnchubF1/GUByyknKVXx71uYv4CyZlb8sp58s6s59fFMs0GqLo+i+p
+ NdiKENXJ06+YH8agWZYGp4q8GIU8jDJYT2zDKhxerJIQbzsIN/5fABKJD5AJhc+p
+ OM03Cl+aHlMS2xtODxEuMqsQBKVKzU/rSlanq2NgsarVeyGFLFn8yAldFIlvefne
+ gK81T6Q6W8Yy0s2dbnJnaCajA74KWiwUgGfjhWQnobJDKiK/31bBuyc1Bo2enVwX
+ RK5C78uFxlfdOCv7fhUDgKomBLckbgt5rO//PfkFXV8waOohVpgpmUFBLg8FX4wq
+ fytDzxQGDKPEh3+C5GO1S9MDszvdCAMMax6+Zlu6l/sWcA2ZQkk2/Ufvi4Wp+ArP
+ VB1TNm5980jWd570nk2Tft0C5Wp3gY8KI3AkRL2bOBEIzIrvGQajz3KYEP9X9saC
+ Uwx3sG4/dJtf6HS3sDQnj9+Q3OChSRbw8DITCWywQha7uaFuHuXThEiLFM/4q/+G
+ Lw1mMwN0R+il3agK9hHKGWmAkorzbGY/z1fLJ1JN3F+vFUEv0E6oLQ52NtP2xTO2
+ s4eY3DM6fGgCmyJ8yV6JUb3tyDf+dMH1LYXydp31nIyorPjRWlC1A0yb3diPePer
+ +jHLkW/bbl0IZo9WG0wr
+ =tdB5
+ -----END PGP SIGNATURE-----
+ 
 
-feat: support branch-to-branch review
+Merge pull request #242 from chun-mura/docs/assurance-qualification
+
+対応構成の適合判定と導入から公開までの受け入れ実証を整える (#161)
