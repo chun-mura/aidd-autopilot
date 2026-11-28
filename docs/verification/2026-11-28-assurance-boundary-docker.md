@@ -166,3 +166,9 @@ OOM・pids・deny の応答時間は各 1 回の測定であり、ばらつき�
 - GitHub 側の権限は実測していない (上記 #230)。
 
 この文書は開発側の証拠材料であり、AC-PROC-003・AC-PRIV-001〜007 の適合判定ではない。
+
+## 追補: 修正後の再実行 (2026-11-28)
+
+- 修正: 衝突サイズの Issue は tick で blocked (一覧は読み取りのみ)、output_size の関係は dispatch gate で検証、pre-agent 失敗の原因を保持、bundle 作成で commondir・shallow・grafts・objects の symlink を拒否。
+- `scripts/build-image.sh` で runner image を再ビルドした: runner `sha256:ce88d42430dacac76ff991e44204ea2775561e0d42715d2b90013e1e30a7b63f` / proxy `sha256:d783756d3d92dd6ed583fe60bdf1700613479c61e96362f820d70a192b2e8140`。
+- `npm run test:docker`: exit 0。8 files passed。Tests 51 passed / 1 todo (52)。実行後、run label の付いた container・volume・network は 0 件。
