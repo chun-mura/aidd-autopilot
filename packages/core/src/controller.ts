@@ -162,7 +162,10 @@ export class Controller {
       await this.blockWithNotice(starting, `Runner launched unexpected run_id ${launched.run_id}`);
       return;
     }
-    const running = transition(starting, { type: "runner_started" }, this.now());
+    const running: RunRecord = {
+      ...transition(starting, { type: "runner_started" }, this.now()),
+      ...(launched.base_sha === undefined ? {} : { base_sha: launched.base_sha }),
+    };
     try {
       await this.dependencies.store.save(running);
     } catch (error: unknown) {
