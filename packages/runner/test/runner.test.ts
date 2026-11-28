@@ -295,7 +295,8 @@ describe("Runner", () => {
     const result = await new Runner(workflow).execute(requestPath);
 
     expect(result).toMatchObject({ status: "blocked", failure: { code: "workflow_protocol_error" } });
-    await expect(readFile(join(artifactDirectory, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    // The finalized run still carries its events file, and the rejected event was never appended.
+    expect(await readFile(join(artifactDirectory, "events.ndjson"), "utf8")).toBe("");
   });
 
   it("rejects an invalid request before spawning the workflow", async () => {
@@ -463,14 +464,18 @@ async function runCli(requestPath: string, workflow: WorkflowProcess, extraEnvir
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(repositoryRoot, "packages/runner/dist/cli.js"), "--request", requestPath], {
       env: {
-        ...process.env,
+        PATH: process.env.PATH ?? "",
         AIDD_RUNNER_WORKFLOW_COMMAND: workflow.command,
         AIDD_RUNNER_WORKFLOW_ARGUMENTS: JSON.stringify(workflow.arguments ?? []),
+        AIDD_RUNNER_BASE_SHA: "a".repeat(40),
+        AIDD_RUNNER_MODEL_ENV: "CLAUDE_CODE_OAUTH_TOKEN",
         ...extraEnvironment,
       },
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
     });
     child.once("error", reject);
     child.once("close", (code) => resolve(code ?? -1));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(`${JSON.stringify({ schema: "aidd-runner-secrets/v1", model_token: "AIDD_FAKE_SECRET_test" })}\n`);
   });
 }

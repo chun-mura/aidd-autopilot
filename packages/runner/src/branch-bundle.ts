@@ -51,8 +51,11 @@ export async function createBranchBundle(options: BranchBundleOptions): Promise<
   const timeoutMs = options.timeoutMs ?? 60_000;
   const cwd = options.workspace;
   const ref = `refs/heads/${options.branch}`;
-  const head = (await runGit(["rev-parse", "--verify", "HEAD^{commit}"], { cwd, timeoutMs })).stdout.trim();
-  const branchTip = (await runGit(["rev-parse", "--verify", `${ref}^{commit}`], { cwd, timeoutMs })).stdout.trim();
+  // The runner (root) reads a workspace the workflow user owns. Git refuses such a repository
+  // unless it is listed as safe, so that one path is declared safe for this process only.
+  const env = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: cwd };
+  const head = (await runGit(["rev-parse", "--verify", "HEAD^{commit}"], { cwd, timeoutMs, env })).stdout.trim();
+  const branchTip = (await runGit(["rev-parse", "--verify", `${ref}^{commit}`], { cwd, timeoutMs, env })).stdout.trim();
   if (head !== branchTip) {
     throw new BranchBundleError("head-not-branch", "HEAD is not the tip of the requested branch");
   }
@@ -62,19 +65,20 @@ export async function createBranchBundle(options: BranchBundleOptions): Promise<
   const ancestor = await runGit(["merge-base", "--is-ancestor", options.baseSha, head], {
     cwd,
     timeoutMs,
+    env,
     allowedExitCodes: [0, 1],
   });
   if (ancestor.exitCode !== 0) {
     throw new BranchBundleError("not-descendant", "Base is not an ancestor of the branch");
   }
   const count = (
-    await runGit(["rev-list", "--count", `${options.baseSha}..${head}`], { cwd, timeoutMs })
+    await runGit(["rev-list", "--count", `${options.baseSha}..${head}`], { cwd, timeoutMs, env })
   ).stdout.trim();
   const commitCount = Number(count);
   if (!Number.isInteger(commitCount) || commitCount < 1) {
     throw new BranchBundleError("zero-commits", "Branch has no commits after base");
   }
-  await runGit(["bundle", "create", resolve(options.outFile), ref], { cwd, timeoutMs });
+  await runGit(["bundle", "create", resolve(options.outFile), ref], { cwd, timeoutMs, env });
   return { tip: head, commitCount };
 }
 

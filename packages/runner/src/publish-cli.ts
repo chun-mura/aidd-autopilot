@@ -14,19 +14,27 @@ const USAGE = "Usage: aidd-publish --bundle <file> --branch <aidd/...> --expecte
   + "--remote <https://github.com/owner/repo.git>\n"
   + "  stdin: one JSON line {\"schema\":\"aidd-runner-secrets/v1\",\"token\":...,\"expires_at\":...}\n";
 
-const FLAGS: Record<string, "bundle" | "branch" | "expectedTip" | "remote"> = {
+type PublishFlag = "bundle" | "branch" | "expectedTip" | "remote" | "testingLocalRemote";
+
+/**
+ * `--testing-local-remote` is only ever passed by the orchestrator's test option. Production
+ * configuration cannot set it, and the remote must still be an absolute local path.
+ */
+const FLAGS: Record<string, PublishFlag> = {
   "--bundle": "bundle",
   "--branch": "branch",
   "--expected-tip": "expectedTip",
   "--remote": "remote",
+  "--testing-local-remote": "testingLocalRemote",
 };
+const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["testingLocalRemote"]);
 
 /** Credential input limits. The line carries one short token and one timestamp. */
 const ENVELOPE_MAX_BYTES = 8 * 1024;
 const ENVELOPE_TIMEOUT_MS = 30_000;
 
 export async function runPublishCli(argv: readonly string[], stdin: Readable): Promise<number> {
-  let flags: Record<"bundle" | "branch" | "expectedTip" | "remote", string>;
+  let flags: Partial<Record<PublishFlag, string>> & Record<"bundle" | "branch" | "expectedTip" | "remote", string>;
   try {
     flags = parseFlags(argv);
   } catch (error: unknown) {
@@ -57,6 +65,7 @@ export async function runPublishCli(argv: readonly string[], stdin: Readable): P
       expectedTip: flags.expectedTip,
       remote: flags.remote,
       credential,
+      ...(flags.testingLocalRemote === undefined ? {} : { testing: { allowLocalRemote: true as const } }),
     });
     process.stdout.write(`${JSON.stringify({ status: "published", branch: published.branch, tip: published.tip })}\n`);
     return PUBLISH_EXIT.published;
@@ -76,8 +85,8 @@ function internalError(): number {
   return PUBLISH_EXIT.internal;
 }
 
-function parseFlags(argv: readonly string[]): Record<"bundle" | "branch" | "expectedTip" | "remote", string> {
-  const values: Partial<Record<"bundle" | "branch" | "expectedTip" | "remote", string>> = {};
+function parseFlags(argv: readonly string[]): Partial<Record<PublishFlag, string>> & Record<"bundle" | "branch" | "expectedTip" | "remote", string> {
+  const values: Partial<Record<PublishFlag, string>> = {};
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index] ?? "";
     const value = argv[index + 1];
@@ -89,9 +98,9 @@ function parseFlags(argv: readonly string[]): Record<"bundle" | "branch" | "expe
   }
   for (const flag of Object.keys(FLAGS)) {
     const key = FLAGS[flag]!;
-    if (values[key] === undefined) throw new Error(`${flag} is required`);
+    if (!OPTIONAL_FLAGS.has(key) && values[key] === undefined) throw new Error(`${flag} is required`);
   }
-  return values as Record<"bundle" | "branch" | "expectedTip" | "remote", string>;
+  return values as Partial<Record<PublishFlag, string>> & Record<"bundle" | "branch" | "expectedTip" | "remote", string>;
 }
 
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;

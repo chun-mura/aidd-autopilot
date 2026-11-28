@@ -140,6 +140,8 @@ class ArtifactCoordinator {
           throw new Error("Run result already exists");
         }
 
+        // Every finalized run carries an events file, even when the workflow emitted no event.
+        await this.ensureEventsFile(root);
         const manifest = await this.buildManifest(root);
         const manifestContents = serializeJson(manifest);
         const manifestSha256 = createHash("sha256").update(manifestContents).digest("hex");
@@ -157,6 +159,12 @@ class ArtifactCoordinator {
         await this.releaseLock(root);
       }
     });
+  }
+
+  private async ensureEventsFile(root: string): Promise<void> {
+    const flags = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW;
+    const file = await open(join(root, "events.ndjson"), flags, 0o600);
+    await file.close();
   }
 
   private async acquireLock(): Promise<string> {
