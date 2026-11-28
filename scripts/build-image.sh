@@ -83,6 +83,14 @@ fi
 digest_tag="aidd-autopilot-runner:sha256-${image_digest#sha256:}"
 docker tag aidd-autopilot-runner:latest "$digest_tag"
 
+proxy_digest="$(docker image inspect --format '{{.Id}}' aidd-autopilot-proxy:latest)"
+if [[ ! "$proxy_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "build-image: Docker returned an invalid proxy image digest" >&2
+  exit 1
+fi
+proxy_digest_tag="aidd-autopilot-proxy:sha256-${proxy_digest#sha256:}"
+docker tag aidd-autopilot-proxy:latest "$proxy_digest_tag"
+
 for workflow_prompt in triage design-generate design-review design-fix implement verify review; do
   prompt_path="/opt/assets/prompts/$workflow_prompt.md"
   docker run --rm --entrypoint test aidd-autopilot-runner:latest -r "$prompt_path" || {
@@ -99,6 +107,13 @@ docker run --rm --entrypoint test aidd-autopilot-runner:latest ! -w /opt/assets/
   exit 1
 }
 
+for stage_entry in /opt/aidd-autopilot/runner.js /opt/aidd-autopilot/ingest.js /opt/aidd-autopilot/publish.js /opt/aidd-autopilot/workflow.js; do
+  docker run --rm --entrypoint test aidd-autopilot-runner:latest -r "$stage_entry" || {
+    echo "build-image: stage entry point is missing or unreadable: $stage_entry" >&2
+    exit 1
+  }
+done
+
 plugin_status="$(docker run --rm --entrypoint claude aidd-autopilot-runner:latest plugin list 2>&1)"
 if [[ "$plugin_status" != *"aidd@aidd"* ]] \
   || [[ "$plugin_status" != *"superpowers@superpowers-marketplace"* ]] \
@@ -114,12 +129,12 @@ if [ -n "${AP_CONTROLLER_CONFIG:-}" ]; then
   }
   config_dir="$(cd "$(dirname "$AP_CONTROLLER_CONFIG")" && pwd)"
   config_tmp="$(mktemp "$config_dir/.controller-config.XXXXXX")"
-  jq --arg digest "$image_digest" \
-    '.runner_image_digest = $digest | .runner_image = $digest' \
+  jq --arg digest "$image_digest" --arg proxy_digest "$proxy_digest" \
+    '.runner_image_digest = $digest | .runner_image = $digest | .proxy_image = $proxy_digest' \
     "$AP_CONTROLLER_CONFIG" > "$config_tmp"
   chmod 600 "$config_tmp"
   mv "$config_tmp" "$AP_CONTROLLER_CONFIG"
 fi
 
-printf 'runner_image=%s\nrunner_image_tag=%s\nrunner_image_digest=%s\n' \
-  "$image_digest" "$digest_tag" "$image_digest"
+printf 'runner_image=%s\nrunner_image_tag=%s\nrunner_image_digest=%s\nproxy_image=%s\nproxy_image_tag=%s\n' \
+  "$image_digest" "$digest_tag" "$image_digest" "$proxy_digest" "$proxy_digest_tag"

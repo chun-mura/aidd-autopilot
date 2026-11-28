@@ -1,0 +1,13 @@
+#!/bin/sh
+# Test double for the claude CLI. It makes one empty commit in the working directory and prints a
+# JSON envelope whose result satisfies every workflow phase. It never contacts a model.
+set -eu
+cat > /dev/null
+export GIT_AUTHOR_NAME="fake-claude"
+export GIT_AUTHOR_EMAIL="fake-claude@example.invalid"
+export GIT_COMMITTER_NAME="fake-claude"
+export GIT_COMMITTER_EMAIL="fake-claude@example.invalid"
+git -c core.hooksPath=/dev/null commit --allow-empty -q -m "fake claude phase"
+cat <<'EOF'
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"summary\":\"fake\",\"status\":\"pass\",\"details\":\"fake verification\",\"checks\":[\"fake\"],\"findings\":[],\"pr\":{\"title\":\"Fake pull request\",\"body\":\"Fake body\"}}"}
+EOF

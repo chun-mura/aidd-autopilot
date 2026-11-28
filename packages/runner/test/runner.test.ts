@@ -37,6 +37,14 @@ afterEach(async () => {
 });
 
 describe("Runner", () => {
+  it("rejects a workflow identity equal to the artifact-finalizing runner identity", async () => {
+    const { requestPath } = await writeRequest();
+    const uid = typeof process.geteuid === "function" ? process.geteuid() : 0;
+    const workflow = await writeWorkflowProgram(`send("result", validResult(request.run_id));`);
+
+    await expect(new Runner(workflow, { workflowIdentity: { uid, gid: uid } }).execute(requestPath))
+      .rejects.toThrow("distinct OS user");
+  });
   it("returns blocked when the workflow emits an invalid result", async () => {
     const { requestPath } = await writeRequest();
     const workflow = await writeWorkflowProgram(`send("result", { status: "finished" });`);
@@ -287,7 +295,8 @@ describe("Runner", () => {
     const result = await new Runner(workflow).execute(requestPath);
 
     expect(result).toMatchObject({ status: "blocked", failure: { code: "workflow_protocol_error" } });
-    await expect(readFile(join(artifactDirectory, "events.ndjson"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    // The finalized run still carries its events file, and the rejected event was never appended.
+    expect(await readFile(join(artifactDirectory, "events.ndjson"), "utf8")).toBe("");
   });
 
   it("rejects an invalid request before spawning the workflow", async () => {
@@ -355,6 +364,19 @@ describe("runner CLI", () => {
     const workflow = await writeWorkflowProgram(`send("result", validResult(request.run_id));`);
 
     expect(await runCli(requestPath, workflow)).toBe(0);
+  });
+
+  it("does not inherit runner control variables into the workflow", async () => {
+    const { requestPath } = await writeRequest();
+    const outputDirectory = await makeTemporaryDirectory();
+    const workflow = await writeWorkflowProgram(`
+      const leaked = ["AIDD_RUNNER_ARTIFACT_DIR", "AIDD_RUNNER_WORKFLOW_UID", "AIDD_RUNNER_WORKFLOW_GID",
+        "AIDD_RUNNER_WORKFLOW_COMMAND", "AIDD_RUNNER_WORKFLOW_ARGUMENTS"].some((name) => process.env[name] !== undefined);
+      send("result", { ...validResult(request.run_id), status: leaked ? "blocked" : "succeeded" });
+    `);
+
+    expect(await runCli(requestPath, workflow, { AIDD_RUNNER_ARTIFACT_DIR: outputDirectory })).toBe(0);
+    expect(JSON.parse(await readFile(join(outputDirectory, "result.json"), "utf8"))).toMatchObject({ status: "succeeded" });
   });
 
   it("exits 2 for invalid request input", async () => {
@@ -438,17 +460,22 @@ async function writeWorkflowProgram(program: string): Promise<WorkflowProcess> {
   return { command: process.execPath, arguments: [path] };
 }
 
-async function runCli(requestPath: string, workflow: WorkflowProcess): Promise<number> {
+async function runCli(requestPath: string, workflow: WorkflowProcess, extraEnvironment: NodeJS.ProcessEnv = {}): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(repositoryRoot, "packages/runner/dist/cli.js"), "--request", requestPath], {
       env: {
-        ...process.env,
+        PATH: process.env.PATH ?? "",
         AIDD_RUNNER_WORKFLOW_COMMAND: workflow.command,
         AIDD_RUNNER_WORKFLOW_ARGUMENTS: JSON.stringify(workflow.arguments ?? []),
+        AIDD_RUNNER_BASE_SHA: "a".repeat(40),
+        AIDD_RUNNER_MODEL_ENV: "CLAUDE_CODE_OAUTH_TOKEN",
+        ...extraEnvironment,
       },
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
     });
     child.once("error", reject);
     child.once("close", (code) => resolve(code ?? -1));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(`${JSON.stringify({ schema: "aidd-runner-secrets/v1", model_token: "AIDD_FAKE_SECRET_test" })}\n`);
   });
 }

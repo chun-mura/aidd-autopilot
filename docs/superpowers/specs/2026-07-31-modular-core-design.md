@@ -21,7 +21,7 @@
 ## 対象外
 
 - 自動マージ
-- public リポジトリや非信頼コメント投稿者を対象にする運用
+- 非メンバーコメントを model context として採用する運用
 - GitHub、Docker、Claude Code 以外の adapter の初回実装
 - クラウド runner、並列スケジューリング、学習済み判断モデルの初回実装
 - 既存の aidd / superpowers プラグイン自体の再設計
@@ -58,9 +58,9 @@ controller は workflow の内部順序や Claude Code のコマンドを知ら�
 
 ### Runner
 
-runner は `RunRequest` を検証し、指定された workflow を子プロセスで実行して artifact と `RunResult` を原子的に確定する。workflow 子プロセスには artifact ディレクトリを渡さず、標準入力には検証済み request から `workspace.artifact_dir` を除いた JSON だけを渡す。子の cwd が artifact root 配下にならないようにし、子へ継承する環境変数と起動引数からも artifact root の参照を除く。子は標準出力へ `{"protocol_version":1,"kind":"event"|"result","payload":...}` の JSON Lines を返し、runner 親が envelope と payload の schema / `run_id` を検証して event を追記する。正常終了と唯一の result を確認した後、runner 親だけが manifest と result を一度だけ finalize する。manifest は `manifest.<sha256>.json` として no-clobber 公開し、file と digest を含む `result.json` だけを commit marker とする。競合時は `result.json` の公開を `EEXIST` で失敗させ、既存の manifest/result 組を変更しない。非 JSON、不正 event / result、result 欠落・重複、result 後の出力、非 0 終了、`limits.max_wall_clock_seconds` 超過はいずれも schema-valid な `blocked` result へ収束させる。runner は GitHub Issue のラベル・コメントを変更せず、PR も作成しない。runner は push 済みブランチと PR の title / body を `RunResult` に記録し、controller が PR 作成、完了通知、状態遷移を行う。
+runner は `RunRequest` を検証し、指定された workflow を別 UID の子プロセスで実行して artifact と `RunResult` を原子的に確定する。workflow 子プロセスには artifact ディレクトリを渡さず、標準入力には検証済み request から `workspace.artifact_dir` を除いた JSON だけを渡す。子の cwd が artifact root 配下にならないようにし、子へ継承する環境変数と起動引数からも artifact root の参照を除く。子は標準出力へ `{"protocol_version":1,"kind":"event"|"result","payload":...}` の JSON Lines を返し、runner 親が envelope と payload の schema / `run_id` を検証して event を追記する。正常終了と唯一の result を確認した後、runner 親だけが manifest と result を一度だけ finalize する。manifest は `manifest.<sha256>.json` として no-clobber 公開し、file と digest を含む `result.json` だけを commit marker とする。競合時は `result.json` の公開を `EEXIST` で失敗させ、既存の manifest/result 組を変更しない。非 JSON、不正 event / result、result 欠落・重複、result 後の出力、非 0 終了、`limits.max_wall_clock_seconds` 超過はいずれも schema-valid な `blocked` result へ収束させる。runner は GitHub Issue のラベル・コメントを変更せず、PR も作成しない。workflow は branch と PR の title / body を `RunResult` に記録し、host branch broker が origin/current branch/result branch を照合して exact refspec だけを push した後、controller が PR 作成、完了通知、状態遷移を行う。
 
-artifact root は controller が run ごとに作成する owner-only（mode `0700`）ディレクトリとし、その所有者以外が親ディレクトリを含めて差し替えられないことを実行前提とする。runner 親は `lstat` / `realpath` と device・inode の同一性検査を継続する。workflow を別プロセスに隔離して artifact path と finalize capability を渡さないことで、workflow が同一プロセス内から root を差し替える capability を排除する。
+controller は host artifact root を run ごとに owner-only（mode `0700`）で作成する。Docker には request file だけを read-only bind し、host artifact root は mount しない。コンテナ内の root coordinator は mode `0700` の private tmpfs に finalize し、workflow を UID 1000 で起動する。終了後、Docker adapter は一時領域へ copy した manifest と全 entry の digest を検証し、no-clobber で host 側へ公開する。controller は PR 作成前に host 側 manifest を再検証する。
 
 ### Workflow pack
 
@@ -97,10 +97,10 @@ runner は `RunRequest` 以外の Issue 状態を参照しない。
 
 `RunResult` の status は `succeeded`、`needs_info`、`blocked`、`failed` のいずれかである。結果には次を含める。
 
-- push 済みブランチ、コミット SHA、PR の title / body などの生成物参照
+- broker が照合・push するブランチ、PR の title / body などの生成物参照
 - 構造化された質問または失敗理由
 - フェーズごとの検証結果、レビュー処置、コスト、終了時刻
-- artifact 完全性を確認する content-addressed manifest の file と SHA-256（schema version 1 の初期 result はこの参照を省略可能）
+- artifact 完全性を確認する content-addressed manifest の file と SHA-256（schema上は互換性のため省略可能だが production controller は必須とする）
 
 ### RunEvent
 
@@ -154,7 +154,7 @@ GitHub adapter と launchd adapter は core の初期 adapter として開始し
   controller audit directory を必須とする。main への pull request 必須ルールは GitHub の
   active branch rules から実 private fixture smoke 前に確認し、人間によるマージ判断を維持する。
 - `RunRequest`、`RunResult`、`RunEvent` の schema 違反は安全上の失敗として扱う。
-- runner が外部に書き込める対象は、作業ブランチと artifact に限定する。Issue の状態変更と PR 作成は controller の最小権限 token だけが行う。
+- model が書き込める対象は作業 workspace だけに限定する。artifact は root coordinator、作業 branch の push は host broker、Issue の状態変更と PR 作成は controller がそれぞれ別 credential/capability で行う。
 
 ## テストと移行記録
 
