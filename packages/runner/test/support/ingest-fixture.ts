@@ -1,12 +1,21 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { commitFile, git, makeRepository, temporaryDirectory } from "./git-fixture.js";
+import { dirname, join } from "node:path";
+import { AUTHOR_ENV, commitFile, git, makeRepository, temporaryDirectory } from "./git-fixture.js";
 
 export const FIXTURE_BRANCH = "aidd/issue-7";
 
 export function sha256(bytes: Buffer | string): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+export interface BranchStep {
+  path: string;
+  contents?: string | Buffer;
+  symlink?: string;
+  remove?: boolean;
+  renameTo?: string;
 }
 
 export interface ProducedRun {
@@ -27,6 +36,17 @@ export interface ProduceOptions {
   branchFiles?: Record<string, string | Buffer>;
   /** Symbolic links committed on the branch, as path -> link target. Each one is its own commit. */
   branchSymlinks?: Record<string, string>;
+  /**
+   * Further branch commits, one per step, applied after branchFiles and branchSymlinks. A step writes a
+   * file, replaces a path with a symbolic link (a type change when the path was a file), deletes a path,
+   * or renames it first. A later step can undo an earlier one, which a final-diff check would not see.
+   */
+  branchSteps?: BranchStep[];
+  /**
+   * Adds one commit whose tree holds these top-level entry names exactly as given, bypassing git's own
+   * path checks (`hash-object --literally`). Used to craft `..` and `.git` entries.
+   */
+  rawTreeNames?: string[];
   /** Content committed to main before the branch, so it is history the bundle carries but the branch does not add. */
   baseFiles?: Record<string, string | Buffer>;
   events?: string[];
@@ -55,6 +75,32 @@ export async function produceRun(options: ProduceOptions): Promise<ProducedRun> 
     git(workspace, ["add", path]);
     git(workspace, ["commit", "-q", "-m", `link ${path}`]);
     tip = git(workspace, ["rev-parse", "HEAD"]);
+  }
+  for (const step of options.branchSteps ?? []) {
+    const current = step.renameTo ?? step.path;
+    if (step.renameTo !== undefined) git(workspace, ["mv", "-f", step.path, step.renameTo]);
+    if (step.remove === true) git(workspace, ["rm", "-q", "-f", current]);
+    if (step.symlink !== undefined) {
+      await rm(join(workspace, current), { force: true });
+      await symlink(step.symlink, join(workspace, current));
+      git(workspace, ["add", current]);
+    } else if (step.contents !== undefined) {
+      await mkdir(dirname(join(workspace, current)), { recursive: true });
+      await writeFile(join(workspace, current), step.contents);
+      git(workspace, ["add", current]);
+    }
+    git(workspace, ["commit", "-q", "--allow-empty", "-m", `step ${current}`]);
+    tip = git(workspace, ["rev-parse", "HEAD"]);
+  }
+  if (options.rawTreeNames !== undefined) {
+    const blob = execFileSync("git", ["-C", workspace, "hash-object", "-w", "--stdin"], { input: "raw\n", encoding: "utf8" }).trim();
+    // Git requires tree entries in byte order; an unsorted tree is rejected by fsck for an unrelated reason.
+    const names = [...options.rawTreeNames].sort((first, second) => Buffer.compare(Buffer.from(first), Buffer.from(second)));
+    const entries = names.map((name) => Buffer.concat([Buffer.from(`100644 ${name}\0`), Buffer.from(blob, "hex")]));
+    const tree = execFileSync("git", ["-C", workspace, "hash-object", "-t", "tree", "--literally", "-w", "--stdin"], { input: Buffer.concat(entries), encoding: "utf8" }).trim();
+    const commit = execFileSync("git", ["-C", workspace, "commit-tree", tree, "-p", tip, "-m", "raw tree"], { encoding: "utf8", env: { ...process.env, ...AUTHOR_ENV } }).trim();
+    git(workspace, ["update-ref", `refs/heads/${FIXTURE_BRANCH}`, commit]);
+    tip = commit;
   }
   const inputDirectory = join(root, "output");
   await mkdir(inputDirectory, { recursive: true });
