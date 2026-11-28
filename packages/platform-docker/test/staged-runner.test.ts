@@ -36,6 +36,9 @@ interface FakeBehavior {
   missingRuntime?: boolean;
   teardownLeftover?: boolean;
   seedExitCode?: number;
+  seedStderr?: string;
+  depsExitCode?: number;
+  depsStderr?: string;
   ingestExitCode?: number;
   volumeCreateFails?: boolean;
   holderStartFails?: boolean;
@@ -103,7 +106,12 @@ class FakeDocker implements CommandRunner {
         }
         return result(this.behavior.agentExitCode ?? 0, "");
       }
-      if (stage === "seed" && this.behavior.seedExitCode !== undefined) return result(this.behavior.seedExitCode, "", "seed failed");
+      if (stage === "seed" && this.behavior.seedExitCode !== undefined) {
+        return result(this.behavior.seedExitCode, "", this.behavior.seedStderr ?? "seed failed");
+      }
+      if (stage === "deps" && this.behavior.depsExitCode !== undefined) {
+        return result(this.behavior.depsExitCode, "", this.behavior.depsStderr ?? "deps failed");
+      }
       if (stage === "ingest") {
         if (this.behavior.ingestExitCode !== undefined) return result(this.behavior.ingestExitCode, "", "ingest failed");
         await this.onIngest(invocation);
@@ -504,6 +512,34 @@ describe("StagedDockerRunner failures before and after the agent stage", () => {
     expect(collected.artifacts).toMatchObject({ failure_kind: "retryable_external", total_cost: "0" });
     expect(docker.stageRuns("agent")).toHaveLength(0);
     await expect(stat(join(artifactDirectory, "result.json"))).resolves.toBeDefined();
+  });
+
+  it("keeps the underlying cause and its stderr tail in a retryable pre-agent failure", async () => {
+    const { launcher, requestPath } = await fixture({
+      behavior: { depsExitCode: 1, depsStderr: "npm ERR! 404 Not Found - GET https://registry.example.test/pkg-x" },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as { status: string; artifacts: Record<string, string> };
+
+    expect(collected.artifacts).toMatchObject({ failure_kind: "retryable_external" });
+    expect(collected.artifacts.message).toContain("Dependency stage failed with exit 1");
+    expect(collected.artifacts.message).toContain("npm ERR! 404 Not Found");
+  });
+
+  it.each([
+    ["the seed stage", { seedExitCode: 1, seedStderr: `fetch refused ${GITHUB_SECRET}` }, GITHUB_SECRET],
+    ["the deps stage", { depsExitCode: 1, depsStderr: `install echoed ${MODEL_SECRET}` }, MODEL_SECRET],
+  ])("never puts a credential into the retryable message when %s prints one", async (_, behavior, secret) => {
+    const { launcher, requestPath } = await fixture({ behavior });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as { artifacts: Record<string, string> };
+
+    expect(collected.artifacts.failure_kind).toBe("retryable_external");
+    expect(collected.artifacts.message).toContain("failed");
+    expect(collected.artifacts.message).not.toContain(secret);
+    expect(JSON.stringify(collected)).not.toContain(secret);
   });
 
   it("keeps a permanent failure when the ingest stage fails after the agent has run", async () => {

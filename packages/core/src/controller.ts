@@ -86,7 +86,7 @@ export class Controller {
     }
     const taskLimits = record.task_limits ?? record.request.limits;
     if (record.attempt >= taskLimits.max_attempts) {
-      await this.blockWithNotice(record, "Runner retry limit exhausted");
+      await this.blockWithNotice(record, retryExhaustedMessage(record));
       return;
     }
     if (record.next_attempt_at !== undefined && this.now().getTime() < Date.parse(record.next_attempt_at)) return;
@@ -443,6 +443,12 @@ export class Controller {
     await this.dependencies.store.save(cleaned);
     return cleaned;
   }
+}
+
+/** The last retryable failure's message is the only cause the operator can see once retries stop. */
+function retryExhaustedMessage(record: RunRecord): string {
+  const cause = record.result?.artifacts.message;
+  return cause === undefined || cause.length === 0 ? "Runner retry limit exhausted" : `Runner retry limit exhausted: ${cause}`;
 }
 
 function requiredArtifact(result: RunResult, name: string): string {

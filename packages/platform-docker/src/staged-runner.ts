@@ -310,7 +310,7 @@ export class StagedDockerRunner implements RunnerLauncher {
           failure_code: "runner_infrastructure",
           failure_kind: "retryable_external",
           total_cost: "0",
-          message: "Runner infrastructure failed before the agent stage started",
+          message: `Runner infrastructure failed before the agent stage started: ${this.causeOf(primary)}`,
         });
       }
       throw asPermanent(primary);
@@ -321,6 +321,17 @@ export class StagedDockerRunner implements RunnerLauncher {
     }
     if (result === undefined) throw new PermanentRunnerError(`Run produced no result: ${context.runId}`);
     return result;
+  }
+
+  /**
+   * The underlying failure for the operator, with printable characters only, every credential
+   * replaced, and a fixed length bound. Pre-agent errors can carry a seed or deps stderr tail, which
+   * is the only stage output that reaches here; the agent and publish stages never do.
+   */
+  private causeOf(error: unknown): string {
+    let text = (error instanceof Error ? error.message : "unknown failure").replace(/[^\x20-\x7e]/g, "");
+    for (const secret of this.secrets) text = text.split(secret).join("[redacted]");
+    return text.slice(0, MAX_CAUSE_LENGTH);
   }
 
   private async stages(context: RunContext): Promise<RunResult> {
@@ -838,6 +849,7 @@ function leftoverCount(leftovers: RunLeftovers): number {
 }
 
 const MIB = 1024 * 1024;
+const MAX_CAUSE_LENGTH = 400;
 
 /**
  * Scratch for the ingest stage holds the copied bundle and the repository fetched from it, which
