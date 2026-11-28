@@ -40,6 +40,8 @@ export interface PullRequestPolicySource {
 
 export interface LaunchedRun {
   run_id: string;
+  /** Base commit the run's workspace was prepared from. Recorded in the RunRecord. */
+  base_sha?: string;
 }
 
 export interface RunnerLauncher {

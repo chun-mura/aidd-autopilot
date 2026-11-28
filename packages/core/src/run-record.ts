@@ -33,6 +33,8 @@ export interface RunRecord {
   adapter_versions: Record<string, string>;
   request?: RunRequest;
   execution_ids?: string[];
+  /** Commit the run's workspace was prepared from (host-verified fixed copy). */
+  base_sha?: string;
   started_at?: string;
   task_limits?: RunRequest["limits"];
   consumed_usd?: number;
