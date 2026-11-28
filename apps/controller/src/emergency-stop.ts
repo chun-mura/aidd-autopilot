@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readFile, rename, rm } from "node:fs/promises";
+import { link, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Controller, RunRecord } from "@aidd-autopilot/core";
 
@@ -74,11 +74,17 @@ export async function readEmergencyStop(dataDirectory: string): Promise<Emergenc
 /**
  * Writes the marker atomically (temp file, fsync, rename) with owner-only mode. A marker that
  * already exists is returned unchanged, so a repeated stop keeps the first reason and time.
+ * The id is the caller's: a stop passes its own id on every write, so re-writing its marker is idempotent.
  */
-export async function writeEmergencyStop(dataDirectory: string, reason: string, now: Date): Promise<EmergencyStopMarker> {
+export async function writeEmergencyStop(
+  dataDirectory: string,
+  reason: string,
+  now: Date,
+  id: string = randomUUID(),
+): Promise<EmergencyStopMarker> {
   const existing = await readEmergencyStop(dataDirectory).catch(() => undefined);
   if (existing !== undefined) return existing;
-  const marker: EmergencyStopMarker = { id: randomUUID(), reason, stopped_at: now.toISOString() };
+  const marker: EmergencyStopMarker = { id, reason, stopped_at: now.toISOString() };
   const target = emergencyStopPath(dataDirectory);
   const temporary = `${target}.${randomUUID()}.tmp`;
   const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -88,7 +94,12 @@ export async function writeEmergencyStop(dataDirectory: string, reason: string, 
   } finally {
     await file.close();
   }
-  await rename(temporary, target);
+  try {
+    await rename(temporary, target);
+  } catch (error: unknown) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
   return marker;
 }
 
@@ -134,6 +145,12 @@ export async function stopRuns(
   return failures;
 }
 
+const RESUME_CHANGED = "Resume refused: the emergency stop changed during resume; re-run resume";
+
+function errorCode(error: unknown): unknown {
+  return typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+}
+
 /**
  * Removes the marker only when nothing is left to undo: no unfinished run and no labeled Docker
  * resource. Without a marker there is nothing to resume.
@@ -142,6 +159,8 @@ export async function resumeController(input: {
   dataDirectory: string;
   records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>;
   countLabeledResources: () => Promise<number>;
+  /** Test seam: runs after the last check, right before the marker is removed. */
+  hooks?: { beforeRemoval?: () => Promise<void> };
 }): Promise<boolean> {
   const validated = await readEmergencyStopText(input.dataDirectory);
   if (validated === undefined) return false;
@@ -149,11 +168,35 @@ export async function resumeController(input: {
   if (unfinished.length > 0) throw new Error(`Resume refused: runs not finished: ${unfinished.join(", ")}`);
   const labeled = await input.countLabeledResources();
   if (labeled > 0) throw new Error(`Resume refused: ${labeled} labeled run resource(s) still exist`);
-  // Only the marker that was validated is removed. A stop written meanwhile is a new marker and must survive.
-  if (await readEmergencyStopText(input.dataDirectory) !== validated) {
-    throw new Error("Resume refused: the emergency stop changed during resume; re-run resume");
-  }
-  await clearEmergencyStop(input.dataDirectory);
+  await input.hooks?.beforeRemoval?.();
+  await removeValidatedMarker(input.dataDirectory, validated);
   return true;
+}
+
+/**
+ * Removes the marker only if it still holds the bytes resume validated. The marker is first renamed to a
+ * unique name, so the bytes compared are the bytes removed. A marker that a stop wrote after the check
+ * is linked back (link never replaces a marker a newer stop wrote since), and resume refuses.
+ */
+async function removeValidatedMarker(dataDirectory: string, validated: string): Promise<void> {
+  const target = emergencyStopPath(dataDirectory);
+  const parked = `${target}.resume.${randomUUID()}`;
+  try {
+    await rename(target, parked);
+  } catch (error: unknown) {
+    if (errorCode(error) === "ENOENT") throw new Error(RESUME_CHANGED);
+    throw error;
+  }
+  if (await readFile(parked, "utf8") === validated) {
+    await rm(parked, { force: true });
+    return;
+  }
+  try {
+    await link(parked, target);
+  } catch (error: unknown) {
+    if (errorCode(error) !== "EEXIST") throw error;
+  }
+  await rm(parked, { force: true });
+  throw new Error(RESUME_CHANGED);
 }
 

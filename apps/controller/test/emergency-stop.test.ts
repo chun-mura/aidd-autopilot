@@ -158,6 +158,26 @@ describe("resumeController", () => {
     expect(await readEmergencyStop(directory)).toMatchObject({ reason: "second" });
   });
 
+  it("does not delete a marker that a new stop wrote after resume validated the old one", async () => {
+    const directory = await dataDirectory();
+    await writeEmergencyStop(directory, "first", new Date("2026-11-28T01:00:00.000Z"));
+
+    await expect(resumeController({
+      dataDirectory: directory,
+      records: [record("done")],
+      countLabeledResources: async () => 0,
+      // Between resume's last check and its removal, a stop replaces the marker that resume validated.
+      hooks: {
+        beforeRemoval: async () => {
+          await clearEmergencyStop(directory);
+          await writeEmergencyStop(directory, "second", new Date("2026-11-28T02:00:00.000Z"));
+        },
+      },
+    })).rejects.toThrow("changed during resume");
+    expect(await readEmergencyStop(directory)).toMatchObject({ reason: "second" });
+    expect((await readdir(directory)).filter((name) => name.includes(".resume."))).toEqual([]);
+  });
+
   it("does nothing when no stop is active", async () => {
     const directory = await dataDirectory();
     await resumeController({ dataDirectory: directory, records: [], countLabeledResources: async () => 0 });
