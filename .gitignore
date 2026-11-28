@@ -1,5 +1,8 @@
 .DS_Store
 *.log
+# Vendored plugin sources are pinned by image/vendor/LOCK.json and must match their Git tree exactly.
+# A broad ignore rule would silently drop files from the vendor tree, so nothing under it is ignored.
+!/image/vendor/**
 .worktrees/
 node_modules/
 dist/
