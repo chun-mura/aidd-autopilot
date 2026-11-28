@@ -1,0 +1,191 @@
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Writable } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import type { ControllerConfig } from "../src/config.js";
+import { readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
+import { runCli } from "../src/main.js";
+
+const temporaryDirectories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
+
+function captureStream(): { stream: Writable; text: () => string } {
+  let contents = "";
+  return {
+    stream: new Writable({ write(chunk, _encoding, done) { contents += String(chunk); done(); } }),
+    text: () => contents,
+  };
+}
+
+async function fixture(runs: Array<{ run_id: string; state: string; runner_cleanup_completed: boolean }>) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-emergency-stop-cli-")));
+  temporaryDirectories.push(directory);
+  const config: ControllerConfig = {
+    repositories: ["owner/repo"],
+    controllerGithubToken: "controller-token",
+    runnerGithubToken: "runner-token",
+    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    runnerModelToken: "model-token",
+    runnerModelAuthMode: "oauth",
+    runnerImage: `sha256:${"a".repeat(64)}`,
+    repositoryWorkspaces: { "owner/repo": join(directory, "source") },
+    repositoryModelDataPolicies: {
+      "owner/repo": { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" },
+    },
+    dataDirectory: directory,
+    egress: "allowlist",
+    egressAllowlist: { deps: [], agent: [], publish: [] },
+    proxyImage: `proxy@sha256:${"b".repeat(64)}`,
+    containerRuntime: process.execPath,
+    containerCpus: 2,
+    containerMemory: "1g",
+    containerPidsLimit: 64,
+    workspaceSize: "2g",
+    tmpSize: "512m",
+    outputSize: "768m",
+    maxArtifactBytes: 64 * 1024 * 1024,
+    maxBundleBytes: 512 * 1024 * 1024,
+    maxArtifactFiles: 2000,
+    ingestTimeoutSeconds: 120,
+    limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
+  };
+  const stateDirectory = join(directory, "production", "runs");
+  await mkdir(stateDirectory, { recursive: true });
+  for (const run of runs) {
+    await writeFile(join(stateDirectory, `${run.run_id}.json`), JSON.stringify({
+      ...run,
+      attempt: 0,
+      state_changed_at: "2026-11-28T00:00:00.000Z",
+      workflow: { id: "aidd", version: "1" },
+      runner_image_digest: "sha256:runner",
+      adapter_versions: {},
+    }));
+  }
+  const calls: string[] = [];
+  const controller = {
+    reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
+    retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+    tick: async () => { calls.push("tick"); },
+    stopRun: async (runId: string, reason: string) => { calls.push(`stop:${runId}:${reason}`); },
+  };
+  const compose = () => ({
+    controller: controller as never,
+    pullRequestPolicy: { assertPullRequestRequired: async () => { calls.push("protect"); } },
+    stateDirectory,
+  });
+  return { directory, config, calls, compose };
+}
+
+async function cli(
+  arguments_: string[],
+  f: Awaited<ReturnType<typeof fixture>>,
+  extra: { countLabeledResources?: () => Promise<number> } = {},
+) {
+  const stdout = captureStream();
+  const stderr = captureStream();
+  const exitCode = await runCli(arguments_, {
+    load: async () => f.config,
+    compose: f.compose,
+    stdout: stdout.stream,
+    stderr: stderr.stream,
+    now: () => new Date("2026-11-28T10:00:00Z"),
+    ...extra,
+  });
+  return { exitCode, stdout: stdout.text(), stderr: stderr.text() };
+}
+
+describe("controller stop", () => {
+  it("writes the marker first, then stops every unfinished run with the reason, and never ticks", async () => {
+    const f = await fixture([
+      { run_id: "live", state: "running", runner_cleanup_completed: false },
+      { run_id: "done", state: "succeeded", runner_cleanup_completed: true },
+    ]);
+
+    const result = await cli(["stop", "--reason", "token leak"], f);
+
+    expect(result.exitCode).toBe(0);
+    expect(await readEmergencyStop(f.directory)).toEqual({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
+    expect(f.calls).toEqual(["stop:live:Emergency stop: token leak"]);
+  });
+
+  it("requires a non-empty reason", async () => {
+    const f = await fixture([]);
+    expect((await cli(["stop"], f)).exitCode).toBe(2);
+    expect((await cli(["stop", "--reason", "  "], f)).exitCode).toBe(2);
+    expect(await readEmergencyStop(f.directory)).toBeUndefined();
+  });
+
+  it("is safe to re-run after a crash midway: the marker is kept and the unfinished run is stopped", async () => {
+    const f = await fixture([{ run_id: "live", state: "collecting", runner_cleanup_completed: false }]);
+    await writeEmergencyStop(f.directory, "first attempt", new Date("2026-11-28T09:00:00Z"));
+
+    const result = await cli(["stop", "--reason", "second attempt"], f);
+
+    expect(result.exitCode).toBe(0);
+    expect(await readEmergencyStop(f.directory)).toEqual({ reason: "first attempt", stopped_at: "2026-11-28T09:00:00.000Z" });
+    expect(f.calls).toEqual(["stop:live:Emergency stop: first attempt"]);
+  });
+});
+
+describe("dispatch gate while stopped", () => {
+  for (const command of ["tick", "dry-run"]) {
+    it(`${command} reconciles but refuses dispatch with the reason`, async () => {
+      const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+      await writeEmergencyStop(f.directory, "token leak", new Date("2026-11-28T09:00:00Z"));
+
+      const result = await cli([command], f);
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("emergency stop is active");
+      expect(result.stderr).toContain("token leak");
+      expect(f.calls).toEqual(["reconcile:live"]);
+    });
+  }
+
+  it("status shows the marker on stderr and keeps the JSON run list on stdout", async () => {
+    const f = await fixture([]);
+    await writeEmergencyStop(f.directory, "token leak", new Date("2026-11-28T09:00:00Z"));
+
+    const result = await cli(["status"], f);
+
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual([]);
+    expect(result.stderr).toContain("Emergency stop active");
+  });
+});
+
+describe("controller resume", () => {
+  it("refuses while a labeled Docker resource exists, and keeps the marker", async () => {
+    const f = await fixture([{ run_id: "done", state: "succeeded", runner_cleanup_completed: true }]);
+    await writeEmergencyStop(f.directory, "x", new Date());
+
+    const result = await cli(["resume"], f, { countLabeledResources: async () => 3 });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("3 labeled run resource");
+    expect(await readEmergencyStop(f.directory)).toBeDefined();
+  });
+
+  it("refuses while a run is unfinished", async () => {
+    const f = await fixture([{ run_id: "live", state: "retry_wait", runner_cleanup_completed: true }]);
+    await writeEmergencyStop(f.directory, "x", new Date());
+
+    const result = await cli(["resume"], f, { countLabeledResources: async () => 0 });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("live");
+    expect(await readEmergencyStop(f.directory)).toBeDefined();
+  });
+
+  it("removes the marker once cleanup is complete", async () => {
+    const f = await fixture([{ run_id: "done", state: "blocked", runner_cleanup_completed: true }]);
+    await writeEmergencyStop(f.directory, "x", new Date());
+
+    expect((await cli(["resume"], f, { countLabeledResources: async () => 0 })).exitCode).toBe(0);
+    expect(await readEmergencyStop(f.directory)).toBeUndefined();
+  });
+});

@@ -24,9 +24,11 @@ import {
   PREPARED_BUNDLE_FILE,
   PREPARED_INPUT_DIRECTORY,
   StagedDockerRunner,
+  countLabeledRunResources,
 } from "@aidd-autopilot/platform-docker";
 import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
+import { readEmergencyStop, resumeController, stopRuns, writeEmergencyStop } from "./emergency-stop.js";
 
 const EGRESS_POLICY_DIRECTORY = new URL("../../../config/egress/", import.meta.url);
 const DEFAULT_EGRESS: EgressAllowlist = {
@@ -282,20 +284,41 @@ export interface CliDependencies {
   load?: (path: string) => Promise<ControllerConfig>;
   compose?: (config: ControllerConfig, shadowMode: boolean) => ControllerSystem;
   now?: () => Date;
+  /** Counts labeled Docker resources for resume. Defaults to the configured runtime. */
+  countLabeledResources?: () => Promise<number>;
 }
 
 export async function runCli(arguments_: string[], dependencies: CliDependencies = {}): Promise<number> {
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const command = arguments_[0];
-  if (command !== "tick" && command !== "dry-run" && command !== "status") return usage(stderr);
+  if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return usage(stderr);
+  const reason = command === "stop" ? parseReason(arguments_.slice(1)) : undefined;
+  if (command === "stop" && reason === undefined) return usage(stderr);
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
     if (command === "status") {
+      const stop = await readEmergencyStop(config.dataDirectory);
+      if (stop !== undefined) stderr.write(`Emergency stop active since ${stop.stopped_at}: ${stop.reason}\n`);
       stdout.write(`${JSON.stringify(await readStatuses(system.stateDirectory))}\n`);
+    } else if (command === "stop") {
+      const marker = await writeEmergencyStop(config.dataDirectory, reason!, (dependencies.now ?? (() => new Date()))());
+      // The marker is already in force, so a crash below is finished by re-running stop.
+      const failures = await stopRuns(system.controller, await readStatuses(system.stateDirectory), `Emergency stop: ${marker.reason}`);
+      stdout.write(`${JSON.stringify({ emergency_stop: marker, failed_runs: failures.map((failure) => failure.run_id) })}\n`);
+      for (const failure of failures) stderr.write(`run ${failure.run_id}: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}\n`);
+      if (failures.length > 0) return 1;
+    } else if (command === "resume") {
+      const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime }));
+      const resumed = await resumeController({
+        dataDirectory: config.dataDirectory,
+        records: await readStatuses(system.stateDirectory),
+        countLabeledResources: countLabeled,
+      });
+      stdout.write(`${JSON.stringify({ resumed })}\n`);
     } else {
       const runFailures: string[] = [];
       try {
@@ -327,6 +350,10 @@ async function gatedTick(
 ): Promise<void> {
   // Recovery runs before the gates so terminal cleanup proceeds even while dispatch is refused.
   runFailures.push(...(await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory))).map(describeRunFailure));
+  const stop = await readEmergencyStop(config.dataDirectory);
+  if (stop !== undefined) {
+    throw new Error(`Dispatch refused: an emergency stop is active since ${stop.stopped_at} (${stop.reason}). Run "controller resume" after cleanup.`);
+  }
   assertProductionReleaseConfig(config, now());
   await assertContainerRuntimeAvailable(config.containerRuntime);
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
@@ -517,8 +544,17 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
   }
 }
 
+const COMMANDS = ["tick", "dry-run", "status", "stop", "resume"] as const;
+
+/** Returns the stop reason, or undefined when `--reason <text>` is missing or empty. */
+function parseReason(arguments_: string[]): string | undefined {
+  if (arguments_.length !== 2 || arguments_[0] !== "--reason") return undefined;
+  const reason = arguments_[1]!.trim();
+  return reason.length === 0 ? undefined : reason;
+}
+
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|status|dry-run>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status|stop --reason <text>|resume>\n");
   return 2;
 }
 

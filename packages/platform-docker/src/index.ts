@@ -19,6 +19,7 @@ export {
   RUN_ID_LABEL,
   RUN_STAGES,
   STAGE_LABEL,
+  countLabeledRunResources,
   resourceRunId,
   runDocker,
   runResourceNames,
