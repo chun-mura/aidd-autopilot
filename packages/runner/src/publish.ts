@@ -1,5 +1,4 @@
-import { constants } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
@@ -44,10 +43,11 @@ export interface PublishOptions {
   scratchDirectory?: string;
   timeoutMs?: number;
   /**
-   * Test-only. Accepts an absolute local repository path as the remote. The CLI
-   * never sets it, so production remotes are limited to https://github.com/<owner>/<repo>.git.
+   * Test-only. `allowLocalRemote` accepts an absolute local repository path, and `allowRemote`
+   * accepts one exact URL. The CLI never sets either, so production remotes are limited to
+   * https://github.com/<owner>/<repo>.git.
    */
-  testing?: { allowLocalRemote: true };
+  testing?: { allowLocalRemote?: true; allowRemote?: string };
 }
 
 export interface PublishResult {
@@ -55,7 +55,8 @@ export interface PublishResult {
   tip: string;
 }
 
-const TOKEN_ENVIRONMENT_NAME = "AIDD_PUBLISH_TOKEN";
+/** The only parent variables the push may see. The proxy is how the stage reaches GitHub. */
+const PROXY_ENVIRONMENT_NAMES = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"] as const;
 const PRODUCTION_REMOTE = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\.git$/;
 const EXPIRY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 const TOKEN = /^[\x21-\x7e]{1,4096}$/;
@@ -86,24 +87,12 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
     const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, timeoutMs, "bundle-invalid")).stdout.trim();
     if (tip !== options.expectedTip) throw new PublishError("tip-mismatch", "Bundle tip does not match the expected tip");
 
-    const askpass = join(scratch, "askpass.sh");
-    await writeExecutable(askpass, [
-      "#!/bin/sh",
-      "case \"$1\" in",
-      "  Username*) printf '%s\\n' x-access-token ;;",
-      `  *) printf '%s\\n' "$${TOKEN_ENVIRONMENT_NAME}" ;;`,
-      "esac",
-      "",
-    ].join("\n"));
-
-    // Only the push process sees the token. Credential helpers are cleared so that no
-    // other source of credentials can answer in its place.
+    // Only the push process sees the token, as a header for the remote's origin. No askpass
+    // file is written, so nothing needs an executable mount. Credential helpers are cleared so
+    // that no other source of credentials can answer in its place.
     await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", {
-      GIT_ASKPASS: askpass,
-      [TOKEN_ENVIRONMENT_NAME]: options.credential.token,
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "credential.helper",
-      GIT_CONFIG_VALUE_0: "",
+      ...proxyEnvironment(process.env),
+      ...credentialEnvironment(options.remote, options.credential.token),
     });
     return { branch: options.branch, tip };
   } catch (error: unknown) {
@@ -114,6 +103,7 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
 }
 
 function checkRemote(remote: string, testing: PublishOptions["testing"]): void {
+  if (testing?.allowRemote !== undefined && testing.allowRemote === remote) return;
   if (testing?.allowLocalRemote === true && isAbsolute(remote) && !remote.includes("@")) return;
   if (!isProductionRemote(remote)) {
     throw new PublishError("remote-refused", "Remote must be https://github.com/<owner>/<repo>.git");
@@ -160,12 +150,29 @@ function redact(error: unknown, token: string): unknown {
   return error;
 }
 
-async function writeExecutable(path: string, contents: string): Promise<void> {
-  const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o700);
-  try {
-    await handle.writeFile(contents);
-  } finally {
-    await handle.close();
+function proxyEnvironment(source: NodeJS.ProcessEnv): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const name of PROXY_ENVIRONMENT_NAMES) {
+    const value = source[name];
+    if (value !== undefined) result[name] = value;
   }
-  await chmod(path, 0o700);
+  return result;
+}
+
+/**
+ * Git configuration for one push only. For an HTTPS remote the token is sent as a Basic header
+ * scoped to that remote's origin, so it is never offered to any other host.
+ */
+function credentialEnvironment(remote: string, token: string): Record<string, string> {
+  const entries: Array<[string, string]> = [["credential.helper", ""]];
+  if (remote.startsWith("https://")) {
+    const encoded = Buffer.from(`x-access-token:${token}`).toString("base64");
+    entries.push([`http.${new URL(remote).origin}/.extraHeader`, `Authorization: Basic ${encoded}`]);
+  }
+  const environment: Record<string, string> = { GIT_CONFIG_COUNT: String(entries.length) };
+  entries.forEach(([key, value], index) => {
+    environment[`GIT_CONFIG_KEY_${index}`] = key;
+    environment[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  return environment;
 }
