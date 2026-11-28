@@ -44,3 +44,4 @@ export {
   readStdinEnvelope,
   type EnvelopeOptions,
 } from "./stdin-envelope.js";
+export { seedClaudeConfig } from "./config-seed.js";

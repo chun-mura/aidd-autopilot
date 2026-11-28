@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { access, readFile, realpath } from "node:fs/promises";
 import { constants } from "node:fs";
-import { delimiter, dirname, isAbsolute, parse, relative, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import {
   validateRunEvent,
   validateRunRequest,
@@ -10,6 +10,8 @@ import {
   type RunResult,
 } from "@aidd-autopilot/contracts";
 import { createRunnerArtifactSession } from "./artifact-store.js";
+import { BranchBundleError, createBranchBundle } from "./branch-bundle.js";
+import { BUNDLE_FILE } from "./ingest.js";
 
 const MAXIMUM_PROTOCOL_LINE_BYTES = 1024 * 1024;
 const WORKFLOW_ARGV0 = "aidd-autopilot-workflow";
@@ -41,6 +43,11 @@ export interface RunnerDependencies {
   now?: () => Date;
   artifactDirectory?: string;
   workflowIdentity?: { uid: number; gid: number };
+  /**
+   * Base commit of the prepared workspace. When set, the runner writes a branch bundle of
+   * the workflow's commits into the artifact directory before it finalizes the result.
+   */
+  baseSha?: string;
 }
 
 export class InvalidRunRequestError extends Error {
@@ -91,10 +98,40 @@ export class Runner {
     const finalized = execution.failure === undefined
       ? execution.result
       : this.blockedResult(request.run_id, execution.failure.code);
-    const committed = await artifactSession.finalize(finalized);
+    const bundled = await this.withBranchBundle(request, artifactDirectory, finalized);
+    const committed = await artifactSession.finalize(bundled);
     return execution.failure === undefined
       ? committed.result
       : { ...committed.result, failure: execution.failure };
+  }
+
+  /**
+   * Writes the workflow's commits as a bundle. A succeeded result without a commit cannot be
+   * published, so it is changed to blocked here instead of reaching the host as succeeded.
+   */
+  private async withBranchBundle(request: RunRequest, artifactDirectory: string, result: RunResult): Promise<RunResult> {
+    const baseSha = this.dependencies.baseSha;
+    const workspace = this.workflow.workingDirectory ?? request.workspace.working_dir;
+    if (baseSha === undefined || workspace === undefined) return result;
+    try {
+      await createBranchBundle({
+        workspace,
+        baseSha,
+        branch: request.workspace.branch,
+        outFile: join(artifactDirectory, BUNDLE_FILE),
+      });
+      return result;
+    } catch (error: unknown) {
+      if (result.status !== "succeeded") return result;
+      const failureCode = error instanceof BranchBundleError && error.code === "zero-commits"
+        ? "no_branch_commits"
+        : "branch_bundle_failed";
+      return {
+        ...result,
+        status: "blocked",
+        artifacts: { ...result.artifacts, failure_code: failureCode },
+      };
+    }
   }
 
   private async executeWorkflow(

@@ -1,11 +1,14 @@
-import { ClaudeCodeExecutor } from "./claude-executor.js";
+import { ClaudeCodeExecutor, takeModelCredential } from "./claude-executor.js";
 import { GitWorkspaceVerifier } from "./git-workspace-verifier.js";
 import { runWorkflowProcess } from "./workflow.js";
+
+// Take the model credential before anything else runs; it leaves this process's environment here.
+const modelCredential = takeModelCredential(process.env);
 
 process.exitCode = await runWorkflowProcess(
   process.stdin,
   process.stdout,
   process.stderr,
-  new ClaudeCodeExecutor(),
+  new ClaudeCodeExecutor({ ...(modelCredential === undefined ? {} : { modelCredential }) }),
   new GitWorkspaceVerifier(),
 );
