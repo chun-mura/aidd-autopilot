@@ -39,6 +39,8 @@ export interface RunRecord {
   result?: RunResult;
   pull_request_url?: string;
   runner_cleanup_completed?: boolean;
+  /** Approval in force when this run was dispatched. Retries keep the original approval. */
+  model_data_policy?: ModelDataPolicy;
 }
 
 export interface RunStore {

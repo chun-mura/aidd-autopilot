@@ -274,6 +274,7 @@ describe("shadow execution", () => {
         branch: "aidd/shadow",
         artifact_dir: artifactDirectory,
       }),
+      modelDataPolicy: () => modelDataPolicy(),
       createRunId: () => "run-shadow",
     });
 

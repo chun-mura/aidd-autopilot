@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import type { IssueSource, RunArtifacts, RunnerLauncher, TaskRef } from "./ports.js";
-import type { RunRecord, RunStore, WorkflowRef } from "./run-record.js";
+import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
 
 export interface ControllerDependencies {
@@ -14,6 +14,8 @@ export interface ControllerDependencies {
   adapterVersions: Record<string, string>;
   limits: RunRequest["limits"];
   workspace: (task: TaskRef, runId: string) => RunRequest["workspace"];
+  /** Returns the approval for a repository's model data, or undefined when dispatch must be refused. */
+  modelDataPolicy: (repository: string) => ModelDataPolicy | undefined;
   createRunId?: () => string;
   now?: () => Date;
 }
@@ -32,6 +34,8 @@ export class Controller {
     const task = resumable ?? (await this.dependencies.issue.listQueued())[0];
     if (task === undefined) return;
 
+    const policy = this.dependencies.modelDataPolicy(task.repository);
+    if (policy === undefined) throw new Error(`Dispatch refused: no model data policy for ${task.repository}`);
     const context = await this.dependencies.issue.fetchContext(task);
     if (resumable !== undefined) {
       if (await this.dependencies.issue.questionRoundCount(task) >= 2) {
@@ -44,7 +48,7 @@ export class Controller {
       }
       await this.dependencies.issue.markQueued(task);
     }
-    await this.start(task, context, 0, true);
+    await this.start(task, context, 0, true, policy);
   }
 
   async retry(runId: string): Promise<void> {
@@ -105,7 +109,13 @@ export class Controller {
     await this.launch(record.request.task, starting, requestPath, false);
   }
 
-  private async start(task: TaskRef, context: RunRequest["issue_context"], attempt: number, markRunning: boolean): Promise<void> {
+  private async start(
+    task: TaskRef,
+    context: RunRequest["issue_context"],
+    attempt: number,
+    markRunning: boolean,
+    modelDataPolicy: ModelDataPolicy,
+  ): Promise<void> {
     const runId = this.createRunId();
     const startedAt = this.now().toISOString();
     const request: RunRequest = {
@@ -132,6 +142,7 @@ export class Controller {
       task_limits: this.dependencies.limits,
       consumed_usd: 0,
       runner_cleanup_completed: false,
+      model_data_policy: modelDataPolicy,
     };
     await this.dependencies.store.save(starting);
     await this.launch(task, starting, requestPath, markRunning);
