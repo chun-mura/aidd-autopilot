@@ -1,5 +1,5 @@
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   FakeRunnerLauncher,
   needsInfoResult,
@@ -183,6 +183,17 @@ describe("Controller", () => {
     await new Controller(ports).tick();
 
     expect(ports.store.records.get("run-1")?.model_data_policy).toEqual(policy);
+  });
+
+  it("pins the runner and proxy image digests in the run record at dispatch", async () => {
+    const ports = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      proxyImageDigest: "sha256:proxy",
+    };
+
+    await new Controller(ports).tick();
+
+    expect(ports.store.records.get("run-1")).toMatchObject({ runner_image_digest: "sha256:runner", proxy_image_digest: "sha256:proxy" });
   });
 
   it("refuses to dispatch a repository without an approved model data policy", async () => {
@@ -737,5 +748,103 @@ describe("Controller", () => {
     expect(ports.runner.collectedRuns).toHaveLength(1);
     expect(ports.issue.calls.filter((call) => call === "markDone")).toHaveLength(2);
     expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
+  });
+});
+
+describe("Controller emergency stop", () => {
+  it("cleans up an in-flight run, blocks it with the reason, and never publishes", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const collect = ports.runner.collect.bind(ports.runner);
+    ports.runner.collect = async (run) => {
+      await held;
+      return collect(run);
+    };
+    const controller = new Controller(ports);
+
+    const ticking = controller.tick();
+    await vi.waitFor(() => expect(ports.store.records.get("run-1")?.state).toBe("collecting"));
+    await controller.stopRun("run-1", "Emergency stop: test");
+    release();
+    await ticking;
+
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+    expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: "Emergency stop: test", idempotencyKey: "run-1" })]);
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.calls).not.toContain("publishPullRequest");
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+  });
+
+  it("reports only the stop reason when the in-flight collect fails because the stop removed its containers", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    ports.runner.collect = async () => {
+      await held;
+      throw new Error("Runner container vanished during the agent stage");
+    };
+    const controller = new Controller(ports);
+    const ticking = controller.tick().catch(() => undefined);
+    await vi.waitFor(() => expect(ports.store.records.get("run-1")?.state).toBe("collecting"));
+
+    await controller.stopRun("run-1", "Emergency stop: race");
+    release();
+    await ticking;
+
+    expect(ports.issue.blocked.map((entry) => entry.message)).toEqual(["Emergency stop: race"]);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+  });
+
+  it("blocks a run waiting for retry without launching it again", async () => {
+    const ports = makePorts(retryableModelFailure("model overloaded"));
+    await new Controller(ports).tick();
+    expect(ports.store.records.get("run-1")?.state).toBe("retry_wait");
+    const launchesBefore = ports.runner.launches;
+
+    await new Controller(ports).stopRun("run-1", "Emergency stop: retry");
+
+    expect(ports.runner.launches).toBe(launchesBefore);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+    expect(ports.issue.blocked.at(-1)?.message).toBe("Emergency stop: retry");
+  });
+
+  it("keeps the run non-terminal when cleanup fails, and a repeated stop finishes it", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { cleanupFailures: 1 },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const collect = ports.runner.collect.bind(ports.runner);
+    ports.runner.collect = async (run) => {
+      await held;
+      return collect(run);
+    };
+    const controller = new Controller(ports);
+    const ticking = controller.tick().catch(() => undefined);
+    await vi.waitFor(() => expect(ports.store.records.get("run-1")?.state).toBe("collecting"));
+
+    await expect(controller.stopRun("run-1", "Emergency stop: flaky")).rejects.toThrow("Runner cleanup failed");
+    expect(ports.store.records.get("run-1")?.state).toBe("collecting");
+    expect(ports.issue.blocked).toEqual([]);
+
+    await controller.stopRun("run-1", "Emergency stop: flaky");
+    release();
+    await ticking;
+
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+    expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: "Emergency stop: flaky" })]);
+    expect(ports.issue.pullRequests).toEqual([]);
+  });
+
+  it("leaves a run that already finished unchanged", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    await new Controller(ports).tick();
+    const before = ports.store.records.get("run-1");
+
+    await new Controller(ports).stopRun("run-1", "Emergency stop: late");
+
+    expect(ports.store.records.get("run-1")).toEqual(before);
+    expect(ports.issue.blocked).toEqual([]);
   });
 });

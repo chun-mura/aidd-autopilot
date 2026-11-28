@@ -25,6 +25,8 @@ export default defineWorkspace([
     test: {
       name: "docker",
       include: ["tests/docker/**/*.test.ts"],
+      // Files share one Docker daemon. The drill files count every labeled resource, so they must not overlap.
+      fileParallelism: false,
       testTimeout: 120_000,
       hookTimeout: 600_000,
     },

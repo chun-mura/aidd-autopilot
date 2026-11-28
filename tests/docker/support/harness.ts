@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { expect } from "vitest";
 import {
   RUN_ID_LABEL,
   runDocker,
@@ -45,6 +44,7 @@ export function docker(arguments_: readonly string[], input?: string): Promise<C
 /** Runs docker and fails the test with stderr when the exit code is not zero. */
 export async function dockerOk(arguments_: readonly string[], input?: string): Promise<string> {
   const result = await docker(arguments_, input);
+  const { expect } = await import("vitest");
   expect(result.exitCode, `docker ${arguments_.join(" ")}\n${result.stderr}`).toBe(0);
   return result.stdout.trim();
 }
@@ -124,5 +124,6 @@ export async function probe(
 /** Removes everything labeled with the run id and asserts that nothing is left. */
 export async function expectNothingLeft(runId: string): Promise<void> {
   const left = await teardownRun(runId, dockerOptions());
+  const { expect } = await import("vitest");
   expect(left).toEqual(ZERO);
 }

@@ -152,6 +152,11 @@ export interface StagedRunnerOptions {
    * URL, such as an HTTPS host the test allowlists, so the real proxy path is exercised.
    */
   testing?: { localPublishRemote: string } | { publishRemote: string };
+  /**
+   * Asked before every stage container starts, so a stop that lands mid-run prevents the next stage,
+   * and in particular the publish stage. A true answer ends the run with EmergencyStopError.
+   */
+  emergencyStopRequested?: (stage: RunStage) => Promise<boolean>;
 }
 
 export interface StageLimits {
@@ -203,6 +208,17 @@ export class RunnerVanishedError extends PermanentRunnerError {
   constructor(stage: string) {
     super(`Runner container vanished during the ${stage} stage`);
     this.name = "RunnerVanishedError";
+  }
+}
+
+/**
+ * A stop was in force before a stage could start. The run is not published. It is permanent so it is
+ * never retried as an infrastructure failure, and the controller ends it with the stop's reason.
+ */
+export class EmergencyStopError extends PermanentRunnerError {
+  constructor(stage: string) {
+    super(`Emergency stop is in force; the ${stage} stage did not start`);
+    this.name = "EmergencyStopError";
   }
 }
 
@@ -621,6 +637,7 @@ export class StagedDockerRunner implements RunnerLauncher {
     context: RunContext,
     spec: StageSpec,
   ): Promise<{ exitCode: number; timedOut: boolean; stderrTail: string; outcome: string }> {
+    if (await this.options.emergencyStopRequested?.(spec.stage) === true) throw new EmergencyStopError(spec.stage);
     const name = context.names.stageContainer(spec.stage);
     const memory = this.options.limits.memory;
     const argv = [
@@ -847,7 +864,9 @@ export class StagedDockerRunner implements RunnerLauncher {
  */
 function isRetryableBeforeAgent(context: RunContext, error: unknown): boolean {
   if (context.agentStarted) return false;
-  return !(error instanceof RuntimeUnavailableError) && !(error instanceof RunnerVanishedError);
+  return !(error instanceof RuntimeUnavailableError)
+    && !(error instanceof RunnerVanishedError)
+    && !(error instanceof EmergencyStopError);
 }
 
 /** Keeps the parent process from ever returning a non-permanent error for a stage that failed. */

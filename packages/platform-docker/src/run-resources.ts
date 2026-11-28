@@ -99,6 +99,26 @@ export function runDocker(options: DockerOptions, arguments_: readonly string[],
   });
 }
 
+/**
+ * Removes only the containers of one run, forcibly, and leaves volumes and networks for the run's own
+ * teardown. Used by an emergency stop that cannot take the tick lock: it ends the in-flight stages now,
+ * and the process that owns the run finalizes it. Idempotent: a run with no containers is a no-op.
+ */
+export async function removeRunContainers(runId: string, options: DockerOptions = {}): Promise<void> {
+  if (!RUN_ID_PATTERN.test(runId)) throw new Error("Invalid run id");
+  const containers = await listIds(options, ["ps", "-aq", "--filter", `label=${RUN_ID_LABEL}=${runId}`], "containers");
+  if (containers.length > 0) await runDocker(options, ["rm", "-f", ...containers]);
+}
+
+/** Counts containers, volumes and networks that carry any run-id label. Resume is refused while this is not zero. */
+export async function countLabeledRunResources(options: DockerOptions = {}): Promise<number> {
+  const filter = `label=${RUN_ID_LABEL}`;
+  const containers = await listIds(options, ["ps", "-aq", "--filter", filter], "containers");
+  const volumes = await listIds(options, ["volume", "ls", "-q", "--filter", filter], "volumes");
+  const networks = await listIds(options, ["network", "ls", "-q", "--filter", filter], "networks");
+  return containers.length + volumes.length + networks.length;
+}
+
 async function listIds(options: DockerOptions, arguments_: readonly string[], kind: string): Promise<string[]> {
   const result = await runDocker(options, arguments_);
   // A failed listing must not read as "nothing left": that would let a

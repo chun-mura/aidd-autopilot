@@ -119,6 +119,39 @@ run の label が付いたものを全部削除して、残数が 0 であるこ
 - 1回実行: `bin/aidd-autopilot controller tick`
 - 状況確認: `bin/aidd-autopilot controller status`
 - 外部更新を抑止する shadow 実行: `bin/aidd-autopilot controller dry-run`
+- 緊急停止: `bin/aidd-autopilot controller stop --reason "<理由>"`
+  - 最初に `data_directory/emergency-stop.json` (owner-only, 一意な `id` つき) を書く。既にあれば書き換えず、最初の理由と時刻を残す。以後 `tick` と `dry-run` は新規 dispatch を拒否する
+  - tick lock は待たない。tick が lock を持っていれば、未完了 run の stage container を `docker rm -f` で消す (label で絞る。冪等で lock を取らない)。消された stage は失敗し、その run を持つ tick 側が cleanup のうえ `aidd:blocked` にする
+  - 途中の stage は、起動前に停止 marker を確かめる。停止中なら次の stage (publish を含む) を起動せず、run は publish せずに終わる
+  - tick が lock を離した後、stop は lock を取り、残りの未完了 run を自分で cleanup して理由つきで blocked にする。lock を取った時点で marker を読み直して出力する (`marker_read_under_lock`)
+  - 最大30秒 (`lock` の待ち時間) 待っても lock を取れなければ、終了コード1で未完了 run を `pending_runs` に出す。marker は残るので、その後の dispatch も止まる
+  - 出力 JSON: `runs` (停止対象の state、`branch`、`pull_request_url`)、`pending_runs`、`container_removal_errors`
+  - 停止が publish の後に始まった場合、branch (`aidd/...-<run_id>`) が remote に残ることがある。runbook では `runs[].branch` を確かめ、残っていれば削除し、`pull_request_url` があればその PR を閉じる
+  - 同じ理由での再実行は安全。marker は残し、未完了 run だけを止める
+  - 停止中は `tick` と `dry-run` が新規 dispatch を拒否する。reconcile と cleanup は動く。launchd は止めない
+  - `status` は停止中であることを stderr に出す
+- 停止の解除: `bin/aidd-autopilot controller resume`。未完了の run と labeled Docker resource が残っている間は拒否する。tick lock を取り、検査したあとも同じ marker (`id`) であることを確かめてから削除する。検査の途中で別の停止が書かれた場合は拒否する
+- 停止と解除は tick lock を取る。停止は待ち時間を超えると pending を報告して終わる (上記)。解除は tick lock を最大30秒待ち、取れなければ失敗する
+- image の検証: `bin/aidd-autopilot controller verify-images`
+  - `runner_image` と `proxy_image` が、ローカルに存在し、固定した digest と一致するかを確かめる。
+    digest 形式の `sha256:<image ID>` は image ID と一致すること、`name@sha256:<digest>` は
+    ローカルの repository digest に含まれること (ローカルでビルドしただけの image は後者では通らない)。
+    比較は repository 名の正規化の後で行う。tag 付きの `name:tag@sha256:<digest>` は tag を捨てて比べ、
+    `docker.io/` と `index.docker.io/` の接頭辞、Docker Hub の名前空間なし (`busybox`) の `library/` を補って比べる。
+    registry が違う、または repository 名が違う参照は一致しない
+  - 不一致・不在は非0終了。出力は image ごとの判定 JSON
+  - dispatch (`tick` / `dry-run`) も同じ検査を、container を起動する前に行う。不一致なら拒否する
+  - rollback: 設定の `runner_image` / `proxy_image` を、以前に固定した digest に戻し、`verify-images` が通ることを確かめる。
+    設定を戻すだけで、コードは戻さない
+- 保持期間: `bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]`
+  - 終了済み (`succeeded` / `needs_info` / `blocked` / `failed`) で、最後の状態変更が日数より古い run について、
+    全 execution (retry を含む) の artifact と workspace の directory を削除し、最後に RunRecord を削除する。
+    途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
+  - 未完了の run、pending notice のある run、停止 marker、読めない RunRecord は残す
+  - 件数を JSON で出す。`--dry-run` は削除せず候補を出す。2回目の実行は何も削除しない
+- 認証情報の失効 (drill): モデル token を回転しても、起動済みの run は止まらない (token は起動時に
+  1回だけ渡されるため)。進行中の run を遮断するには `controller stop` を使う。runner token の期限が
+  publish 時点で切れていれば、その run は push せず blocked になり、別の credential には切り替えない
 
 shadow 実行は request、event、予測 result を owner-only artifact directory に残すが、ラベル変更、
 branch push、PR 作成は行わない。本番実行経路は `controller tick` のみであり、移行時の比較経路は
@@ -128,12 +161,22 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 ## テスト
 
 - 通常の試験 (モック、実 git、ローカル): `npm test`、`npm run typecheck`、`npm run test:e2e`
+- 運用試験 (controller の停止・解除・image 検査・データ監査): `tests/docker/ops-stop.test.ts`、
+  `tests/docker/ops-revoke.test.ts`、`tests/docker/ops-verify-images.test.ts`。
+  実行の記録は `docs/verification/2026-11-28-assurance-operations-drill.md`
 - 実 Docker の境界試験: `npm run test:docker` (`AIDD_DOCKER_TESTS=1` を立てて実行する)。
   先に `scripts/build-image.sh` で runner / proxy image をビルドしておく。
   試験は架空の秘密 (`AIDD_FAKE_SECRET_<乱数>`) と架空のリポジトリだけを使い、実モデルは呼ばない
   (claude は `tests/docker/fixtures/fake-claude` の偽の実行ファイルに差し替える)。
   試験は全部が label の付いたオブジェクトを作り、`afterAll` で残数 0 を確かめる。
+  緊急停止の試験は `tests/docker/ops-stop.test.ts` (同一プロセス) と `tests/docker/ops-stop-two-process.test.ts` (tick を持つ別プロセスを止める)、認証情報失効の試験は `tests/docker/ops-revoke.test.ts`。
   試験の内容と主張 ID の対応、実行の記録は `docs/verification/2026-11-28-assurance-boundary-docker.md` に残す。
+- `npm run test:docker` は `--no-file-parallelism` で実行し、試験ファイルを1つずつ直列に走らせる。
+  各 run は Docker の既定 address pool から /24 の network を1つずつ使うため、並列に走らせると
+  pool が枯渇し、`all predefined address pools have been fully subnetted` で失敗する
+  (2026-11-28 の記録。vitest 2 では workspace の `fileParallelism: false` は効かない)。
+  ホストには、空いている pool を十分に残すこと。Docker の `default-address-pools` を広げるか、
+  他の project の network を整理して、同時に使う network 数の余裕を確保する。
 
 ## 設定項目 (config.json)
 

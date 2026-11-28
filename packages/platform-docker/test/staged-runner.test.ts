@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { isPermanentFailure } from "@aidd-autopilot/core";
 import {
+  EmergencyStopError,
   RunnerVanishedError,
   RuntimeUnavailableError,
   StagedDockerRunner,
@@ -172,7 +173,7 @@ async function writeIngestReject(directory: string): Promise<void> {
   })}\n`);
 }
 
-async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"] } = {}) {
+async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
   temporaryDirectories.push(root);
   const artifactRoot = join(root, "artifacts");
@@ -238,6 +239,7 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     now: () => new Date("2026-11-28T00:00:00.000Z"),
     ...(options.shadowMode === true ? { shadowMode: true } : {}),
     ...(options.testing === undefined ? {} : { testing: options.testing }),
+    ...(options.emergencyStopRequested === undefined ? {} : { emergencyStopRequested: options.emergencyStopRequested }),
   };
   const launcher = new StagedDockerRunner(options_);
   return { launcher, docker, requestPath, artifactDirectory, prepared, request, root };
@@ -437,6 +439,23 @@ describe("StagedDockerRunner", () => {
     const collected = await launcher.collect(run);
 
     expect(collected).toMatchObject({ status: "succeeded" });
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it("starts no stage after a stop is in force, and the run ends as an emergency stop with nothing published", async () => {
+    const requested: string[] = [];
+    const { launcher, docker, requestPath } = await fixture({
+      emergencyStopRequested: async (stage) => {
+        requested.push(stage);
+        return stage === "publish";
+      },
+    });
+
+    const run = await launcher.launch(requestPath);
+    await expect(launcher.collect(run)).rejects.toBeInstanceOf(EmergencyStopError);
+
+    expect(requested).toContain("publish");
+    expect(docker.stageRuns("ingest")).toHaveLength(1);
     expect(docker.stageRuns("publish")).toEqual([]);
   });
 
