@@ -170,7 +170,14 @@ export class GitHubIssueSource implements IssueSource {
         });
         for (const issue of issues) {
           if (issue.pull_request !== undefined) continue;
-          const size = sizeOverride(issue.labels);
+          const task: TaskRef = { provider: "github", repository, issue_number: issue.number, display_name: issue.title };
+          const sizes = sizeLabels(issue.labels);
+          if (sizes.length > 1) {
+            // One Issue with bad labels must not stop the listing for every other Issue.
+            await this.flagConflictingSize(task);
+            continue;
+          }
+          const size = sizes[0];
           queued.push({
             provider: "github",
             repository,
@@ -183,6 +190,23 @@ export class GitHubIssueSource implements IssueSource {
       }
     }
     return queued;
+  }
+
+  /**
+   * Moves an Issue with conflicting size labels to blocked, so it is not listed again. The notice is
+   * best effort: if GitHub refuses it, the Issue is still excluded from this listing and the next
+   * tick tries again.
+   */
+  private async flagConflictingSize(task: TaskRef): Promise<void> {
+    try {
+      await this.markBlocked(
+        task,
+        "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.",
+        `size-conflict:${task.repository}:${task.issue_number}`,
+      );
+    } catch {
+      // Intentionally silent: the listing continues for the other Issues.
+    }
   }
 
   async fetchContext(task: TaskRef): Promise<IssueContext> {
@@ -366,13 +390,12 @@ function isTrustedAssociation(association: string | undefined): boolean {
   return association === "OWNER" || association === "MEMBER" || association === "COLLABORATOR";
 }
 
-function sizeOverride(labels: GitHubIssue["labels"]): "S" | "M" | "L" | undefined {
-  const sizes = [...new Set(labels.flatMap((label) => {
+/** Distinct size labels, case-insensitively. More than one means the Issue is in conflict. */
+function sizeLabels(labels: GitHubIssue["labels"]): Array<"S" | "M" | "L"> {
+  return [...new Set(labels.flatMap((label) => {
     const match = /^aidd:size-([sml])$/i.exec(labelName(label) ?? "");
     return match?.[1] === undefined ? [] : [match[1].toUpperCase() as "S" | "M" | "L"];
   }))];
-  if (sizes.length > 1) throw new Error("Issue has conflicting size labels");
-  return sizes[0];
 }
 
 function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "done"): string {

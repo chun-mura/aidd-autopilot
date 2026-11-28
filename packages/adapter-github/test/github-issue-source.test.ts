@@ -114,7 +114,32 @@ describe("GitHubIssueSource", () => {
     http.issues = [{ ...issue(43, "Conflicting task"), labels: [
       { name: "aidd:run" }, { name: "aidd:size-S" }, { name: "aidd:size-L" },
     ] }];
-    await expect(adapter.listQueued()).rejects.toThrow("conflicting size labels");
+    await expect(adapter.listQueued()).resolves.toEqual([]);
+  });
+
+  it("excludes only the Issue with conflicting size labels, flags it blocked, and keeps listing the others", async () => {
+    const http = new FakeGitHubTransport();
+    http.issues = [
+      { ...issue(43, "Conflicting task"), labels: [{ name: "aidd:run" }, { name: "aidd:size-S" }, { name: "aidd:size-L" }] },
+      issue(44, "Clean task"),
+    ];
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await expect(adapter.listQueued()).resolves.toEqual([expect.objectContaining({ issue_number: 44 })]);
+    expect(http.commentBodies.some((body) => body.includes("conflicting size labels"))).toBe(true);
+    expect(http.replacedLabels.some((labels) => labels.includes("aidd:blocked"))).toBe(true);
+  });
+
+  it("still lists the other Issues when the notice for a conflicting Issue cannot be posted", async () => {
+    const http = new FakeGitHubTransport();
+    http.commentFailures = 1;
+    http.issues = [
+      { ...issue(43, "Conflicting task"), labels: [{ name: "aidd:run" }, { name: "aidd:size-S" }, { name: "aidd:size-L" }] },
+      issue(44, "Clean task"),
+    ];
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await expect(adapter.listQueued()).resolves.toEqual([expect.objectContaining({ issue_number: 44 })]);
   });
 
   it("lists needs-info Issues only when the latest comment is a trusted human reply", async () => {
@@ -379,6 +404,7 @@ class FakeGitHubTransport implements GitHubTransport {
   readonly createdPullRequestBodies: string[] = [];
   createPullRequestCalls = 0;
   patchFailures = 0;
+  commentFailures = 0;
   issues: Array<ReturnType<typeof issue> & { pull_request?: { url: string } }> = [];
   issuePages?: Array<Array<ReturnType<typeof issue> & { pull_request?: { url: string } }>>;
   issue = issue(42, "Queued task");
@@ -418,6 +444,10 @@ class FakeGitHubTransport implements GitHubTransport {
     if (request.method === "POST" && request.path.endsWith("/comments")) {
       const body = request.parameters.body;
       if (typeof body !== "string") throw new Error("Expected comment body");
+      if (this.commentFailures > 0) {
+        this.commentFailures -= 1;
+        throw new Error("comment post failed");
+      }
       this.commentBodies.push(body);
       this.comments.push({ user: { login: "aidd-autopilot" }, body });
       return { html_url: `https://github.test/comment/${this.commentBodies.length}` } as T;
