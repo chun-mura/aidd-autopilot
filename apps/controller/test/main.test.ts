@@ -384,7 +384,104 @@ describe("production command gate", () => {
     expect(stderr.text()).toContain(gateFailure);
   });
 
+  it("refuses dispatch when the runner token cannot outlive one run plus the margin", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-token-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), runnerGithubTokenExpiresAt: "2026-11-28T10:30:00Z" };
+
+    const result = await runGate("tick", config, { now: new Date("2026-11-28T10:00:00Z") });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("runner_github_token_expires_at");
+  });
+
+  it("refuses dispatch for a repository without an approved model data policy", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-policy-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), repositoryModelDataPolicies: {} };
+
+    const result = await runGate("tick", config);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("model_data_policy");
+  });
+
+  it("refuses dispatch when the container runtime is no longer executable", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-runtime-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), containerRuntime: join(directory, "removed-docker") };
+
+    const result = await runGate("tick", config);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("container_runtime is missing or not executable");
+  });
+
+  it("dry-run passes the same release gates as tick", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-dry-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), egress: "open" as const };
+
+    const result = await runGate("dry-run", config);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("allowlist");
+  });
+
+  it("dry-run takes the same tick lock before launching anything", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-dry-lock-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const held = withTickLock(directory, async () => { await blocked; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+      const result = await runGate("dry-run", config);
+
+      expect(result.calls).toEqual([]);
+    } finally {
+      unblock?.();
+      await held;
+    }
+  });
+
 });
+
+async function runGate(
+  command: "tick" | "dry-run",
+  config: ControllerConfig,
+  options: { now?: Date } = {},
+): Promise<{ exitCode: number; calls: string[]; stderr: string }> {
+  const stateDirectory = join(config.dataDirectory, command === "dry-run" ? "shadow" : "production", "runs");
+  await mkdir(stateDirectory, { recursive: true });
+  const calls: string[] = [];
+  const stderr = captureStream();
+  const exitCode = await runCli([command], {
+    load: async () => config,
+    compose: () => ({
+      controller: {
+        reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
+        retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+        tick: async () => { calls.push("tick"); },
+      } as never,
+      pullRequestPolicy: {
+        assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
+      },
+      stateDirectory,
+    }),
+    stderr: stderr.stream,
+    stdout: captureStream().stream,
+    now: () => options.now ?? new Date("2026-11-28T10:00:00Z"),
+  });
+  return { exitCode, calls, stderr: stderr.text() };
+}
 
 describe("scheduled tick locking", () => {
   it("runs only one controller tick when launchd invocations overlap", async () => {
