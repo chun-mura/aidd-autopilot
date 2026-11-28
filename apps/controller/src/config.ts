@@ -31,6 +31,7 @@ export interface ControllerConfig {
   tmpSize: string;
   outputSize: string;
   maxArtifactBytes: number;
+  maxBundleBytes: number;
   maxArtifactFiles: number;
   ingestTimeoutSeconds: number;
   limits: {
@@ -65,6 +66,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "tmp_size",
   "output_size",
   "max_artifact_bytes",
+  "max_bundle_bytes",
   "max_artifact_files",
   "ingest_timeout_seconds",
   "egress",
@@ -147,8 +149,9 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     containerPidsLimit: optionalPositiveInteger(value.container_pids_limit, 512, "container_pids_limit"),
     workspaceSize: dockerSize(value.workspace_size, "2g", "workspace_size"),
     tmpSize: dockerSize(value.tmp_size, "512m", "tmp_size"),
-    outputSize: dockerSize(value.output_size, "256m", "output_size"),
+    outputSize: dockerSize(value.output_size, "768m", "output_size"),
     maxArtifactBytes: optionalPositiveInteger(value.max_artifact_bytes, 64 * 1024 * 1024, "max_artifact_bytes"),
+    maxBundleBytes: optionalPositiveInteger(value.max_bundle_bytes, 512 * 1024 * 1024, "max_bundle_bytes"),
     maxArtifactFiles: optionalPositiveInteger(value.max_artifact_files, 2000, "max_artifact_files"),
     ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
     limits: {

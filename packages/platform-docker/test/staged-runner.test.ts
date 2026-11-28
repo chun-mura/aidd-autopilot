@@ -12,6 +12,7 @@ import {
   type CommandInvocation,
   type CommandResult,
   type CommandRunner,
+  type StagedRunnerLimits,
   type StagedRunnerOptions,
 } from "../src/index.js";
 
@@ -34,6 +35,11 @@ interface FakeBehavior {
   omitBundle?: boolean;
   missingRuntime?: boolean;
   teardownLeftover?: boolean;
+  seedExitCode?: number;
+  ingestExitCode?: number;
+  volumeCreateFails?: boolean;
+  holderStartFails?: boolean;
+  proxyStartFails?: boolean;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -53,6 +59,13 @@ class FakeDocker implements CommandRunner {
     const args = invocation.arguments;
     if (args[0] === "network" && args[1] === "inspect") return result(1, "", "No such network");
     if (args[0] === "network" && args[1] === "ls") return result(0, "");
+    if (args[0] === "volume" && args[1] === "create" && this.behavior.volumeCreateFails === true) return result(1, "", "volume create failed");
+    if (args[0] === "run" && this.behavior.holderStartFails === true && args.some((argument) => argument.endsWith("-holder"))) {
+      return result(1, "", "holder start failed");
+    }
+    if (args[0] === "run" && this.behavior.proxyStartFails === true && args.some((argument) => argument.endsWith("-proxy"))) {
+      return result(1, "", "proxy start failed");
+    }
     if (args[0] === "volume" && args[1] === "ls") return result(0, "");
     if (args[0] === "ps") {
       return result(0, this.behavior.teardownLeftover === true && this.invocations.length > 0 ? "leftover-1\n" : "");
@@ -88,7 +101,9 @@ class FakeDocker implements CommandRunner {
         }
         return result(this.behavior.agentExitCode ?? 0, "");
       }
+      if (stage === "seed" && this.behavior.seedExitCode !== undefined) return result(this.behavior.seedExitCode, "", "seed failed");
       if (stage === "ingest") {
+        if (this.behavior.ingestExitCode !== undefined) return result(this.behavior.ingestExitCode, "", "ingest failed");
         await this.onIngest(invocation);
         return result(this.behavior.ingestVerdict === "reject" ? 1 : 0, "");
       }
@@ -146,7 +161,7 @@ async function writeIngestReject(directory: string): Promise<void> {
   })}\n`);
 }
 
-async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string } = {}) {
+async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits> } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
   temporaryDirectories.push(root);
   const artifactRoot = join(root, "artifacts");
@@ -198,9 +213,10 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     artifactRoot,
     egress: { deps: ["registry.npmjs.org"], agent: ["api.anthropic.com"], publish: ["github.com"] },
     limits: {
-      cpus: 2, memory: "4g", pidsLimit: 512, workspaceSize: "2g", tmpSize: "512m", outputSize: "256m",
-      maxArtifactBytes: 64 * 1024 * 1024, maxArtifactFiles: 2000, ingestTimeoutSeconds: 120,
+      cpus: 2, memory: "4g", pidsLimit: 512, workspaceSize: "2g", tmpSize: "512m", outputSize: "768m",
+      maxArtifactBytes: 64 * 1024 * 1024, maxBundleBytes: 512 * 1024 * 1024, maxArtifactFiles: 2000, ingestTimeoutSeconds: 120,
       graceSeconds: options.graceSeconds ?? 0,
+      ...options.limits,
     },
     modelToken: MODEL_SECRET,
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
@@ -446,5 +462,60 @@ describe("StagedDockerRunner", () => {
 
     expect(isPermanentFailure(error)).toBe(true);
     expect((error as Error).message).toContain("not recoverable");
+  });
+});
+
+describe("StagedDockerRunner bundle and volume sizing", () => {
+  it("passes the bundle size cap to the ingest stage, separately from the per-file cap", async () => {
+    const { launcher, docker, requestPath } = await fixture({ limits: { maxBundleBytes: 300 * 1024 * 1024 } });
+
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    const ingest = docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingest).toEqual(expect.arrayContaining(["--max-bundle-bytes", String(300 * 1024 * 1024)]));
+    expect(ingest).toEqual(expect.arrayContaining(["--max-file-bytes", String(64 * 1024 * 1024)]));
+  });
+
+  it("refuses an output volume that cannot hold the bundle cap plus the artifact cap", async () => {
+    await expect(fixture({ limits: { outputSize: "256m", maxBundleBytes: 512 * 1024 * 1024 } }))
+      .rejects.toThrow("output_size");
+  });
+});
+
+describe("StagedDockerRunner failures before and after the agent stage", () => {
+  it.each([
+    ["the run volume cannot be created", { volumeCreateFails: true }],
+    ["a run holder cannot start", { holderStartFails: true }],
+    ["the egress proxy cannot start", { proxyStartFails: true }],
+    ["the seed stage exits non-zero", { seedExitCode: 1 }],
+  ])("returns a retryable failure, not a block, when %s before the agent starts", async (_, behavior) => {
+    const { launcher, docker, requestPath, artifactDirectory } = await fixture({ behavior });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as { status: string; artifacts: Record<string, string> };
+
+    expect(collected.status).toBe("failed");
+    expect(collected.artifacts).toMatchObject({ failure_kind: "retryable_external", total_cost: "0" });
+    expect(docker.stageRuns("agent")).toHaveLength(0);
+    await expect(stat(join(artifactDirectory, "result.json"))).resolves.toBeDefined();
+  });
+
+  it("keeps a permanent failure when the ingest stage fails after the agent has run", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { ingestExitCode: 2 } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+  });
+
+  it("keeps the container runtime missing a permanent failure even before the agent starts", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { missingRuntime: true } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
   });
 });
