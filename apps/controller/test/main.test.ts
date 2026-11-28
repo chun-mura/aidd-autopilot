@@ -665,6 +665,92 @@ describe("scheduled tick locking", () => {
   });
 });
 
+describe("per-run failure isolation", () => {
+  it("keeps reconciling other runs after one run fails and reports the failure", async () => {
+    const calls: string[] = [];
+    const controller = {
+      reconcile: async (runId: string) => {
+        calls.push(`reconcile:${runId}`);
+        if (runId === "run-1") throw new Error("run-1 cannot be collected");
+      },
+      retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+    };
+
+    const failures = await reconcileExistingRuns(controller, [
+      { run_id: "run-1", state: "running" },
+      { run_id: "run-2", state: "collecting" },
+      { run_id: "run-3", state: "blocked", runner_cleanup_completed: false },
+      { run_id: "run-4", state: "blocked", pending_notice: { kind: "blocked", message: "notice" } },
+      { run_id: "run-5", state: "succeeded", runner_cleanup_completed: true },
+    ]);
+
+    expect(calls).toEqual(["reconcile:run-1", "reconcile:run-2", "reconcile:run-3", "reconcile:run-4"]);
+    expect(failures.map(({ run_id, error }) => [run_id, (error as Error).message])).toEqual([
+      ["run-1", "run-1 cannot be collected"],
+    ]);
+  });
+
+  it("keeps resuming other retry_wait runs after one retry fails", async () => {
+    const calls: string[] = [];
+    const controller = {
+      retry: async (runId: string) => {
+        calls.push(`retry:${runId}`);
+        if (runId === "run-4") throw new Error("run-4 relaunch rejected");
+      },
+    };
+
+    const failures = await resumeRetryWaitRuns(controller, [
+      { run_id: "run-4", state: "retry_wait" },
+      { run_id: "run-5", state: "retry_wait" },
+    ]);
+
+    expect(calls).toEqual(["retry:run-4", "retry:run-5"]);
+    expect(failures.map(({ run_id }) => run_id)).toEqual(["run-4"]);
+  });
+
+  it("still runs the release gates and dispatch when one run's reconciliation fails", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-run-isolation-")));
+    temporaryDirectories.push(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await writeFile(join(stateDirectory, "run-1.json"), JSON.stringify({
+      run_id: "run-1",
+      state: "running",
+      state_changed_at: "2026-08-01T00:00:00.000Z",
+      runner_cleanup_completed: false,
+    }));
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    const calls: string[] = [];
+    const stderr = captureStream();
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => config,
+      compose: () => ({
+        controller: {
+          reconcile: async (runId: string) => {
+            calls.push(`reconcile:${runId}`);
+            throw new Error("run-1 container unreachable");
+          },
+          retry: async () => undefined,
+          tick: async () => { calls.push("tick"); },
+        } as never,
+        pullRequestPolicy: {
+          assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
+        },
+        stateDirectory,
+      }),
+      stderr: stderr.stream,
+      stdout: captureStream().stream,
+      now: () => new Date("2026-11-28T10:00:00Z"),
+    });
+
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual(["reconcile:run-1", "protect:owner/repo:main", "tick"]);
+    expect(stderr.text()).toContain("run-1 container unreachable");
+  });
+});
+
 describe("filesystem and repository boundaries", () => {
   it("rejects a symlink as the controller data directory", async () => {
     const directory = await mkdtemp(join(tmpdir(), "aidd-controller-data-"));
