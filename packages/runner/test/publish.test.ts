@@ -19,6 +19,8 @@ afterEach(() => removeDirectories(roots));
 
 const BRANCH = "aidd/issue-7";
 const FUTURE = "2099-01-01T00:00:00Z";
+/** Refused on connect, so an HTTPS push fails locally and quickly. Its header env is still observable. */
+const UNREACHABLE_HTTPS_REMOTE = "https://127.0.0.1:1/aidd-test/repo.git";
 const freshToken = () => `AIDD_FAKE_SECRET_${Math.random().toString(36).slice(2, 12)}`;
 
 interface Fixture {
@@ -173,26 +175,54 @@ describe("publishBranch", () => {
     expect(String((error as Error).message)).not.toContain("AIDD_FAKE_SECRET");
   });
 
-  it("never puts the token in any git argv, and gives it only to the push process", async () => {
+  it("never puts the token in any git argv or in a file, and gives it only to the push process", async () => {
     const fx = await fixture();
     const secret = freshToken();
 
-    const { log } = await withShim(fx, () => publishBranch(optionsFor(fx, { credential: { token: secret, expiresAt: FUTURE } })));
+    const { log } = await withShim(fx, () => publishBranch(optionsFor(fx, {
+      remote: UNREACHABLE_HTTPS_REMOTE,
+      testing: { allowRemote: UNREACHABLE_HTTPS_REMOTE },
+      credential: { token: secret, expiresAt: FUTURE },
+    })).catch(() => undefined));
 
-    const lines = log.split("\n");
+    // The header is the only place the token is encoded. Git receives it through the environment
+    // of the push process, scoped to the remote origin, never through an askpass file or argv.
+    const encoded = Buffer.from(`x-access-token:${secret}`).toString("base64");
+    expect(log).not.toContain(secret);
+    expect(log).not.toContain("GIT_ASKPASS");
+    expect(log).toContain(`ENV\tGIT_CONFIG_VALUE_1=Authorization: Basic ${encoded}`);
     let current = "";
     let sawPush = false;
-    for (const line of lines) {
+    for (const line of log.split("\n")) {
       if (line.startsWith("ARGV\t")) {
         current = line;
-        expect(line).not.toContain(secret);
+        expect(line).not.toContain(encoded);
         if (line.includes("\tpush\t")) sawPush = true;
-      } else if (line.startsWith("PUBLISH_TOKEN\t")) {
-        const carries = line === `PUBLISH_TOKEN\t${secret}`;
-        expect(carries).toBe(current.includes("\tpush\t"));
+      } else if (line.includes(encoded)) {
+        expect(current.includes("\tpush\t")).toBe(true);
+        expect(line).toBe(`ENV\tGIT_CONFIG_VALUE_1=Authorization: Basic ${encoded}`);
       }
     }
     expect(sawPush).toBe(true);
+  });
+
+  it("passes the proxy settings to the push process and no other ambient variable", async () => {
+    const fx = await fixture();
+    const previous = { https: process.env.HTTPS_PROXY, other: process.env.AIDD_AMBIENT_TEST };
+    process.env.HTTPS_PROXY = "http://proxy.example.invalid:3128";
+    process.env.AIDD_AMBIENT_TEST = "must-not-leak";
+    try {
+      const { log } = await withShim(fx, () => publishBranch(optionsFor(fx)));
+
+      const pushLines = log.split("\n").slice(log.split("\n").findIndex((line) => line.includes("\tpush\t")));
+      expect(pushLines).toContain("ENV\tHTTPS_PROXY=http://proxy.example.invalid:3128");
+      expect(log).not.toContain("must-not-leak");
+    } finally {
+      if (previous.https === undefined) delete process.env.HTTPS_PROXY;
+      else process.env.HTTPS_PROXY = previous.https;
+      if (previous.other === undefined) delete process.env.AIDD_AMBIENT_TEST;
+      else process.env.AIDD_AMBIENT_TEST = previous.other;
+    }
   });
 
   it("does not leak the token into the error when the push is rejected", async () => {
