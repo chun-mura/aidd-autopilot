@@ -389,7 +389,10 @@ async function verifyBundle(
     .map((line) => line.split(" ")[1] ?? "");
   if (heads.some((name) => name !== ref)) reasons.push("bundle-extra-ref");
   if (!heads.includes(ref)) throw new Rejection("bundle-invalid");
-  await git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
+  // fsck on fetch refuses malformed trees (a `..` or `.git` entry) where git applies it: observed on git 2.54,
+  // not on the runner image's git 2.39.5, which accepts such a bundle. gitPathProblem below is the rule that
+  // holds in both, so it is the one that must not be weakened.
+  await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
 
   const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
   const baseExists = await git(["cat-file", "-e", `${options.base}^{commit}`], [0, 1, 128]);
@@ -416,21 +419,28 @@ async function verifyBundle(
     throw new Rejection("total-too-large");
   }
 
-  const changed = (await git(["diff-tree", "-r", "--name-only", "--no-renames", "-z", options.base, tip])).stdout
-    .split("\0")
-    .filter((path) => path.length > 0);
-  for (const path of changed) {
-    if (matchesAnyPattern(path, limits.autoExecPaths)) reasons.push(`auto-exec-path:${path}`);
-  }
-  // A symbolic link in the branch is refused: a host checkout of it can point at any file on the
-  // host, such as /etc/passwd or the output volume. Raw entries carry each path's new mode.
-  const raw = (await git(["diff-tree", "-r", "--no-renames", "--raw", "-z", options.base, tip])).stdout.split("\0");
-  for (let index = 0; index + 1 < raw.length; index += 1) {
-    const meta = raw[index] ?? "";
-    if (!meta.startsWith(":")) continue;
-    const newMode = meta.split(" ")[1];
-    index += 1;
-    if (newMode === "120000") reasons.push(`symlink:${raw[index] ?? ""}`);
+  // Every commit is checked, not only the final diff. A path added by one commit and removed by a later
+  // one is absent from base..tip, yet the earlier commit still carries it into any checkout or merge.
+  const commitIds = (await git(["rev-list", "--reverse", `${options.base}..${tip}`])).stdout
+    .split("\n")
+    .filter((line) => line.length > 0);
+  for (const commit of commitIds) {
+    // -m reports a merge against each parent. Raw entries carry each path's new mode, and paths are read
+    // from the entry after each meta record, so a path that starts with ":" is never taken for a meta record.
+    const raw = (await git(["diff-tree", "-r", "-m", "--root", "--no-commit-id", "--no-renames", "--raw", "-z", commit])).stdout.split("\0");
+    for (let index = 0; index + 1 < raw.length; index += 1) {
+      const meta = raw[index] ?? "";
+      if (!meta.startsWith(":")) continue;
+      const newMode = meta.split(" ")[1];
+      index += 1;
+      const path = raw[index] ?? "";
+      const problem = gitPathProblem(path);
+      if (problem !== undefined) reasons.push(problem);
+      if (matchesAnyPattern(path, limits.autoExecPaths)) reasons.push(`auto-exec-path:${path}`);
+      // A symbolic link in the branch is refused: a host checkout of it can point at any file on the
+      // host, such as /etc/passwd or the output volume.
+      if (newMode === "120000") reasons.push(`symlink:${path}`);
+    }
   }
   return { tip, commits };
 }
@@ -449,6 +459,20 @@ async function gitStep(arguments_: string[], cwd: string, budget: Budget, allowe
     if (error instanceof GitCommandError) throw new Rejection("bundle-invalid");
     throw error;
   }
+}
+
+/**
+ * Paths a host checkout must never receive from the agent: absolute, empty or dot components, `..`,
+ * a `.git` component (case-insensitive, with NTFS trailing dots and spaces ignored), or a backslash.
+ * Git itself accepts some of these in a crafted tree, so they are refused here, not left to the client.
+ */
+export function gitPathProblem(path: string): string | undefined {
+  if (path.length === 0 || path.startsWith("/") || path.includes("\\") || path.includes("\0")) return `path-escape:${path}`;
+  for (const component of path.split("/")) {
+    if (component === "" || component === "." || component === "..") return `path-escape:${path}`;
+    if (component.toLowerCase().replace(/[. ]+$/, "") === ".git") return `path-escape:${path}`;
+  }
+  return undefined;
 }
 
 export function matchesAnyPattern(path: string, patterns: readonly string[]): boolean {
