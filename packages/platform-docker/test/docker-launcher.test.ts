@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import {
   DockerRunnerLauncher,
+  GitBranchBroker,
   type CommandInvocation,
   type CommandResult,
   type CommandRunner,
@@ -21,7 +23,7 @@ afterEach(async () => {
 });
 
 describe("DockerRunnerLauncher", () => {
-  it("starts the runner on the internal network with value-less secret environment names", async () => {
+  it("starts the root coordinator without exposing the broker GitHub token to the model container", async () => {
     const fixture = await writeRequest();
     const commands = new FakeCommandRunner([{ exitCode: 0, stdout: "container-1\n", stderr: "" }]);
     const environment = {
@@ -45,14 +47,17 @@ describe("DockerRunnerLauncher", () => {
     expect(invocation?.arguments).toContain("--network");
     expect(invocation?.arguments).toContain("aidd-autopilot-egress");
     expect(invocation?.arguments).toContain("-e");
-    expect(invocation?.arguments).toContain("GH_TOKEN");
+    expect(invocation?.arguments).toEqual(expect.arrayContaining(["--user", "0:0"]));
+    expect(invocation?.arguments).not.toContain("GH_TOKEN");
     expect(invocation?.arguments).toContain("CLAUDE_CODE_OAUTH_TOKEN");
     expect(invocation?.arguments).not.toContain(environment.AIDD_RUNNER_GITHUB_TOKEN);
     expect(invocation?.arguments).not.toContain(environment.AIDD_RUNNER_MODEL_TOKEN);
     expect(invocation?.environment).toEqual({
       PATH: "/usr/bin:/bin",
-      GH_TOKEN: environment.AIDD_RUNNER_GITHUB_TOKEN,
       CLAUDE_CODE_OAUTH_TOKEN: environment.AIDD_RUNNER_MODEL_TOKEN,
+      AIDD_RUNNER_ARTIFACT_DIR: "/run/aidd-output",
+      AIDD_RUNNER_WORKFLOW_UID: "1000",
+      AIDD_RUNNER_WORKFLOW_GID: "1000",
     });
   });
 
@@ -108,7 +113,7 @@ describe("DockerRunnerLauncher", () => {
     });
   });
 
-  it("mounts only the run artifact directory and configured target work directory", async () => {
+  it("uses a read-only request bind and root-only tmpfs instead of exposing host artifacts", async () => {
     const fixture = await writeRequest();
     const commands = new FakeCommandRunner([{ exitCode: 0, stdout: "container-1\n", stderr: "" }]);
     const launcher = launcherFor(fixture, commands);
@@ -120,9 +125,13 @@ describe("DockerRunnerLauncher", () => {
       .map((argument, index) => argument === "--mount" ? arguments_[index + 1] : undefined)
       .filter((argument): argument is string => argument !== undefined);
     expect(mounts).toEqual([
-      `type=bind,source=${fixture.artifactDirectory},target=${fixture.artifactDirectory}`,
+      `type=bind,source=${fixture.requestPath},target=/run/aidd-input/request.json,readonly`,
       `type=bind,source=${fixture.workingDirectory},target=${fixture.workingDirectory}`,
     ]);
+    expect(arguments_).toEqual(expect.arrayContaining([
+      "--tmpfs", "/run/aidd-output:rw,noexec,nosuid,nodev,mode=0700,uid=0,gid=0",
+    ]));
+    expect(mounts.some((mount) => mount.includes(fixture.artifactDirectory) && !mount.includes("request.json"))).toBe(false);
   });
 
   it("waits for the launched container and returns its artifact result", async () => {
@@ -134,10 +143,13 @@ describe("DockerRunnerLauncher", () => {
     ]);
     const launcher = launcherFor(fixture, commands);
     const result = runResult();
-    await writeFile(join(fixture.artifactDirectory, "result.json"), `${JSON.stringify(result)}\n`);
+    await writeArtifactBundle(fixture.artifactDirectory, result);
     const run = await launcher.launch(fixture.requestPath);
 
-    await expect(launcher.collect(run)).resolves.toEqual(result);
+    await expect(launcher.collect(run)).resolves.toEqual({
+      ...result,
+      manifest: { file: expect.stringMatching(/^manifest\.[0-9a-f]{64}\.json$/), sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    });
     expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_.slice(0, 2))).toEqual([
       ["run", "-d"],
       ["wait", "container-1"],
@@ -154,12 +166,12 @@ describe("DockerRunnerLauncher", () => {
   it("recovers the container and result path after a controller restart", async () => {
     const fixture = await writeRequest();
     const result = runResult();
-    await writeFile(join(fixture.artifactDirectory, "result.json"), `${JSON.stringify(result)}\n`);
+    await writeArtifactBundle(fixture.artifactDirectory, result);
     const commands = new FakeCommandRunner([
       { exitCode: 0, stdout: "container-1\n", stderr: "" },
       {
         exitCode: 0,
-        stdout: `run-42\n${join(fixture.artifactDirectory, "result.json")}\n`,
+        stdout: `run-42\n${fixture.artifactDirectory}\n`,
         stderr: "",
       },
       { exitCode: 0, stdout: "0\n", stderr: "" },
@@ -168,8 +180,11 @@ describe("DockerRunnerLauncher", () => {
     await launcherFor(fixture, commands).launch(fixture.requestPath);
     const restartedLauncher = launcherFor(fixture, commands);
 
-    await expect(restartedLauncher.collect({ run_id: "run-42" })).resolves.toEqual(result);
-    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual([
+    await expect(restartedLauncher.collect({ run_id: "run-42" })).resolves.toEqual({
+      ...result,
+      manifest: { file: expect.stringMatching(/^manifest\.[0-9a-f]{64}\.json$/), sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    });
+    expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_.includes("commit") ? "commit" : arguments_[0])).toEqual([
       "run",
       "inspect",
       "wait",
@@ -195,6 +210,19 @@ describe("DockerRunnerLauncher", () => {
 
     await expect(launcher.collect(run)).rejects.toThrow("wait for the runner");
     expect(commands.invocations.map(({ arguments: arguments_ }) => arguments_[0])).toEqual(["run", "wait"]);
+  });
+
+  it("rejects a nonzero runner process status even when a result file exists", async () => {
+    const fixture = await writeRequest();
+    await writeFile(join(fixture.artifactDirectory, "result.json"), `${JSON.stringify(runResult())}\n`);
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "container-1\n", stderr: "" },
+      { exitCode: 0, stdout: "3\n", stderr: "" },
+    ]);
+    const launcher = launcherFor(fixture, commands);
+    const run = await launcher.launch(fixture.requestPath);
+
+    await expect(launcher.collect(run)).rejects.toThrow("nonzero status 3");
   });
 
   it("treats cleanup as complete when the runner container was already removed", async () => {
@@ -240,8 +268,67 @@ describe("DockerRunnerLauncher", () => {
       environment: { PATH: "/usr/bin:/bin", AIDD_RUNNER_GITHUB_TOKEN: "github-token" },
     });
 
-    await expect(launcher.launch(fixture.requestPath)).rejects.toThrow("runner credential");
+    await expect(launcher.launch(fixture.requestPath)).rejects.toThrow("credentials");
     expect(commands.invocations).toEqual([]);
+  });
+});
+
+describe("GitBranchBroker", () => {
+  it("publishes only the verified requested refspec without placing the token in argv", async () => {
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "git@github.com:acme/widgets.git\n", stderr: "" },
+      { exitCode: 0, stdout: "aidd/issue-42\n", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "abc123\n", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+    ]);
+    const broker = new GitBranchBroker({ token: "broker-secret", commandRunner: commands });
+    const fixture = await writeRequest();
+    const request = JSON.parse(await readFile(fixture.requestPath, "utf8")) as RunRequest;
+
+    await broker.publish(request, { ...runResult(), artifacts: { ...runResult().artifacts, branch: request.workspace.branch } });
+
+    const push = commands.invocations.at(-1)!;
+    expect(push.arguments).toEqual([
+      "push", "https://github.com/acme/widgets.git",
+      "refs/heads/aidd/issue-42:refs/heads/aidd/issue-42",
+    ]);
+    expect(push.arguments.join(" ")).not.toContain("broker-secret");
+    expect(push.environment).toMatchObject({
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_VALUE_4: expect.stringContaining("Basic "),
+    });
+    expect(commands.invocations.find(({ arguments: arguments_ }) => arguments_[0] === "bundle")?.environment)
+      .not.toEqual(expect.objectContaining({ GIT_CONFIG_VALUE_4: expect.stringContaining("Basic ") }));
+  });
+
+  it("writes a broker-owned recovery patch without executing model-controlled commit hooks", async () => {
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "https://github.com/acme/widgets.git\n", stderr: "" },
+      { exitCode: 0, stdout: "aidd/issue-42\n", stderr: "" },
+      { exitCode: 0, stdout: " M src/change.ts\n", stderr: "" },
+      { exitCode: 0, stdout: "diff --git a/src/change.ts b/src/change.ts\n", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "abc123\n", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+    ]);
+    const broker = new GitBranchBroker({ token: "broker-secret", commandRunner: commands });
+    const fixture = await writeRequest();
+    const request = JSON.parse(await readFile(fixture.requestPath, "utf8")) as RunRequest;
+
+    await broker.publish(request, {
+      ...runResult(), status: "blocked", artifacts: { failure_code: "verification_failed" },
+    });
+
+    expect(commands.invocations.some(({ arguments: arguments_ }) => arguments_.includes("commit"))).toBe(false);
+    await expect(readFile(join(fixture.artifactDirectory, "..", "recovery", "run-42", "workspace.patch"), "utf8"))
+      .resolves.toContain("src/change.ts");
   });
 });
 
@@ -422,7 +509,11 @@ describe("reproducible image build", () => {
     await writeExecutable(join(fakeBin, "docker"), `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 if [ "$1 $2 $3" = "image inspect --format" ]; then
-  printf '%s\\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  if [ "$5" = "aidd-autopilot-proxy:latest" ]; then
+    printf '%s\\n' 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+  else
+    printf '%s\\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  fi
 fi
 if [ "$1 $2 $3" = "run --rm --entrypoint" ]; then
   printf '%s\\n' 'aidd@aidd superpowers@superpowers-marketplace'
@@ -443,6 +534,7 @@ printf '%s\\n' "$*" >> "$FAKE_NPM_LOG"
     const config = JSON.parse(await readFile(controllerConfig, "utf8")) as Record<string, unknown>;
     expect(config.runner_image_digest).toBe("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     expect(config.runner_image).toBe("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    expect(config.proxy_image).toBe("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     expect(await readFile(dockerLog, "utf8")).toContain(
       "tag aidd-autopilot-runner:latest aidd-autopilot-runner:sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
@@ -514,6 +606,7 @@ function launcherFor(
 ): DockerRunnerLauncher {
   return new DockerRunnerLauncher({
     commandRunner,
+    branchBroker: { publish: async () => undefined },
     egressProxy: { ensure: async () => undefined },
     image: "aidd-autopilot-runner@sha256:abc",
     targetWorkDirectory: fixture.workingDirectory,
@@ -561,6 +654,19 @@ function runResult(): RunResult {
   };
 }
 
+async function writeArtifactBundle(directory: string, value: RunResult): Promise<void> {
+  const events = "event\n";
+  await writeFile(join(directory, "events.ndjson"), events);
+  const manifestContents = `${JSON.stringify({
+    schema_version: 1,
+    artifacts: { "events.ndjson": createHash("sha256").update(events).digest("hex") },
+  })}\n`;
+  const sha256 = createHash("sha256").update(manifestContents).digest("hex");
+  const file = `manifest.${sha256}.json`;
+  await writeFile(join(directory, file), manifestContents);
+  await writeFile(join(directory, "result.json"), `${JSON.stringify({ ...value, manifest: { file, sha256 } })}\n`);
+}
+
 class FakeCommandRunner implements CommandRunner {
   readonly invocations: CommandInvocation[] = [];
 
@@ -585,7 +691,11 @@ async function fakeBuildEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
   await writeExecutable(join(fakeBin, "docker"), `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
 if [ "$1 $2 $3" = "image inspect --format" ]; then
-  printf '%s\\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  if [ "$5" = "aidd-autopilot-proxy:latest" ]; then
+    printf '%s\\n' 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+  else
+    printf '%s\\n' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  fi
 fi
 if [ "$1 $2 $3" = "run --rm --entrypoint" ]; then
   printf '%s\\n' 'aidd@aidd superpowers@superpowers-marketplace'

@@ -37,6 +37,14 @@ afterEach(async () => {
 });
 
 describe("Runner", () => {
+  it("rejects a workflow identity equal to the artifact-finalizing runner identity", async () => {
+    const { requestPath } = await writeRequest();
+    const uid = typeof process.geteuid === "function" ? process.geteuid() : 0;
+    const workflow = await writeWorkflowProgram(`send("result", validResult(request.run_id));`);
+
+    await expect(new Runner(workflow, { workflowIdentity: { uid, gid: uid } }).execute(requestPath))
+      .rejects.toThrow("distinct OS user");
+  });
   it("returns blocked when the workflow emits an invalid result", async () => {
     const { requestPath } = await writeRequest();
     const workflow = await writeWorkflowProgram(`send("result", { status: "finished" });`);
@@ -357,6 +365,19 @@ describe("runner CLI", () => {
     expect(await runCli(requestPath, workflow)).toBe(0);
   });
 
+  it("does not inherit runner control variables into the workflow", async () => {
+    const { requestPath } = await writeRequest();
+    const outputDirectory = await makeTemporaryDirectory();
+    const workflow = await writeWorkflowProgram(`
+      const leaked = ["AIDD_RUNNER_ARTIFACT_DIR", "AIDD_RUNNER_WORKFLOW_UID", "AIDD_RUNNER_WORKFLOW_GID",
+        "AIDD_RUNNER_WORKFLOW_COMMAND", "AIDD_RUNNER_WORKFLOW_ARGUMENTS"].some((name) => process.env[name] !== undefined);
+      send("result", { ...validResult(request.run_id), status: leaked ? "blocked" : "succeeded" });
+    `);
+
+    expect(await runCli(requestPath, workflow, { AIDD_RUNNER_ARTIFACT_DIR: outputDirectory })).toBe(0);
+    expect(JSON.parse(await readFile(join(outputDirectory, "result.json"), "utf8"))).toMatchObject({ status: "succeeded" });
+  });
+
   it("exits 2 for invalid request input", async () => {
     const directory = await makeTemporaryDirectory();
     const requestPath = join(directory, "request.json");
@@ -438,13 +459,14 @@ async function writeWorkflowProgram(program: string): Promise<WorkflowProcess> {
   return { command: process.execPath, arguments: [path] };
 }
 
-async function runCli(requestPath: string, workflow: WorkflowProcess): Promise<number> {
+async function runCli(requestPath: string, workflow: WorkflowProcess, extraEnvironment: NodeJS.ProcessEnv = {}): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(repositoryRoot, "packages/runner/dist/cli.js"), "--request", requestPath], {
       env: {
         ...process.env,
         AIDD_RUNNER_WORKFLOW_COMMAND: workflow.command,
         AIDD_RUNNER_WORKFLOW_ARGUMENTS: JSON.stringify(workflow.arguments ?? []),
+        ...extraEnvironment,
       },
       stdio: "ignore",
     });

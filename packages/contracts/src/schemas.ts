@@ -16,6 +16,7 @@ export const runRequestSchema = {
       properties: {
         provider: nonEmptyString, repository: nonEmptyString,
         issue_number: { type: "integer", minimum: 1 }, display_name: nonEmptyString,
+        size: { enum: ["S", "M", "L"] },
       },
     },
     issue_context: {

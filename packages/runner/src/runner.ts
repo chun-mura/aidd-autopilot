@@ -39,6 +39,8 @@ export type RunnerExecutionResult = RunResult & { failure?: RunnerFailure };
 
 export interface RunnerDependencies {
   now?: () => Date;
+  artifactDirectory?: string;
+  workflowIdentity?: { uid: number; gid: number };
 }
 
 export class InvalidRunRequestError extends Error {
@@ -75,15 +77,16 @@ export class Runner {
 
   constructor(
     private readonly workflow: WorkflowProcess,
-    dependencies: RunnerDependencies = {},
+    private readonly dependencies: RunnerDependencies = {},
   ) {
     this.now = dependencies.now ?? (() => new Date());
   }
 
   async execute(requestPath: string): Promise<RunnerExecutionResult> {
     const request = await this.readRequest(requestPath);
-    const artifactSession = await createRunnerArtifactSession(request.workspace.artifact_dir);
-    const execution = await this.executeWorkflow(request, artifactSession.eventWriter.appendEvent);
+    const artifactDirectory = this.dependencies.artifactDirectory ?? request.workspace.artifact_dir;
+    const artifactSession = await createRunnerArtifactSession(artifactDirectory);
+    const execution = await this.executeWorkflow(request, artifactDirectory, artifactSession.eventWriter.appendEvent);
 
     const finalized = execution.failure === undefined
       ? execution.result
@@ -96,9 +99,10 @@ export class Runner {
 
   private async executeWorkflow(
     request: RunRequest,
+    artifactRoot: string,
     appendEvent: (event: unknown) => Promise<void>,
   ): Promise<{ result: RunResult; failure?: RunnerFailure }> {
-    const artifactDirectory = await realpath(request.workspace.artifact_dir);
+    const artifactDirectory = await realpath(artifactRoot);
     const configuredWorkingDirectory = this.workflow.workingDirectory
       ?? request.workspace.working_dir
       ?? process.cwd();
@@ -108,7 +112,7 @@ export class Runner {
     const workingDirectory = pathIsAtOrBelow(canonicalWorkingDirectory, artifactDirectory)
       ? parse(artifactDirectory).root
       : configuredWorkingDirectory;
-    const artifactReferences = [resolve(request.workspace.artifact_dir), artifactDirectory];
+    const artifactReferences = [resolve(request.workspace.artifact_dir), resolve(artifactRoot), artifactDirectory];
     const workflowEnvironment = environmentWithoutArtifact(
       this.workflow.environment ?? process.env,
       artifactReferences,
@@ -130,11 +134,16 @@ export class Runner {
     const workflowArguments = (this.workflow.arguments ?? []).filter((argument) => {
       return !containsArtifactReference(argument, artifactReferences);
     });
+    const identity = this.dependencies.workflowIdentity;
+    if (identity !== undefined && typeof process.geteuid === "function" && identity.uid === process.geteuid()) {
+      throw new Error("Workflow must run as a distinct OS user from the artifact finalizer");
+    }
     const child = spawn(canonicalCommand, [...workflowArguments], {
       argv0: WORKFLOW_ARGV0,
       cwd: workingDirectory,
       env: workflowEnvironment,
       stdio: ["pipe", "pipe", "pipe"],
+      ...(identity === undefined ? {} : { uid: identity.uid, gid: identity.gid }),
     });
     child.stderr.resume();
 
@@ -318,11 +327,13 @@ export class Runner {
 
     const validated = validateRunRequest(value);
     if (!validated.ok) throw new InvalidRunRequestError(validated.errors);
-    if (resolve(validated.value.workspace.artifact_dir) !== resolve(dirname(requestPath))) {
+    if (this.dependencies.artifactDirectory === undefined
+      && resolve(validated.value.workspace.artifact_dir) !== resolve(dirname(requestPath))) {
       throw new InvalidRunRequestError(["/workspace/artifact_dir must contain request.json"]);
     }
     const declaredArtifactRoot = resolve(validated.value.workspace.artifact_dir);
-    const canonicalArtifactRoot = await realpath(validated.value.workspace.artifact_dir).catch((error: unknown) => {
+    const effectiveArtifactRoot = this.dependencies.artifactDirectory ?? validated.value.workspace.artifact_dir;
+    const canonicalArtifactRoot = await realpath(effectiveArtifactRoot).catch((error: unknown) => {
       throw new InvalidRunRequestError([
         `Unable to resolve /workspace/artifact_dir: ${error instanceof Error ? error.message : "unknown error"}`,
       ]);

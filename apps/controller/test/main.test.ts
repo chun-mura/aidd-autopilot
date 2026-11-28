@@ -31,6 +31,8 @@ async function configFile(overrides: Record<string, unknown> = {}): Promise<stri
     data_directory: "/private/controller",
     egress: "allowlist",
     egress_allowlist: ["api.github.com"],
+    proxy_image: `registry.example/aidd-proxy@sha256:${"f".repeat(64)}`,
+    container_runtime: process.execPath,
     ...overrides,
   })}\n`, { mode: 0o600 });
   await chmod(path, 0o600);
@@ -93,6 +95,25 @@ describe("controller configuration", () => {
 
   it("rejects an unpinned runner image", async () => {
     await expect(loadConfig(await configFile({ runner_image: "aidd-runner:latest" }))).rejects.toThrow("digest");
+  });
+
+  it("rejects a mutable proxy image tag", async () => {
+    await expect(loadConfig(await configFile({ proxy_image: "aidd-proxy:latest" }))).rejects.toThrow("proxy_image");
+  });
+
+  it("requires and canonicalizes an absolute executable container runtime", async () => {
+    await expect(loadConfig(await configFile({ container_runtime: "docker" }))).rejects.toThrow("absolute");
+    const directory = await mkdtemp(join(tmpdir(), "aidd-runtime-"));
+    temporaryDirectories.push(directory);
+    const link = join(directory, "docker");
+    await symlink(process.execPath, link);
+
+    await expect(loadConfig(await configFile({ container_runtime: link }))).resolves.toMatchObject({
+      containerRuntime: await realpath(process.execPath),
+    });
+    const inert = join(directory, "not-executable");
+    await writeFile(inert, "no\n", { mode: 0o600 });
+    await expect(loadConfig(await configFile({ container_runtime: inert }))).rejects.toThrow("executable");
   });
 
   it("accepts the raw immutable Docker image ID emitted by the local build", async () => {
@@ -544,8 +565,8 @@ function controllerConfigAt(dataDirectory: string): ControllerConfig {
     dataDirectory,
     egress: "allowlist",
     egressAllowlist: [],
-    proxyImage: "proxy:latest",
-    containerRuntime: "docker",
+    proxyImage: `proxy@sha256:${"b".repeat(64)}`,
+    containerRuntime: process.execPath,
     containerMemory: "1g",
     containerPidsLimit: 64,
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },

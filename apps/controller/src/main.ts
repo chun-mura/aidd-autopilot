@@ -8,12 +8,12 @@ import { pathToFileURL } from "node:url";
 import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   Controller,
+  FileRunArtifacts,
   FileRunStore,
   type PullRequestPolicySource,
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
-  type RunArtifacts,
   type RunRecord,
   type RunnerLauncher,
   type TaskRef,
@@ -66,27 +66,6 @@ export class ShadowIssueSource implements IssueSource {
   }
   async markDone(_task: TaskRef, _pullRequestUrl: string, _idempotencyKey: string): Promise<void> {}
   predictedTerminalResult(): PredictedTerminalResult { return structuredClone(this.predicted); }
-}
-
-class FileRunArtifacts implements RunArtifacts {
-  constructor(private readonly root: string) {}
-
-  async writeRequest(request: RunRequest): Promise<string> {
-    const directory = join(this.root, request.run_id);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await chmod(directory, 0o700);
-    const path = join(directory, "request.json");
-    await writeOwnerOnlyJson(path, request);
-    return path;
-  }
-
-  async readResult(runId: string): Promise<unknown> {
-    return JSON.parse(await readFile(join(this.root, runId, "result.json"), "utf8")) as unknown;
-  }
-
-  async writeResult(result: RunResult): Promise<void> {
-    await writeOwnerOnlyJson(join(this.root, result.run_id, "result.json"), result);
-  }
 }
 
 interface ControllerSystem {

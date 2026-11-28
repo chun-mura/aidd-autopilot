@@ -46,8 +46,10 @@ class MemoryArtifacts implements RunArtifacts {
     return `/artifacts/${request.run_id}/request.json`;
   }
 
-  async readResult(): Promise<unknown> {
-    return undefined;
+  constructor(public result: unknown) {}
+
+  async readResult(runId: string): Promise<unknown> {
+    return typeof this.result === "function" ? this.result({ run_id: runId }) : this.result;
   }
 
   async writeResult(_result: RunResult): Promise<void> {}
@@ -119,7 +121,7 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
   const issue = new FakeIssueSource(options.issue);
   const runner = new FakeRunnerLauncher(result, options.runner);
   const store = new MemoryRunStore();
-  const artifacts = new MemoryArtifacts();
+  const artifacts = new MemoryArtifacts(result);
   let runSequence = 0;
   return {
     issue,
@@ -161,6 +163,27 @@ describe("Controller", () => {
     await new Controller(ports).tick();
 
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
+  });
+
+  it("does not trust a collected success when authenticated artifacts are unavailable", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    ports.artifacts.result = undefined;
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+
+  it("blocks a run when authenticated artifact verification rejects the bundle", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    ports.artifacts.result = () => { throw new Error("artifact manifest digest mismatch"); };
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
   });
 
   it("requeues a needs-info task after a verified human reply", async () => {

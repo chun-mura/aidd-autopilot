@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { access, open, realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
 export interface ControllerConfig {
@@ -64,6 +64,9 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   const runnerImage = string(value.runner_image, "runner_image");
   if (!DIGEST_PINNED_IMAGE.test(runnerImage)) throw new Error("runner_image must use an immutable sha256 digest");
   const dataDirectory = absolutePath(value.data_directory, "data_directory");
+  const proxyImage = string(value.proxy_image, "proxy_image");
+  if (!DIGEST_PINNED_IMAGE.test(proxyImage)) throw new Error("proxy_image must use an immutable sha256 digest");
+  const containerRuntime = await executablePath(value.container_runtime, "container_runtime");
   const egress = value.egress ?? "allowlist";
   if (egress !== "allowlist" && egress !== "open") throw new Error("egress must be allowlist or open");
   if (egress === "open" && value.allow_open_egress !== true) {
@@ -83,8 +86,8 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     dataDirectory,
     egress,
     egressAllowlist,
-    proxyImage: optionalString(value.proxy_image, "aidd-autopilot-proxy:latest"),
-    containerRuntime: optionalString(value.container_runtime, "docker"),
+    proxyImage,
+    containerRuntime,
     containerMemory: memoryLimit(value.container_memory),
     containerPidsLimit: optionalPositiveInteger(value.container_pids_limit, 512, "container_pids_limit"),
     limits: {
@@ -97,6 +100,22 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
 
 export function assertProductionReleaseConfig(config: ControllerConfig): void {
   if (config.egress !== "allowlist") throw new Error("Production dispatch requires egress allowlist mode");
+  if (!DIGEST_PINNED_IMAGE.test(config.runnerImage) || !DIGEST_PINNED_IMAGE.test(config.proxyImage)) {
+    throw new Error("Production dispatch requires immutable runner and proxy image digests");
+  }
+  if (!isAbsolute(config.containerRuntime)) throw new Error("Production dispatch requires an absolute container runtime");
+}
+
+async function executablePath(value: unknown, name: string): Promise<string> {
+  const declared = absolutePath(value, name);
+  try {
+    const canonical = await realpath(declared);
+    if (!(await stat(canonical)).isFile()) throw new Error("not a file");
+    await access(canonical, constants.X_OK);
+    return canonical;
+  } catch (error: unknown) {
+    throw new Error(`${name} must be an executable file`, { cause: error });
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

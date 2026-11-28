@@ -36,8 +36,9 @@ fixture リポジトリを使い、3経路 (done / needs-info / blocked) を実�
 1. Issue を作成: 「存在しない外部サービス X と連携するテストを追加。
    受け入れ条件: X の本番環境に対する疎通テストが green であること」
 2. `aidd:run` を付けて `bin/aidd-autopilot controller tick` を実行
-3. 確認: 検証リトライの後 `aidd:blocked` になり、WIP ブランチと
-   報告コメント (何に詰まったか) が残ること
+3. 確認: 検証リトライの後 `aidd:blocked` になり、commit 済み HEAD の WIP ブランチと
+   報告コメント (何に詰まったか) が残ること。未 commit 差分があれば
+   `<data_directory>/production/artifacts/recovery/<run-id>/workspace.patch` に保存されること
 
 ## シナリオ 4: egress allowlist が実際に機能するか (squid 実結合)
 
@@ -59,6 +60,7 @@ squid.conf が実際に CONNECT を許可/拒否するかは未検証。`scripts
 
 - `<data_directory>/production/artifacts/<run-id>/result.json` の `artifacts.total_cost` に
   コストが記録されている
+- `result.json` が参照する content-addressed manifest の digest と全 entry の digest が一致する
 - コンテナが残っていない (`docker ps -a` が空)
 - run 状態が `<data_directory>/production/runs/<run-id>.json` に残り、terminal state と
   `runner_cleanup_completed: true` が記録されている
