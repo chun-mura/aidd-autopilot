@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,8 @@ let commitA = "";
 let commitB = "";
 let commitC = "";
 let commitD = "";
+let commitE = "";
+let fakeRoot = "";
 let workspace = "";
 
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
@@ -110,8 +112,8 @@ function snapshot(directory: string): Record<string, string> {
   return files;
 }
 
-function runUpdate(args: string[]) {
-  return spawnSync("bash", [updateScript, ...args], {
+function runUpdate(args: string[], script = updateScript) {
+  return spawnSync("bash", [script, ...args], {
     encoding: "utf8",
     env: {
       ...process.env,
@@ -150,6 +152,16 @@ beforeAll(() => {
 
   writeUpstreamFile(".claude-plugin/plugin.json", manifest("other", "1.2.0"));
   commitD = commitAll("manifest name that does not match the source");
+
+  writeUpstreamFile(".claude-plugin/plugin.json", manifest("demo", "1.3.0"));
+  writeUpstreamFile("tests/eval/results/run.gh.log", "log\n");
+  commitE = commitAll("add a file the repository's .gitignore would drop");
+
+  fakeRoot = join(scratch, "fake-repo");
+  mkdirSync(join(fakeRoot, "scripts/lib"), { recursive: true });
+  cpSync(updateScript, join(fakeRoot, "scripts/update-vendor.sh"));
+  cpSync(libScript, join(fakeRoot, "scripts/lib/vendor.sh"));
+  writeFileSync(join(fakeRoot, ".gitignore"), "*.log\n");
 });
 
 afterAll(() => {
@@ -231,5 +243,32 @@ describe("scripts/update-vendor.sh", () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("plugin.json name does not match source name demo");
     expect(snapshot(join(workspace, "image/vendor"))).toEqual(before);
+  });
+
+  it("refuses a tree that a repository's .gitignore would drop, before anything is replaced", () => {
+    // A copy of the scripts whose repository ignores *.log and does not negate the vendor tree. The
+    // real repository negates image/vendor, so the guard is exercised with a rule set that drops files.
+    const before = snapshot(join(workspace, "image/vendor"));
+
+    const result = runUpdate(["demo", commitE], join(fakeRoot, "scripts/update-vendor.sh"));
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("would ignore");
+    expect(result.stderr).toContain("tests/eval/results/run.gh.log");
+    expect(snapshot(join(workspace, "image/vendor"))).toEqual(before);
+  });
+
+  it("accepts a log file under the vendor tree, because the repository negates image/vendor", () => {
+    const result = runUpdate(["demo", commitE]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(workspace, "image/vendor/demo/tests/eval/results/run.gh.log"), "utf8")).toBe("log\n");
+  });
+
+  it("leaves no staging directory behind after a successful update", () => {
+    const result = runUpdate(["demo", commitB]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readdirSync(join(workspace, "image")).filter((entry) => entry.startsWith(".update-vendor"))).toEqual([]);
   });
 });

@@ -181,6 +181,15 @@ scripts/build-image.sh                                # LOCK.json と vendor の
     `grep -rn "aidd:\|superpowers:" packages/workflow-aidd/assets` で一覧できる
   - 実 Docker の境界試験 (`npm run test:docker`) を、再ビルドした image で通すこと
 - `image/vendor` と LOCK.json を手で編集しない。手で直すと `build-image.sh` が不一致で止まる
+- 更新が強制終了 (SIGKILL など trap できない終了) で途中で止まると、`image/vendor` と LOCK.json が
+  新旧混在になることがある。`build-image.sh` は不一致で止まる。その場合は次で作業前の状態に戻す
+  (`image/vendor` 以外の未コミット変更は触らない):
+
+  ```bash
+  git restore --source=HEAD --staged --worktree -- image/vendor
+  git clean -fd -- image/vendor
+  rm -rf image/.update-vendor.*
+  ```
 
 ## テスト
 
