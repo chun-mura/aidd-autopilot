@@ -29,6 +29,7 @@ import {
 import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
+import { pruneTerminalRuns } from "./prune.js";
 import { readEmergencyStop, resumeController, stopRuns, writeEmergencyStop } from "./emergency-stop.js";
 
 const EGRESS_POLICY_DIRECTORY = new URL("../../../config/egress/", import.meta.url);
@@ -305,6 +306,8 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return usage(stderr);
   const reason = command === "stop" ? parseReason(arguments_.slice(1)) : undefined;
   if (command === "stop" && reason === undefined) return usage(stderr);
+  const prune = command === "prune" ? parsePrune(arguments_.slice(1)) : undefined;
+  if (command === "prune" && prune === undefined) return usage(stderr);
   const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
@@ -340,6 +343,14 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       });
       stdout.write(`${JSON.stringify({ resumed })}\n`);
       for (const failure of unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
+    } else if (command === "prune") {
+      const result = await withTickLockWithin(config.dataDirectory, "prune", waitOptions, () => pruneTerminalRuns({
+        dataDirectory: config.dataDirectory,
+        olderThanDays: prune!.olderThanDays,
+        now: (dependencies.now ?? (() => new Date()))(),
+        dryRun: prune!.dryRun,
+      }));
+      stdout.write(`${JSON.stringify(result)}\n`);
     } else if (command === "verify-images") {
       const checks = await checkImagePins(config.containerRuntime, pinnedImages(config));
       stdout.write(`${JSON.stringify(checks)}\n`);
@@ -677,7 +688,22 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
   }
 }
 
-const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images"] as const;
+const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune"] as const;
+
+/** Parses `--older-than <days>` and an optional `--dry-run`. Returns undefined for anything else. */
+function parsePrune(arguments_: string[]): { olderThanDays: number; dryRun: boolean } | undefined {
+  let olderThanDays: number | undefined;
+  let dryRun = false;
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const argument = arguments_[index];
+    if (argument === "--dry-run") dryRun = true;
+    else if (argument === "--older-than" && /^\d+$/.test(arguments_[index + 1] ?? "")) {
+      olderThanDays = Number(arguments_[index + 1]);
+      index += 1;
+    } else return undefined;
+  }
+  return olderThanDays === undefined ? undefined : { olderThanDays, dryRun };
+}
 
 /** Returns the stop reason, or undefined when `--reason <text>` is missing or empty. */
 function parseReason(arguments_: string[]): string | undefined {
@@ -687,7 +713,7 @@ function parseReason(arguments_: string[]): string | undefined {
 }
 
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|dry-run|status|stop --reason <text>|resume|verify-images>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]>\n");
   return 2;
 }
 
