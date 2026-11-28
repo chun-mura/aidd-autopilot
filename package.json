@@ -10,8 +10,9 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json && tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p packages/runner/tsconfig.json && tsc --noEmit -p packages/workflow-aidd/tsconfig.json && tsc --noEmit -p packages/adapter-github/tsconfig.json && tsc --noEmit -p packages/platform-docker/tsconfig.json && tsc --noEmit -p apps/controller/tsconfig.json",
-    "test": "CI=true vitest --workspace vitest.workspace.ts",
-    "test:e2e": "CI=true vitest --workspace vitest.workspace.ts --project e2e"
+    "test": "CI=true vitest --workspace vitest.workspace.ts --exclude \"tests/docker/**\"",
+    "test:e2e": "CI=true vitest --workspace vitest.workspace.ts --project e2e",
+    "test:docker": "AIDD_DOCKER_TESTS=1 CI=true vitest --workspace vitest.workspace.ts --project docker"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
