@@ -107,6 +107,13 @@ docker run --rm --entrypoint test aidd-autopilot-runner:latest ! -w /opt/assets/
   exit 1
 }
 
+for stage_entry in /opt/aidd-autopilot/runner.js /opt/aidd-autopilot/ingest.js /opt/aidd-autopilot/publish.js /opt/aidd-autopilot/workflow.js; do
+  docker run --rm --entrypoint test aidd-autopilot-runner:latest -r "$stage_entry" || {
+    echo "build-image: stage entry point is missing or unreadable: $stage_entry" >&2
+    exit 1
+  }
+done
+
 plugin_status="$(docker run --rm --entrypoint claude aidd-autopilot-runner:latest plugin list 2>&1)"
 if [[ "$plugin_status" != *"aidd@aidd"* ]] \
   || [[ "$plugin_status" != *"superpowers@superpowers-marketplace"* ]] \
