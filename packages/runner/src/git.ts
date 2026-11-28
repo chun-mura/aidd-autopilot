@@ -25,6 +25,8 @@ export interface GitOptions {
   env?: Record<string, string>;
   /** Exit codes that resolve instead of throwing, e.g. `merge-base --is-ancestor` returns 1. */
   allowedExitCodes?: readonly number[];
+  /** Written to the process's stdin, e.g. object ids for `cat-file --batch-check`. */
+  input?: string;
 }
 
 export interface GitResult {
@@ -47,7 +49,7 @@ export function runGit(arguments_: readonly string[], options: GitOptions): Prom
   const subcommand = arguments_[0] ?? "command";
   const allowed = options.allowedExitCodes ?? [0];
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       "git",
       [...HARDENED_CONFIG, ...arguments_],
       {
@@ -74,6 +76,11 @@ export function runGit(arguments_: readonly string[], options: GitOptions): Prom
         reject(new GitCommandError("failed", subcommand));
       },
     );
+    if (options.input !== undefined) {
+      // A child that exits before reading its input must not turn into an unhandled stream error.
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(options.input);
+    }
   });
 }
 

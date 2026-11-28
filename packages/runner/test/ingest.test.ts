@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdir, readdir, stat, symlink, link, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -259,6 +260,42 @@ describe("ingestRun", () => {
 
     expect(reasonsOf(report)).toContain("total-too-large");
   }, 120_000);
+
+  it("accepts a branch whose history below base is larger than the total limit (only base..tip counts)", async () => {
+    // The bundle carries the full history, so the 3 MiB already on main must not count against the branch.
+    const run = await produceRun({ roots, baseFiles: { "vendor/large.bin": Buffer.alloc(3 * MiB, 7) } });
+
+    const report = await ingestRun(optionsFor(run, { limits: { maxTotalBytes: 1 * MiB } }));
+
+    expect(report.verdict).toBe("accept");
+    expect(report.reasons).toEqual([]);
+  }, 120_000);
+
+  it("rejects a bundle over the bundle size cap even when every other limit is satisfied", async () => {
+    const run = await produceRun({ roots });
+
+    expect(reasonsOf(await expectReject(run, { limits: { maxBundleBytes: 64 } }))).toContain("too-large:branch.bundle");
+  });
+
+  it("applies the bundle size cap instead of the per-file limit to the bundle", async () => {
+    // A 4 KB random branch file gives a bundle larger than the per-file limit below and no larger than the bundle cap.
+    const run = await produceRun({ roots, branchFiles: { "data/random.bin": randomBytes(4000) } });
+    const bundleSize = (await stat(join(run.inputDirectory, "branch.bundle"))).size;
+    expect(bundleSize).toBeGreaterThan(1000);
+
+    const report = await ingestRun(optionsFor(run, { limits: { maxFileBytes: 1000, maxBundleBytes: 10 * MiB } }));
+
+    expect(report.verdict).toBe("accept");
+  });
+
+  it("does not count the bundle file against the total limit for the other files", async () => {
+    // Incompressible history below base makes the bundle file large, but base..tip expands to little.
+    const run = await produceRun({ roots, baseFiles: { "vendor/random.bin": randomBytes(8000) } });
+
+    const report = await ingestRun(optionsFor(run, { limits: { maxTotalBytes: 2000, maxBundleBytes: 10 * MiB } }));
+
+    expect(report.verdict).toBe("accept");
+  });
 
   it("rejects a run that exceeds the wall-clock budget", async () => {
     const run = await produceRun({ roots });
