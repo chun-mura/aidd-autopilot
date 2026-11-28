@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Controller, FileRunArtifacts, FileRunStore } from "../../packages/core/src/index.js";
 import { ensureControllerDataDirectory, prepareBaseBundle, runCli } from "../../apps/controller/src/main.js";
-import type { ControllerConfig } from "../../apps/controller/src/config.js";
 import { readEmergencyStop } from "../../apps/controller/src/emergency-stop.js";
 import {
   StagedDockerRunner,
@@ -23,6 +22,7 @@ import {
   scratchDirectory,
   stageContainers,
   expectOwnerOnlyTree,
+  drillConfig,
   type DrillRepository,
 } from "./support/ops.js";
 
@@ -85,7 +85,7 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
       modelDataPolicy: () => DRILL_POLICY,
       createRunId: () => runId,
     });
-    const config = drillConfig(dataDirectory, repository);
+    const config = drillConfig(dataDirectory, repository, SLOW_IMAGE);
     const compose = () => ({
       controller,
       pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
@@ -154,33 +154,3 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
     expect(await expectOwnerOnlyTree(dataDirectory, ["controller-token", "runner-token", "model-token"])).toBeGreaterThan(3);
   }, 900_000);
 });
-
-function drillConfig(dataDirectory: string, repository: DrillRepository): ControllerConfig {
-  return {
-    repositories: [REPOSITORY],
-    controllerGithubToken: "controller-token",
-    runnerGithubToken: "runner-token",
-    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
-    runnerModelToken: "model-token",
-    runnerModelAuthMode: "oauth",
-    runnerImage: SLOW_IMAGE,
-    repositoryWorkspaces: { [REPOSITORY]: repository.source },
-    repositoryModelDataPolicies: { [REPOSITORY]: DRILL_POLICY },
-    dataDirectory,
-    egress: "allowlist",
-    egressAllowlist: { deps: [], agent: [], publish: [] },
-    proxyImage: "aidd-autopilot-proxy:latest",
-    containerRuntime: RUNTIME,
-    containerCpus: 1,
-    containerMemory: "1g",
-    containerPidsLimit: 256,
-    workspaceSize: "256m",
-    tmpSize: "64m",
-    outputSize: "768m",
-    maxArtifactBytes: 16 * 1024 * 1024,
-    maxBundleBytes: 512 * 1024 * 1024,
-    maxArtifactFiles: 100,
-    ingestTimeoutSeconds: 60,
-    limits: { max_usd: 5, max_wall_clock_seconds: 300, max_attempts: 1 },
-  } as ControllerConfig;
-}

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { RunRequest } from "@aidd-autopilot/contracts";
 import type { IssueContext, IssueSource, PullRequestInput, TaskRef } from "../../../packages/core/src/index.js";
 import type { StagedRunnerOptions } from "../../../packages/platform-docker/src/index.js";
+import type { ControllerConfig } from "../../../apps/controller/src/config.js";
 import { DOCKER_ENABLED, PROXY_IMAGE, RUNNER_IMAGE, RUNTIME, dockerOk, fakeSecret, repositoryRoot } from "./harness.js";
 
 // Shared fixtures for the emergency-stop and credential-revocation drills. Everything here runs on a
@@ -176,4 +177,43 @@ export async function expectOwnerOnlyTree(root: string, secrets: string[]): Prom
   expect((await stat(root)).isDirectory()).toBe(true);
   await visit(root);
   return checked;
+}
+
+/** The controller configuration a drill uses. Fake credentials, a local remote, and the given runner image. */
+export function drillConfig(dataDirectory: string, repository: DrillRepository, runnerImage: string): ControllerConfig {
+  return {
+    repositories: [REPOSITORY],
+    controllerGithubToken: "controller-token",
+    runnerGithubToken: "runner-token",
+    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    runnerModelToken: "model-token",
+    runnerModelAuthMode: "oauth",
+    runnerImage,
+    repositoryWorkspaces: { [REPOSITORY]: repository.source },
+    repositoryModelDataPolicies: { [REPOSITORY]: DRILL_POLICY },
+    dataDirectory,
+    egress: "allowlist",
+    egressAllowlist: { deps: [], agent: [], publish: [] },
+    proxyImage: PROXY_IMAGE,
+    containerRuntime: RUNTIME,
+    containerCpus: 1,
+    containerMemory: "1g",
+    containerPidsLimit: 256,
+    workspaceSize: "256m",
+    tmpSize: "64m",
+    outputSize: "768m",
+    maxArtifactBytes: 16 * 1024 * 1024,
+    maxBundleBytes: 512 * 1024 * 1024,
+    maxArtifactFiles: 100,
+    ingestTimeoutSeconds: 60,
+    limits: { max_usd: 5, max_wall_clock_seconds: 300, max_attempts: 1 },
+  } as ControllerConfig;
+}
+
+/**
+ * The local image ID of a tag, in the `sha256:<hex>` form the production release gate accepts as a
+ * digest pin. The drills use it so that a child process can pass the same gates as production.
+ */
+export async function imageIdOf(tag: string): Promise<string> {
+  return (await dockerOk(["image", "inspect", "--format", "{{.Id}}", tag])).trim();
 }
