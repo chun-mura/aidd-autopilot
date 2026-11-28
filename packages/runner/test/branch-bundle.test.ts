@@ -1,0 +1,113 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { BranchBundleError, createBranchBundle } from "../src/branch-bundle.js";
+import {
+  commitFile,
+  git,
+  makeRepository,
+  removeDirectories,
+  temporaryDirectory,
+} from "./support/git-fixture.js";
+
+const roots: string[] = [];
+afterEach(() => removeDirectories(roots));
+
+const BRANCH = "aidd/issue-7";
+
+async function workspaceOnBranch(): Promise<{ workspace: string; base: string; outFile: string }> {
+  const workspace = join(await temporaryDirectory(roots), "work");
+  const { base } = await makeRepository(workspace);
+  git(workspace, ["checkout", "-q", "-b", BRANCH]);
+  await commitFile(workspace, "src/a.txt", "a\n", "first change");
+  await commitFile(workspace, "src/b.txt", "b\n", "second change");
+  return { workspace, base, outFile: join(await temporaryDirectory(roots), "branch.bundle") };
+}
+
+describe("createBranchBundle", () => {
+  it("bundles the branch with its commits after base and returns the tip", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    const tip = git(workspace, ["rev-parse", "HEAD"]);
+
+    const result = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile });
+
+    expect(result).toEqual({ tip, commitCount: 2 });
+    expect(git(workspace, ["bundle", "list-heads", outFile])).toContain(`${tip} refs/heads/${BRANCH}`);
+  });
+
+  it("produces a self-contained bundle that verifies in an empty repository", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile });
+    const empty = join(await temporaryDirectory(roots), "empty.git");
+    await mkdir(empty, { recursive: true });
+    git(empty, ["init", "-q", "--bare", "."]);
+
+    expect(git(empty, ["bundle", "verify", outFile])).toContain("The bundle records a complete history");
+  });
+
+  it("refuses a branch with zero commits after base", async () => {
+    const workspace = join(await temporaryDirectory(roots), "work");
+    const { base } = await makeRepository(workspace);
+    git(workspace, ["checkout", "-q", "-b", BRANCH]);
+    const outFile = join(await temporaryDirectory(roots), "branch.bundle");
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(BranchBundleError);
+    expect((error as BranchBundleError).code).toBe("zero-commits");
+  });
+
+  it("refuses a base that is not an ancestor of the branch", async () => {
+    const workspace = join(await temporaryDirectory(roots), "work");
+    const { base } = await makeRepository(workspace);
+    git(workspace, ["checkout", "-q", "-b", "side"]);
+    const unrelated = await commitFile(workspace, "side.txt", "side\n", "side commit");
+    git(workspace, ["checkout", "-q", "-b", BRANCH, base]);
+    await commitFile(workspace, "own.txt", "own\n", "own commit");
+    const outFile = join(await temporaryDirectory(roots), "branch.bundle");
+
+    const error = await createBranchBundle({ workspace, baseSha: unrelated, branch: BRANCH, outFile })
+      .catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("not-descendant");
+  });
+
+  it("refuses when HEAD is not the tip of the named branch", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    git(workspace, ["checkout", "-q", "main"]);
+    await commitFile(workspace, "main-only.txt", "m\n", "commit on main");
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile })
+      .catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("head-not-branch");
+  });
+
+  it("refuses a branch outside the aidd namespace", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: "main", outFile })
+      .catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("invalid-input");
+  });
+
+  it("refuses a malformed base sha", async () => {
+    const { workspace, outFile } = await workspaceOnBranch();
+
+    const error = await createBranchBundle({ workspace, baseSha: "HEAD", branch: BRANCH, outFile })
+      .catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("invalid-input");
+  });
+
+  it("never overwrites an existing output file", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    await writeFile(outFile, "existing\n");
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile })
+      .catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("output-exists");
+  });
+});
