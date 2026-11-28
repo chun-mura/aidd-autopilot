@@ -9,8 +9,8 @@ credential は使っていない。
 
 | コマンド | 役割 | 主な安全条件 |
 |---|---|---|
-| `bin/aidd-autopilot controller stop --reason "<理由>"` | 緊急停止。`emergency-stop.json` (一意な `id` つき) を先に書き、未完了 run を理由つきで `blocked` にする | tick lock を待たない。tick が持っていれば run の labeled container を `docker rm -f` で消す (冪等、lock 不要)。stage 起動の前と publish の前に停止 marker を確かめ、停止中は次の stage を起動しない。tick が lock を離せば stop が lock を取って残りを finalize する。待ち時間 (30秒) を超えたら未完了 run を `pending_runs` に出して終了コード1。停止中は tick / dry-run が dispatch を拒否する |
-| `bin/aidd-autopilot controller resume` | 停止の解除 | 未完了 run と labeled Docker resource が残っていれば拒否する。tick lock を取る。検査したのと同じ marker (`id`) であることを削除の直前に確かめる |
+| `bin/aidd-autopilot controller stop --reason "<理由>"` | 緊急停止。`emergency-stop.json` (一意な `id` つき) を先に書き、未完了 run を理由つきで `blocked` にする | tick lock を待たない。停止 marker は停止ごとの `id` で待ち時間の各回と lock の中で書き直すため、resume に消されても戻る。marker を書けなくても container 削除と finalize は続け、書込み失敗を出力して終了コード1。tick が持っていれば run の labeled container を `docker rm -f` で消す (冪等、lock 不要)。stage 起動の前と publish の前に停止 marker を確かめ、停止中は次の stage を起動しない。tick が lock を離せば stop が lock を取って残りを finalize する。待ち時間 (30秒) を超えたら未完了 run を `pending_runs` に出して終了コード1。停止中は tick / dry-run が dispatch を拒否する |
+| `bin/aidd-autopilot controller resume` | 停止の解除 | 未完了 run と labeled Docker resource が残っていれば拒否する。tick lock を取る。marker を一意な名前に rename してから、検査したのと同じ内容か確かめる。違えば戻して拒否する |
 | `bin/aidd-autopilot controller verify-images` | runner / proxy image が存在し、固定した digest と一致するかを確かめる | 不一致・不在は非0終了。dispatch (`tick` / `dry-run`) も同じ検査を container 起動前に行い、失敗なら拒否する |
 | `bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]` | 終了済み run の全 execution (retry 含む) の artifact / workspace directory を削除し、最後に RunRecord を削除する | tick lock を取る。未完了 run、停止 marker、読めない RunRecord は残す。記録された path が自分の mode directory の直下でない場合は削除しない。途中で失敗したら RunRecord が残り、次の prune が続きを行う。2回目は何も削除しない |
 
@@ -118,16 +118,39 @@ vitest のワーカーの数は、サンプラーの計測で最大 3 (`vitest` 
 `boundary-recovery.test.ts` の host crash テストと `limits.test.ts` の失敗は、上の pool 枯渇で説明できる
 (前回は単独実行で合格していた)。両方とも、対策後の2回の全件実行で合格した。
 
+### 4.4 レビュー指摘の修正後 (2026-11-28 後半)
+
+stop / resume の競合と障害時の挙動の修正後に、下記を実行した。
+
+| 項目 | 結果 |
+|---|---|
+| `npm run typecheck` | 合格 (エラーなし) |
+| `npm test` | 38 ファイル、531 テスト合格 (修正前 525、追加 6) |
+| `npm run test:e2e` | 2 ファイル、7 テスト合格 |
+| docker ops (`tests/docker/ops-*.test.ts`、直列) | 4 ファイル、10 テスト合格 (ops-stop 1、ops-stop-two-process 2、ops-revoke 2、ops-verify-images 5) |
+| `npm run test:docker` (全件、直列) | 15 ファイル合格、88 合格 / 1 skipped / 1 todo (計 90)、約176秒 |
+| 実行後の labeled 残数 (`dev.aidd-autopilot.run-id`) | container 0 / network 0 / volume 0 |
+
+修正の内容:
+
+- stop の marker 再書込み: 停止の id を固定し、待ち時間の各回と lock の中で同じ id の marker を書き直す。resume が marker を消しても、次の回で戻る。
+- resume の削除: marker を退避名に rename し、中身が検査したものと同じときだけ消す。違えば戻して拒否する (`link` で戻すため、その間に書かれた新しい停止は上書きしない)。
+- 書込み失敗: marker を書けなくても container 削除と finalize は続ける。失敗を `marker_write_error` と stderr に出し、終了コード1。
+- 停止の scan: lock の外の scan は壊れた RunRecord を移動しない (`quarantine: false`)。移動は lock の中の scan だけ。
+- PR 作成後の停止: blocked の理由に `pull request <URL> stays open` を含める。
+
+残る窓: resume が marker を外してから、待ち時間の次の再書込みまでの間 (最大 `pollMs`) に tick が lock を取れば dispatch しうる。resume は未完了 run がないときだけ成功するため、停止中の別プロセスの resume という運用上の誤りに限られる。
+
 ## 5. 件数
 
 | 種別 | 結果 |
 |---|---|
 | typecheck | 合格 (エラーなし) |
 | typecheck (`npm run typecheck`) | 合格 (エラーなし) |
-| unit (`npm test`) | 38 ファイル、525 テスト合格 |
+| unit (`npm test`) | 38 ファイル、531 テスト合格 (4.4 の再実行時点) |
 | e2e (`npm run test:e2e`) | 2 ファイル、7 テスト合格 |
 | docker (単独の運用試験) | ops-stop 1、ops-stop-two-process 2、ops-revoke 2、ops-verify-images 5 (すべて合格) |
-| docker (全件、直列) | 2回とも 15 ファイル合格、88 合格 / 1 skipped / 1 todo |
+| docker (全件、直列) | 2回とも 15 ファイル合格、88 合格 / 1 skipped / 1 todo。4.4 の修正後にも 1 回合格 |
 
 ## 6. 未確認
 
@@ -146,3 +169,4 @@ vitest のワーカーの数は、サンプラーの計測で最大 3 (`vitest` 
 - 停止中に publish が始まった場合の実 remote の掃除は、試験していない。
 - prune の実 Docker 上での試験はなし (単体試験のみ。全 execution の削除と、途中失敗後の再実行は単体試験で確認)。
 - L2 (image pin の正規化) は単体試験のみ。実 Docker の image での試験はなし。
+- `apps/controller/test/emergency-stop-cli.test.ts` の「tick が lock を持つ間に stop が待つ」試験は、修正後の `npm test` の1回目だけ失敗した。単独の再実行 (12並列) と `npm test` の再実行 3 回では再現せず。原因は未確認。

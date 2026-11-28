@@ -307,6 +307,8 @@ export interface CliDependencies {
   lockPollMs?: number;
   /** Dispatch-time image check. Defaults to the local Docker inspection of both pinned images. */
   verifyImages?: (config: ControllerConfig) => Promise<void>;
+  /** Test seam for stop: runs at each wait iteration, after the tick-lock attempt and before the marker re-write. */
+  stopHooks?: { onWaitIteration?: () => Promise<void> };
 }
 
 const DEFAULT_LOCK_WAIT_MS = 30_000;
@@ -341,21 +343,24 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         now: dependencies.now ?? (() => new Date()),
         wait: waitOptions,
         docker: { runtime: config.containerRuntime },
+        hooks: dependencies.stopHooks ?? {},
       });
       for (const failure of outcome.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
       stdout.write(`${JSON.stringify({
         emergency_stop: outcome.marker,
         marker_read_under_lock: outcome.markerReadUnderLock,
+        marker_write_error: outcome.markerWriteError ?? null,
         runs: outcome.runs,
         failed_runs: outcome.failures.map((failure) => failure.run_id),
         pending_runs: outcome.pending,
         container_removal_errors: outcome.removal_errors,
       })}\n`);
+      if (outcome.markerWriteError !== undefined) stderr.write(`${outcome.markerWriteError}\n`);
       for (const failure of outcome.failures) stderr.write(`run ${failure.run_id}: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}\n`);
       if (outcome.pending.length > 0) {
         stderr.write(`Emergency stop is in force, but runs are still pending: ${outcome.pending.join(", ")}. A tick holds the tick lock and will finish them, or re-run stop after it exits.\n`);
       }
-      if (outcome.failures.length > 0 || outcome.pending.length > 0) return 1;
+      if (outcome.markerWriteError !== undefined || outcome.failures.length > 0 || outcome.pending.length > 0) return 1;
     } else if (command === "resume") {
       const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime }));
       const { resumed, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
@@ -414,6 +419,8 @@ export interface EmergencyStopOutcome {
   /** The marker in force, read under the tick lock when the lock was obtained. */
   marker: EmergencyStopMarker;
   markerReadUnderLock: boolean;
+  /** Set when the marker could not be written. The stop still removes containers and finalizes runs. */
+  markerWriteError?: string;
   /** Runs that were unfinished when stop started, with their state after this stop's attempts. */
   runs: EmergencyStopRun[];
   failures: RunFailure[];
@@ -430,6 +437,10 @@ export interface EmergencyStopOutcome {
  * tick finalizes each run as blocked when its collect fails. Whenever the lock is free, stop takes it and
  * finalizes the remaining runs itself. Stop returns when the lock was obtained, or after the wait, and
  * then reports the runs still pending.
+ *
+ * The stop writes its own marker (its id is fixed for the whole stop) on every attempt, so a resume that
+ * removed it is undone by the next attempt. A marker that cannot be written does not stop the stop: the
+ * runs are still removed and finalized (core treats an unreadable marker as stopped), and the failure is reported.
  */
 async function runEmergencyStop(input: {
   system: ControllerSystem;
@@ -438,26 +449,39 @@ async function runEmergencyStop(input: {
   now: () => Date;
   wait: { timeoutMs: number; pollMs: number };
   docker: DockerOptions;
+  hooks?: { onWaitIteration?: () => Promise<void> };
 }): Promise<EmergencyStopOutcome> {
   const { system, dataDirectory, reason, wait } = input;
-  let marker = await writeEmergencyStop(dataDirectory, reason, input.now());
+  let marker: EmergencyStopMarker = { id: randomUUID(), reason, stopped_at: input.now().toISOString() };
+  let markerWriteError: string | undefined;
+  const assertMarker = async (): Promise<void> => {
+    try {
+      marker = await writeEmergencyStop(dataDirectory, marker.reason, new Date(marker.stopped_at), marker.id);
+      markerWriteError = undefined;
+    } catch (error: unknown) {
+      markerWriteError = `emergency stop marker could not be written: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
   let markerReadUnderLock = false;
   let failures: RunFailure[] = [];
   let unreadable: RunFailure[] = [];
   const removalErrors: string[] = [];
-  const initiallyUnfinished = (await readStatuses(system.stateDirectory)).records.filter(isUnfinished).map((record) => record.run_id);
+  await assertMarker();
+  // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
+  const initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
   const deadline = Date.now() + wait.timeoutMs;
   for (;;) {
     const finalized = await withTickLock(dataDirectory, async () => {
-      // Written again under the lock: a marker removed by a resume that just finished is written back.
-      marker = await writeEmergencyStop(dataDirectory, reason, input.now());
-      markerReadUnderLock = true;
+      await assertMarker();
+      markerReadUnderLock = markerWriteError === undefined;
       const scan = await readStatuses(system.stateDirectory);
       unreadable = scan.unreadable;
       failures = await stopRuns(system.controller, scan.records, emergencyStopMessage(marker));
     });
     if (finalized) break;
-    const scan = await readStatuses(system.stateDirectory);
+    await input.hooks?.onWaitIteration?.();
+    await assertMarker();
+    const scan = await readStatuses(system.stateDirectory, { quarantine: false });
     for (const record of scan.records.filter(isUnfinished)) {
       for (const executionId of executionIdsOf(record)) {
         await removeRunContainers(resourceRunId(executionId), input.docker).catch((error: unknown) => {
@@ -468,7 +492,14 @@ async function runEmergencyStop(input: {
     if (Date.now() >= deadline) break;
     await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));
   }
-  const finalScan = await readStatuses(system.stateDirectory);
+  if (!markerReadUnderLock) {
+    // Once more under the lock before returning, so the marker reported is the one in force if the lock is free now.
+    await withTickLock(dataDirectory, async () => {
+      await assertMarker();
+      markerReadUnderLock = markerWriteError === undefined;
+    });
+  }
+  const finalScan = await readStatuses(system.stateDirectory, { quarantine: false });
   const pending = finalScan.records.filter(isUnfinished).map((record) => record.run_id);
   const runs = finalScan.records
     .filter((record) => initiallyUnfinished.includes(record.run_id))
@@ -478,7 +509,16 @@ async function runEmergencyStop(input: {
       branch: record.request?.workspace.branch ?? "",
       ...(record.pull_request_url === undefined ? {} : { pull_request_url: record.pull_request_url }),
     }));
-  return { marker, markerReadUnderLock, runs, failures, pending, removal_errors: removalErrors, unreadable };
+  return {
+    marker,
+    markerReadUnderLock,
+    ...(markerWriteError === undefined ? {} : { markerWriteError }),
+    runs,
+    failures,
+    pending,
+    removal_errors: removalErrors,
+    unreadable,
+  };
 }
 
 /** Every id a run's containers may carry: its original id and each retry's execution id. */
@@ -719,7 +759,11 @@ export interface StatusScan {
  * sibling (owner-only, bytes kept for a human) and reported as a RunFailure, so one bad file cannot
  * stop reconciliation, retry, or dispatch for the other runs.
  */
-export async function readStatuses(directory: string): Promise<StatusScan> {
+/**
+ * Reads every run record. A corrupt record is moved aside only when `quarantine` is not false: a scan
+ * that runs outside the tick lock must not move files a concurrent tick is reading.
+ */
+export async function readStatuses(directory: string, options: { quarantine?: boolean } = {}): Promise<StatusScan> {
   let names: string[];
   try {
     names = await readdir(directory);
@@ -742,6 +786,10 @@ export async function readStatuses(directory: string): Promise<StatusScan> {
     const parsed = parseRunRecord(text);
     if (parsed.ok) {
       records.push(parsed.record);
+      continue;
+    }
+    if (options.quarantine === false) {
+      unreadable.push({ run_id: runId, error: new Error(`unreadable run record (${parsed.reason}); left in place`) });
       continue;
     }
     const quarantined = await quarantineRecord(directory, name);

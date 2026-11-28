@@ -1,10 +1,10 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
-import { readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
+import { clearEmergencyStop, readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
 import { runCli, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
@@ -92,7 +92,7 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
 async function cli(
   arguments_: string[],
   f: Awaited<ReturnType<typeof fixture>>,
-  extra: { countLabeledResources?: () => Promise<number>; lockWaitMs?: number; lockPollMs?: number } = {},
+  extra: { countLabeledResources?: () => Promise<number>; lockWaitMs?: number; lockPollMs?: number; stopHooks?: { onWaitIteration?: () => Promise<void> } } = {},
 ) {
   const stdout = captureStream();
   const stderr = captureStream();
@@ -195,6 +195,82 @@ describe("controller stop", () => {
     expect(result.exitCode).toBe(0);
     expect(await readEmergencyStop(f.directory)).toMatchObject({ reason: "first attempt", stopped_at: "2026-11-28T09:00:00.000Z" });
     expect(f.calls).toEqual(["stop:live:Emergency stop: first attempt"]);
+  });
+});
+
+describe("controller stop under races and faults", () => {
+  it("keeps the stop marker in force when a resume removes it during the wait, and returns the same marker", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const held = withTickLock(f.directory, async () => { await blocked; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // A resume removes the marker while stop waits for the lock. Stop must write its own marker back.
+    let removed = false;
+    const onWaitIteration = async () => {
+      if (removed) return;
+      removed = true;
+      await clearEmergencyStop(f.directory);
+    };
+
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 60, lockPollMs: 10, stopHooks: { onWaitIteration } });
+
+      expect(removed).toBe(true);
+      expect(result.exitCode).toBe(1);
+      const printed = JSON.parse(result.stdout).emergency_stop;
+      expect(printed).toMatchObject({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
+      expect(await readEmergencyStop(f.directory)).toEqual(printed);
+    } finally {
+      unblock?.();
+      await held;
+    }
+  });
+
+  it("still stops the runs and reports the write failure when the marker cannot be written", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    // A directory at the marker path makes the marker unreadable and unwritable.
+    await mkdir(join(f.directory, "emergency-stop.json"));
+
+    const result = await cli(["stop", "--reason", "token leak"], f);
+
+    expect(result.exitCode).toBe(1);
+    expect(f.calls).toEqual(["stop:live:Emergency stop: token leak"]);
+    expect(result.stderr).toContain("emergency stop marker could not be written");
+    expect(JSON.parse(result.stdout)).toMatchObject({ marker_write_error: expect.any(String), pending_runs: [] });
+  });
+
+  it("does not quarantine a corrupt run record in the scan outside the tick lock", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    const runs = join(f.directory, "production", "runs");
+    await writeFile(join(runs, "broken.json"), "{not json");
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const held = withTickLock(f.directory, async () => { await blocked; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 60, lockPollMs: 10 });
+
+      expect(result.exitCode).toBe(1);
+      expect(await readdir(runs)).toContain("broken.json");
+      expect(f.calls).toEqual([]);
+    } finally {
+      unblock?.();
+      await held;
+    }
+  });
+
+  it("quarantines a corrupt run record under the tick lock", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    const runs = join(f.directory, "production", "runs");
+    await writeFile(join(runs, "broken.json"), "{not json");
+
+    const result = await cli(["stop", "--reason", "token leak"], f);
+
+    expect(result.exitCode).toBe(0);
+    expect(await readdir(runs)).not.toContain("broken.json");
+    expect(result.stderr).toContain("broken.json");
   });
 });
 
