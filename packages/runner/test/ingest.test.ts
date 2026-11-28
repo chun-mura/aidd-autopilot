@@ -230,6 +230,18 @@ describe("ingestRun", () => {
     expect(reasonsOf(await expectReject(run))).toContain("auto-exec-path:.github/workflows/ci.yml");
   });
 
+  it("rejects a symbolic link committed on the branch, whatever its target", async () => {
+    const run = await produceRun({ roots, branchSymlinks: { "leak": "/etc/passwd" } });
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:leak");
+  });
+
+  it("rejects a symbolic link that points at the output volume", async () => {
+    const run = await produceRun({ roots, branchSymlinks: { "out-link": "/run/aidd-output" } });
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:out-link");
+  });
+
   it("rejects auto-executed paths case-insensitively and for every default pattern", async () => {
     const run = await produceRun({
       roots,

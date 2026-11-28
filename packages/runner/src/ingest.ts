@@ -422,6 +422,16 @@ async function verifyBundle(
   for (const path of changed) {
     if (matchesAnyPattern(path, limits.autoExecPaths)) reasons.push(`auto-exec-path:${path}`);
   }
+  // A symbolic link in the branch is refused: a host checkout of it can point at any file on the
+  // host, such as /etc/passwd or the output volume. Raw entries carry each path's new mode.
+  const raw = (await git(["diff-tree", "-r", "--no-renames", "--raw", "-z", options.base, tip])).stdout.split("\0");
+  for (let index = 0; index + 1 < raw.length; index += 1) {
+    const meta = raw[index] ?? "";
+    if (!meta.startsWith(":")) continue;
+    const newMode = meta.split(" ")[1];
+    index += 1;
+    if (newMode === "120000") reasons.push(`symlink:${raw[index] ?? ""}`);
+  }
   return { tip, commits };
 }
 
