@@ -64,3 +64,16 @@ aidd を 0.25.2 (629eac7) から 0.109.0 (ff8e9c5) に上げ、更新手順 (`sc
 
 - 1 件の skipped と 1 件の todo は既存の試験で、この作業では変更していない。内容は確認していない。
 - 本番環境や実 GitHub の repository には触れていない。PR は作成していない。
+
+## レビュー後の追加 (ignore 規則・更新の安全性)
+
+- `.gitignore` の `*.log` が vendor の評価ログ 10 件を落としていた。clone 直後の tree が LOCK と一致しなかった。
+  `!/image/vendor/**` で vendor 配下を除外しないようにし、10 件を追加した (`ee2522c`)。
+- 新しい clone (`git clone` で branch を取得) で `scripts/lib/vendor.sh` の検査を実行した。
+  aidd の計算 tree は `2a10cf170b171fb08bc48ba6ed6e576944e5660c` で LOCK と一致、superpowers も一致。
+  clone の `git status` は空。
+- 更新スクリプトは、リポジトリの `.gitignore` で無視される path を含む tree を拒否する。
+  また、置換を同一 filesystem の rename で行い、LOCK.json を最後に移す。INT / TERM では前の状態に戻す。
+- 再実行: `tests/e2e/update-vendor.test.ts` 11/11、`npm run typecheck` exit 0、`npm test` 39 files / 542 tests、
+  `npm run test:e2e` 3 files / 18 tests。
+- Docker 試験は再実行していない。10 件の log は build 時にディスク上にあり、image の内容は変わらない。
