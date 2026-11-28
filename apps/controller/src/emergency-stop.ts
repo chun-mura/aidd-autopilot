@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readFile, rename, rm, stat } from "node:fs/promises";
+import { open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Controller, RunRecord } from "@aidd-autopilot/core";
 
@@ -9,8 +9,28 @@ import type { Controller, RunRecord } from "@aidd-autopilot/core";
 const MARKER_FILE = "emergency-stop.json";
 
 export interface EmergencyStopMarker {
+  /** Unique per stop. Resume compares it to the marker it validated, so a newer stop is never deleted by mistake. */
+  id?: string;
   reason: string;
   stopped_at: string;
+}
+
+/** The block message every run stopped by this marker carries. */
+export function emergencyStopMessage(marker: Pick<EmergencyStopMarker, "reason">): string {
+  return `Emergency stop: ${marker.reason}`;
+}
+
+/**
+ * The message a run is blocked with while a stop is in force, or undefined when none is. An unreadable
+ * marker also counts as a stop, so runs fail closed.
+ */
+export async function activeEmergencyStopMessage(dataDirectory: string): Promise<string | undefined> {
+  try {
+    const marker = await readEmergencyStop(dataDirectory);
+    return marker === undefined ? undefined : emergencyStopMessage(marker);
+  } catch {
+    return "Emergency stop: the marker is unreadable; run resumes only after controller resume removes it";
+  }
 }
 
 export interface RunFailure {
@@ -38,7 +58,12 @@ export async function readEmergencyStop(dataDirectory: string): Promise<Emergenc
       && typeof (parsed as EmergencyStopMarker).reason === "string"
       && typeof (parsed as EmergencyStopMarker).stopped_at === "string"
     ) {
-      return { reason: (parsed as EmergencyStopMarker).reason, stopped_at: (parsed as EmergencyStopMarker).stopped_at };
+      const { id } = parsed as EmergencyStopMarker;
+      return {
+        ...(typeof id === "string" ? { id } : {}),
+        reason: (parsed as EmergencyStopMarker).reason,
+        stopped_at: (parsed as EmergencyStopMarker).stopped_at,
+      };
     }
   } catch {
     // Handled below: an unparsable marker still means the stop is in force.
@@ -53,7 +78,7 @@ export async function readEmergencyStop(dataDirectory: string): Promise<Emergenc
 export async function writeEmergencyStop(dataDirectory: string, reason: string, now: Date): Promise<EmergencyStopMarker> {
   const existing = await readEmergencyStop(dataDirectory).catch(() => undefined);
   if (existing !== undefined) return existing;
-  const marker: EmergencyStopMarker = { reason, stopped_at: now.toISOString() };
+  const marker: EmergencyStopMarker = { id: randomUUID(), reason, stopped_at: now.toISOString() };
   const target = emergencyStopPath(dataDirectory);
   const temporary = `${target}.${randomUUID()}.tmp`;
   const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -69,6 +94,16 @@ export async function writeEmergencyStop(dataDirectory: string, reason: string, 
 
 export async function clearEmergencyStop(dataDirectory: string): Promise<void> {
   await rm(emergencyStopPath(dataDirectory), { force: true });
+}
+
+/** The marker file's exact bytes, or undefined when there is no marker. Resume compares these, never a parsed view. */
+async function readEmergencyStopText(dataDirectory: string): Promise<string | undefined> {
+  try {
+    return await readFile(emergencyStopPath(dataDirectory), "utf8");
+  } catch (error: unknown) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 /** A run still needs work when it is not terminal, its runner is not cleaned, or its block notice is pending. */
@@ -108,21 +143,17 @@ export async function resumeController(input: {
   records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>;
   countLabeledResources: () => Promise<number>;
 }): Promise<boolean> {
-  if (!await markerExists(input.dataDirectory)) return false;
+  const validated = await readEmergencyStopText(input.dataDirectory);
+  if (validated === undefined) return false;
   const unfinished = input.records.filter(isUnfinished).map((record) => record.run_id);
   if (unfinished.length > 0) throw new Error(`Resume refused: runs not finished: ${unfinished.join(", ")}`);
   const labeled = await input.countLabeledResources();
   if (labeled > 0) throw new Error(`Resume refused: ${labeled} labeled run resource(s) still exist`);
+  // Only the marker that was validated is removed. A stop written meanwhile is a new marker and must survive.
+  if (await readEmergencyStopText(input.dataDirectory) !== validated) {
+    throw new Error("Resume refused: the emergency stop changed during resume; re-run resume");
+  }
   await clearEmergencyStop(input.dataDirectory);
   return true;
 }
 
-async function markerExists(dataDirectory: string): Promise<boolean> {
-  try {
-    await stat(emergencyStopPath(dataDirectory));
-    return true;
-  } catch (error: unknown) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
-    throw error;
-  }
-}
