@@ -9,17 +9,20 @@ questions, and review and merge pull requests.
 
 - **Controller** (`apps/controller`, `packages/core`, `packages/adapter-github`): durable
   state, scheduling, restart reconciliation, GitHub mutation, configuration, and status.
-- **Runner** (`packages/runner`, `packages/platform-docker`, `image`): isolated workflow
-  execution and artifact finalization.
+- **Runner** (`packages/runner`, `packages/platform-docker`, `image`): one run is a sequence of
+  separate stage containers (seed, deps, agent, ingest, publish) on per-run network, proxy, and
+  tmpfs volumes. Each stage gets only what it needs and is removed at the end of the run. The
+  design is in `docs/superpowers/specs/2026-11-28-assurance-isolated-runtime-design.md`.
 - **Workflow** (`packages/workflow-aidd`): triage, design, implementation, verification, and
-  review without direct GitHub state mutation.
+  review without direct GitHub state mutation. It runs in the agent stage as uid 10001.
 - **Operations** (`bin/aidd-autopilot`, `scripts`, `launchd`): one production route through
   the modular controller.
 
 Design rationale lives in
 `docs/superpowers/specs/2026-07-31-modular-core-design.md`. The completed migration decision,
 retained evidence, and remaining operational risk are recorded in
-`docs/verification/2026-07-31-modular-core-cutover.md`.
+`docs/verification/2026-07-31-modular-core-cutover.md`. The real-Docker boundary tests and their
+run record are in `docs/verification/2026-11-28-assurance-boundary-docker.md`.
 
 ## Common commands
 
@@ -27,6 +30,7 @@ retained evidence, and remaining operational risk are recorded in
 npm test
 npm run typecheck
 npm run test:e2e
+npm run test:docker          # real Docker; sets AIDD_DOCKER_TESTS=1; needs images built first
 scripts/build-image.sh
 npm --prefix apps/controller run build
 bin/aidd-autopilot controller tick
@@ -35,13 +39,19 @@ bin/aidd-autopilot controller dry-run
 scripts/install-launchd.sh
 ```
 
+`npm test` excludes `tests/docker/**`. The docker project skips every test unless
+`AIDD_DOCKER_TESTS=1` is set, so a plain `vitest` run does not touch Docker.
+
 ## Production release gates
 
 Production `tick` reconciles existing runs before checking the dispatch gates. New dispatch
-requires a digest-pinned runner image, `egress: "allowlist"`, a non-empty absolute
-`data_directory`, valid repository workspace mappings, and separate controller, runner, and
-model credentials. GitHub branch protection is external state: every target `main` branch must
-require a pull request. No configuration flag substitutes for checking the active GitHub rule.
+requires a digest-pinned runner image, a digest-pinned proxy image, `egress: "allowlist"`, a
+non-empty absolute `data_directory`, valid repository workspace mappings, a model data policy
+(classification, approver, and approval date) for every repository, and a runner GitHub token
+whose `runner_github_token_expires_at` is valid for at least one full run. Controller, runner, and
+model credentials must be separate. GitHub branch protection is external state: every target
+`main` branch must require a pull request. No configuration flag substitutes for checking the
+active GitHub rule.
 
 The migration-only dual-pipeline commands and rollback implementation have been removed. Do not
 reintroduce another production launcher. If an operational rollback is needed, revert the
@@ -50,24 +60,38 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 ## Runtime invariants
 
 - Controller is the only component allowed to mutate Issue state or create a pull request.
-- Runner receives only a validated `RunRequest`; its stdout is validated JSON Lines containing
-  versioned events and exactly one result.
+- Each stage container receives only its own inputs: the seed stage gets the bundle, the deps
+  stage gets no secret, the agent stage gets the model token on stdin, the ingest stage has no
+  network, and the publish stage gets the runner token on stdin. The controller token is never
+  passed to any container.
+- Stage containers run with a read-only root, dropped capabilities, `no-new-privileges`, and the
+  CPU, memory, pids, and nofile limits in HostConfig. Writable paths are size-limited tmpfs
+  volumes only. The effective HostConfig is recorded per stage in `limits.json`; `Config.Env` is
+  never recorded.
 - The runner parent owns event, manifest, and result finalization. `result.json` is the commit
   marker and refers to an immutable `manifest.<sha256>.json`.
+- Ingest validates the agent output in its own container and the host reads only verified,
+  size-bounded regular files. A zero-commit success and any change to an automatically executed
+  path are rejected.
 - Every `RunRecord` pins workflow version, runner image digest, and adapter versions.
 - Restart reconciliation and terminal cleanup must remain available even when a release gate
-  blocks new dispatch.
-- Workspaces are isolated per run and their origin is verified before execution.
+  blocks new dispatch. Cleanup removes every container, volume, and network that carries the run
+  label, and counts the leftovers afterwards.
+- Workspaces are isolated per run. The workspace is a fixed copy of the base commit, transferred as
+  a git bundle, and the host never runs git inside the source workspace.
 
 ## Egress and credentials
 
-Allowlist mode puts the runner on an internal Docker network and routes permitted traffic through
-the squid proxy in `image/proxy`. Add only the domains required by the workload. Although config
-parsing accepts explicitly acknowledged open egress for status and recovery compatibility, the
-production dispatch gate rejects it.
+Each stage runs on a per-run `--internal` Docker network and reaches the outside only through a
+squid proxy (`image/proxy`) that is created for that stage and removed at the end of it. Its
+allowlist is fixed at start: the defaults in `config/egress/` plus the stage's `egress_allowlist`
+entries. Only the domains a stage needs are allowed. Although config parsing accepts explicitly
+acknowledged open egress for status and recovery compatibility, the runtime always enforces the
+stage allowlists, and the production dispatch gate rejects open egress.
 
-Credentials are injected at container start and must never be placed in command arguments, image
-layers, artifacts, or logs. Use distinct least-privilege credentials:
+Credentials are never placed in command arguments, container environment, labels, images,
+artifacts, or logs. They are sent on stdin as a single JSON line to the one stage that needs them.
+Use distinct least-privilege credentials:
 
 - controller token: a dedicated fine-grained PAT with Issue and pull-request read/write, Contents
   read, and Administration read/write. For repository-level rulesets, the issuing user also needs
@@ -76,8 +100,14 @@ layers, artifacts, or logs. Use distinct least-privilege credentials:
   ruleset to read `bypass_actors`. Repository admin access and the edit-repository-rules role cover
   repository-level rulesets only. Metadata read alone cannot satisfy the production release gate;
 - runner token: a separate PAT with working-branch Contents read/write only. Never use it as the
-  controller token or expose the controller token to the runner;
-- model token: runner-only OAuth token or API key.
+  controller token or expose the controller token to the runner. It has an expiry that the
+  configuration records, and an expired or nearly expired token stops the run; it is never
+  replaced by another credential;
+- model token: runner-only OAuth token or API key. The claude child process can read it, so use a
+  least-privilege key and set the spend limit.
+
+Model traffic carries workspace contents and the Issue body to the model API. Treat that as an
+external transfer and record its approval in `repository_model_data_policies`.
 
 Configuration and controller data directories are owner-only because they contain secrets or
 repository/run metadata.
@@ -95,4 +125,5 @@ authorization mechanism.
 
 When changing controller state transitions, Docker launch arguments, artifact finalization, or
 GitHub adapter behavior, run the focused regression first and then the complete verification
-suite above.
+suite above. Changes to the stage containers, egress, or credential handling also need
+`npm run test:docker` on a machine with Docker, and the run recorded in the verification document.
