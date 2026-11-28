@@ -123,6 +123,33 @@ describe("createBranchBundle", () => {
     expect((error as BranchBundleError).code).toBe("unsafe-repository");
   });
 
+  it.each([
+    ["a commondir redirect", (gitDir: string) => writeFile(join(gitDir, "commondir"), "../../elsewhere\n")],
+    ["a shallow boundary", (gitDir: string) => writeFile(join(gitDir, "shallow"), "0000000000000000000000000000000000000000\n")],
+    ["grafts that rewrite parents", async (gitDir: string) => {
+      await mkdir(join(gitDir, "info"), { recursive: true });
+      await writeFile(join(gitDir, "info", "grafts"), "0000000000000000000000000000000000000000\n");
+    }],
+  ])("refuses a repository with %s", async (_, plant) => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    await plant(join(workspace, ".git"));
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile }).catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("unsafe-repository");
+  });
+
+  it("refuses a repository whose object store is a symbolic link", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    const elsewhere = join(await temporaryDirectory(roots), "objects");
+    await rename(join(workspace, ".git", "objects"), elsewhere);
+    await symlink(elsewhere, join(workspace, ".git", "objects"));
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile }).catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("unsafe-repository");
+  });
+
   it("refuses a repository config that includes other files", async () => {
     const { workspace, base, outFile } = await workspaceOnBranch();
     await appendFile(join(workspace, ".git", "config"), "[include]\n\tpath = /etc/hosts\n");

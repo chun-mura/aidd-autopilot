@@ -106,6 +106,17 @@ async function plainRepositoryDirectory(workspace: string): Promise<string> {
   if (await exists(join(gitDir, "objects", "info", "alternates"))) {
     throw new BranchBundleError("unsafe-repository", "Repository borrows objects through alternates");
   }
+  const objectsStat = await lstat(join(gitDir, "objects"));
+  if (!objectsStat.isDirectory() || objectsStat.isSymbolicLink()) {
+    throw new BranchBundleError("unsafe-repository", "Repository object store is not a plain directory");
+  }
+  // Each of these changes which objects or parents git reads, from outside the repository's own store
+  // or its history. None is needed for a branch the workflow commits, so the repository is refused.
+  for (const marker of ["commondir", "shallow", join("info", "grafts")]) {
+    if (await exists(join(gitDir, marker))) {
+      throw new BranchBundleError("unsafe-repository", `Repository has ${marker}, which changes what git reads`);
+    }
+  }
   const config = await readFile(join(gitDir, "config"), "utf8");
   if (/\[include/iu.test(config)) {
     throw new BranchBundleError("unsafe-repository", "Repository config includes other files");
