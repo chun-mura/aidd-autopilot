@@ -1,45 +1,35 @@
 # aidd-autopilot
 
 GitHub Issue にラベルを付けると、TypeScript controller が状態と外部通知を一元管理し、
-隔離コンテナ内の workflow が triage→設計→実装→検証を実行する。PR 作成と Issue 更新は
+隔離された Docker の stage 群が triage→設計→実装→検証を実行する。PR 作成と Issue 更新は
 controller だけが行い、マージ判断は人間が行う。
 
 設計書: `docs/superpowers/specs/2026-07-12-aidd-autopilot-design.md`
+作業ごとの隔離の設計: `docs/superpowers/specs/2026-11-28-assurance-isolated-runtime-design.md`
+(試験の実行状況は `docs/verification/2026-11-28-assurance-boundary-docker.md`)
 
-## Modular runner の信頼境界
+## 実行の境界 (staged runner)
 
-controller は run ごとの host artifact root を owner-only（mode `0700`）で作成する。Docker は
-`request.json` だけを read-only bind し、host artifact root 自体はコンテナへ mount しない。
-コンテナ内では root coordinator だけが mode `0700` の private tmpfs artifact root を扱い、
-workflow は別 UID (`1000`) で起動される。停止後は Docker adapter が一時ディレクトリへ成果物を
-copy し、manifest と全ファイルの SHA-256 を検証してから no-clobber で host 側へ公開する。
-controller は PR 作成前に host 側 bundle を独立に再検証し、`runner.collect()` の戻り値を信用しない。
+1回の run は、用途の違う stage の使い捨てコンテナを順に動かす。run ごとに network・proxy・
+workspace volume・output volume を別に作り、run の終了 (正常・異常・時間切れ) のあとに、
+run の label が付いたものを全部削除して、残数が 0 であることを確かめる。
 
-workflow は runner の子プロセスとして起動される。標準入力には検証済み `RunRequest` から
-`workspace.artifact_dir` を除いた JSON だけを受け取り、標準出力には次の version 1 JSON Lines
-だけを返す。
+| stage | network | 資格情報 | 役割 |
+|---|---|---|---|
+| seed | なし | なし | 準備済みの base bundle (read-only) を workspace に展開する |
+| deps | 依存レジストリだけ (proxy 経由) | なし | lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
+| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
+| ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
+| publish | GitHub だけ (proxy 経由) | runner token (stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
 
-```json
-{"protocol_version":1,"kind":"event","payload":{"schema_version":1,"run_id":"run-1","type":"phase_started","occurred_at":"2026-08-01T00:00:00.000Z"}}
-{"protocol_version":1,"kind":"result","payload":{"schema_version":1,"run_id":"run-1","status":"succeeded","finished_at":"2026-08-01T00:01:00.000Z","artifacts":{}}}
-```
-
-子プロセスには artifact パス、event writer、manifest/result の finalize capability を渡さない。
-runner は workflow 用の cwd、環境変数、起動引数から artifact root の参照も除去する。
-runner 親が各行と payload の schema / `run_id` を検証し、event を追記し、子の正常終了後に
-result を一度だけ確定する。非 JSON、不正 message、result 欠落・重複、result 後の出力、非 0
-終了は、親が schema-valid な `blocked` result に安全に収束させる。
-`limits.max_wall_clock_seconds` を超えた子も強制停止し、同じ失敗経路で確定する。
-
-finalize 時は manifest を `manifest.<sha256>.json` として no-clobber 公開し、その file と SHA-256
-を `result.json` の `manifest` に記録する。`result.json` だけが commit marker であり、競合でその
-公開が `EEXIST` になった場合は既存の manifest/result 組を変更しない。result が参照しない
-content-addressed manifest は確定済み run の一部として扱わない。
-
-モデルコンテナに GitHub credential は渡さない。host 側 branch broker が origin・現在 branch・
-result branch を照合し、モデル所有の Git hook/config を含まない一時 bare repository から、要求された
-`refs/heads/<branch>:refs/heads/<branch>` だけを push する。blocked 時の未 commit 差分は broker が
-`production/artifacts/recovery/<run-id>/workspace.patch` に owner-only で保存する。
+- 各 stage のコンテナは `--read-only`・`--cap-drop ALL`・`no-new-privileges` で動き、CPU・メモリ・
+  pids・nofile の上限を HostConfig に持つ。書けるのは、大きさを決めた tmpfs だけである。
+  実際に効いた HostConfig は `limits.json` に stage ごとに残す。環境変数 (`Config.Env`) は記録しない。
+- 秘密は container の env・引数・label・image に入れず、`docker run -i` の stdin で1行の JSON として渡す。
+- controller の token は、どの container にも渡さない。
+- ingest は network なしで動き、symlink・special file・上限超過・圧縮爆弾・不正な JSON・digest 不一致・
+  自動実行されるパス (`.github/workflows/**` など)・0 commit を拒否する。host は成果物を展開も実行もしない。
+- 成果物 (`data_directory/production/artifacts/<run-id>/`) は、host が O_NOFOLLOW で読み、digest を照合してから使う。
 
 ## 前提
 
@@ -47,16 +37,19 @@ result branch を照合し、モデル所有の Git hook/config を含まない�
 - `gh` `jq` `python3` (`brew install gh jq`; python3 は scripts/install-launchd.sh が使用)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
 - GitHub: controller 専用の fine-grained PAT (Issues / Pull requests の Read+Write、Contents の Read、
-  Administration の Read+Write) を用意し、`runner_github_token` には host branch broker 専用の別 PAT
-  (Contents の Read+Write) を設定する。broker PAT を
-  Issue/PR操作に使ったり、controller PAT を broker に渡したりしない。controller が repository-level
-  ruleset の `bypass_actors` を取得するには、PAT の発行ユーザーにも repository admin または
-  `edit repository rules` カスタムロールが必要。org / enterprise から継承した ruleset の
-  `bypass_actors` を取得するには、その親 ruleset への write access も必要になる。repository admin と
-  `edit repository rules` は repository-level ruleset だけを対象とし、親 ruleset の権限を付与しない。
-  Metadata Read だけではこのフィールドを確認できない
+  Administration の Read+Write) を用意し、`runner_github_token` には runner 専用の別 PAT
+  (作業 branch の Contents Read+Write だけ) を設定する。runner PAT を Issue/PR 操作に使ったり、
+  controller PAT を runner に渡したりしない。controller が repository-level ruleset の `bypass_actors` を
+  取得するには、PAT の発行ユーザーにも repository admin または `edit repository rules` カスタムロールが必要。
+  org / enterprise から継承した ruleset の `bypass_actors` を取得するには、その親 ruleset への write access も
+  必要になる。repository admin と `edit repository rules` が対象とするのは repository-level ruleset だけであり、
+  親 ruleset の権限を付与しない。Metadata Read だけではこのフィールドを確認できない。
+  runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339 で書く。期限が切れている、
+  または1 run が終わる前に切れる場合、production dispatch は拒否される
 - 対象リポジトリの main に pull request を必須とするブランチ保護 (直 push 禁止) を設定しておくこと
   (ruleset の bypass actor は空、classic protection は管理者にも適用し、PR bypass allowance は空にする)
+- 各リポジトリには `repository_model_data_policies` で、モデル API へ送るデータの分類・承認者・承認日
+  (`YYYY-MM-DD`) を必ず設定する。ソースと Issue の本文は、モデル API への外部送信として扱う
 - Issue title/body は不信データとして明示的な delimiter 内に渡される。コメントは
   OWNER/MEMBER/COLLABORATOR の投稿だけを context に採用し、needs-info の再開にも同じ信頼条件を使う
 
@@ -69,17 +62,34 @@ result branch を照合し、モデル所有の Git hook/config を含まない�
    cat > ~/.aidd-autopilot/config.json <<'EOF'
    {
      "repositories": ["<owner>/<repo>"],
+     "repository_workspaces": {"<owner>/<repo>": "/absolute/path/to/target"},
+     "repository_model_data_policies": {
+       "<owner>/<repo>": {
+         "classification": "<データ分類>",
+         "approved_by": "<承認者>",
+         "approved_on": "2026-11-28"
+       }
+     },
      "controller_github_token": "<Issues/PR write, Contents read, Administration write PAT>",
-     "runner_github_token": "<host branch-broker Contents write PAT>",
+     "runner_github_token": "<runner 専用の Contents write PAT>",
+     "runner_github_token_expires_at": "2027-01-31T00:00:00Z",
      "runner_model_token": "<Claude OAuth token or API key>",
      "runner_model_auth_mode": "oauth",
      "runner_image": "sha256:<64 hex Docker image ID>",
      "proxy_image": "sha256:<64 hex Docker image ID>",
      "container_runtime": "/absolute/canonical/path/to/docker",
-     "repository_workspaces": {"<owner>/<repo>": "/absolute/path/to/target"},
      "data_directory": "/absolute/path/to/.aidd-autopilot",
      "egress": "allowlist",
-     "egress_allowlist": []
+     "egress_allowlist": {"deps": [], "agent": [], "publish": []},
+     "container_cpus": 2,
+     "container_memory": "4g",
+     "container_pids_limit": 512,
+     "workspace_size": "2g",
+     "tmp_size": "512m",
+     "output_size": "256m",
+     "max_artifact_bytes": 67108864,
+     "max_artifact_files": 2000,
+     "ingest_timeout_seconds": 120
    }
    EOF
    chmod 600 ~/.aidd-autopilot/config.json
@@ -100,8 +110,7 @@ result branch を照合し、モデル所有の Git hook/config を含まない�
 - 規模を指定したい場合は `aidd:size-S/M/L` ラベルを1つだけ併用（大小文字は正規化）。指定値は
   model の triage より優先され、S の場合は設計フェーズを省略する。競合する size ラベルは fail closed になる
 - エージェントが質問した場合 (`aidd:needs-info`) はリポジトリメンバーがコメントで回答すると自動再開
-- 詰まった場合 (`aidd:blocked`) は報告コメント、`data_directory/production/artifacts/<run-id>/`、
-  未 commit 差分がある場合は `data_directory/production/artifacts/recovery/<run-id>/workspace.patch` を確認し、
+- 詰まった場合 (`aidd:blocked`) は報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、
   対処後に `aidd:run` を付け直す
 - Claude のレート上限だけはセッション内で自動再試行する (1回・既定60秒待機)。
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
@@ -116,40 +125,67 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 削除済みである。移行判断と未実施の private smoke に伴う残存リスクは
 `docs/verification/2026-07-31-modular-core-cutover.md` に記録している。
 
+## テスト
+
+- 通常の試験 (モック、実 git、ローカル): `npm test`、`npm run typecheck`、`npm run test:e2e`
+- 実 Docker の境界試験: `npm run test:docker` (`AIDD_DOCKER_TESTS=1` を立てて実行する)。
+  先に `scripts/build-image.sh` で runner / proxy image をビルドしておく。
+  試験は架空の秘密 (`AIDD_FAKE_SECRET_<乱数>`) と架空のリポジトリだけを使い、実モデルは呼ばない
+  (claude は `tests/docker/fixtures/fake-claude` の偽の実行ファイルに差し替える)。
+  試験は全部が label の付いたオブジェクトを作り、`afterAll` で残数 0 を確かめる。
+  試験の内容と主張 ID の対応、実行の記録は `docs/verification/2026-11-28-assurance-boundary-docker.md` に残す。
+
 ## 設定項目 (config.json)
 
 | キー | デフォルト | 説明 |
 |------|-----------|------|
 | repositories | (必須) | 監視対象リポジトリの配列 |
+| repository_workspaces | (必須) | 各 repository と基準 checkout 絶対パスの対応。origin を照合し、run ごとに固定コピーを作る |
+| repository_model_data_policies | (必須) | 各 repository の `classification`・`approved_by`・`approved_on` (`YYYY-MM-DD`)。repository と過不足なく1対1で対応させる。release gate はこれが無い repository を dispatch しない |
 | controller_github_token | (必須) | controller 専用の Issue / PR credential。fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、Administration Read+Write が必要。repository-level ruleset の `bypass_actors` を取得するには、発行ユーザーにも repository admin または `edit repository rules` カスタムロールが必要。継承した org / enterprise ruleset には、その親 ruleset への write access も必要。repository admin と `edit repository rules` が対象とするのは repository-level ruleset だけであり、Metadata Read だけでも不十分 |
-| runner_github_token | (必須) | host branch broker 専用の作業 branch credential。モデルコンテナには渡さない。Contents Read+Write だけを付与する |
-| runner_model_token | (必須) | runner 専用のモデル credential |
+| runner_github_token | (必須) | runner 専用の作業 branch credential。publish stage にだけ stdin で渡す。Contents Read+Write だけを付与する。controller token と同じ値は不可 |
+| runner_github_token_expires_at | (必須) | runner token の期限 (RFC 3339、offset 必須)。期限切れ、または1 run が終わる前に切れる場合は dispatch を拒否する。publish が失敗しても、別の token には切り替えない |
+| runner_model_token | (必須) | runner 専用のモデル credential。agent stage にだけ stdin で渡す |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |
 | container_runtime | (必須) | 実行可能ファイルの絶対パス。起動時に symlink を解決し、canonical path を固定する |
-| runner_image | (必須) | `sha256:<64 hex>` のローカル immutable image ID、または `name@sha256:<64 hex>` のregistry digest |
-| repository_workspaces | (必須) | 各 repository と基準 checkout 絶対パスの対応。origin を照合し、run ごとに独立 checkout を作る |
-| data_directory | (必須) | controller state / artifact の絶対パス |
-| max_wall_clock_seconds | 7200 | タスクの実行時間上限 |
+| runner_image | (必須) | `sha256:<64 hex>` のローカル immutable image ID、または `name@sha256:<64 hex>` の registry digest |
+| proxy_image | (必須) | `sha256:<64 hex>` のローカル immutable image ID、または `name@sha256:<64 hex>` の registry digest |
+| data_directory | (必須) | controller state / artifact の絶対パス。owner-only |
+| egress | allowlist | `allowlist` のみ production dispatch で許可する。`open` は parse では受理するが、runtime は常に allowlist で動き、release gate は open を拒否する |
+| allow_open_egress | false | `egress: "open"` を書くときに `true` が必要。意味は上の egress と同じ |
+| egress_allowlist | `{}` | stage ごとの追加ドメイン `{"deps": [], "agent": [], "publish": []}`。既定の許可先に加えて効く。照合は宛先のドメイン名で行い、逆引きはしない |
+| container_cpus | 2 | stage のコンテナの CPU 上限 (docker `--cpus`) |
+| container_memory | 4g | stage のコンテナのメモリ上限 (docker `--memory`。swap は同値) |
+| container_pids_limit | 512 | stage のコンテナのプロセス数上限 (docker `--pids-limit`) |
+| workspace_size | 2g | workspace volume (tmpfs) の大きさ。ディスクの上限として効く |
+| tmp_size | 512m | 各 stage の `/tmp`・HOME の tmpfs の大きさ |
+| output_size | 256m | output volume (tmpfs、root 0700) の大きさ |
+| max_artifact_bytes | 67108864 | ingest が受け付ける成果物の総量 (byte) |
+| max_artifact_files | 2000 | ingest が受け付ける成果物のファイル数 |
+| ingest_timeout_seconds | 120 | ingest stage の時間上限 |
+| max_wall_clock_seconds | 7200 | タスクの実行時間上限。agent stage はこれに猶予を足した時間で host が kill する |
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
-| container_memory | 4g | コンテナのメモリ上限 (docker `--memory`) |
-| container_pids_limit | 512 | コンテナのプロセス数上限 (docker `--pids-limit`) |
-| egress | allowlist | production dispatch の release gate で `allowlist` のみ許可。許可ドメイン以外への外部通信を遮断 |
-| egress_allowlist | [] | 許可ドメインの追加分 (サブドメインも許可される)。社内APIや追加レジストリ用 |
-| proxy_image | (必須) | `sha256:<64 hex>` のローカル immutable image ID、または `name@sha256:<64 hex>` の registry digest |
 
 ## Egress 制限
 
-デフォルト (`egress: "allowlist"`) では、runner コンテナは外部への経路を持たない
-internal ネットワークに置かれ、squid サイドカー経由でのみ通信できる。
-許可されるのは Anthropic API・GitHub・主要パッケージレジストリ
-(npm / PyPI / crates.io / Go / Maven / RubyGems) のみで、それ以外は
-プロンプトインジェクション等による持ち出し対策として遮断される
-(拒否ログはプロキシコンテナ `aidd-autopilot-proxy` の docker logs で確認可能)。
+各 stage は、独自の squid proxy を経由してだけ外部と通信できる。proxy は run ごと・stage ごとに作り直し、
+stage の終了後に削除する。許可リストは proxy の起動時に決まり、別の stage や別の run と混ざらない。
+stage の network は `--internal` で、外部への直接の経路は無く、DNS は Docker の内部 DNS だけで外の名前は引けない。
 
-対象リポジトリが他のドメインへ通信する場合 (社内API、その他のレジストリ等) は
-必要なドメインだけを `egress_allowlist` に追加する。`egress: "open"` は明示承認しても production
-dispatch gate で拒否される（既存 run の reconciliation と status のため config 読み込み自体は可能）。
+| stage | 既定の許可先 (`config/egress/`) |
+|---|---|
+| deps | registry.npmjs.org、registry.yarnpkg.com、pypi.org、files.pythonhosted.org、crates.io、static.crates.io、index.crates.io、proxy.golang.org、sum.golang.org、repo.maven.apache.org、rubygems.org |
+| agent | api.anthropic.com |
+| publish | github.com、api.github.com |
+
+- 許可は CONNECT の 443 番だけ。平文の HTTP は拒否する。IP を直接指定した宛先 (IPv4・IPv6・10進などの省略形を含む)、
+  私設網・loopback・link-local (metadata の 169.254.169.254 を含む)・CGNAT は拒否する
+- 拒否ログは stage 中の proxy の stdout に出るが、stage の終了後は proxy を削除するため、後から `docker logs` では読めない
+  (run の中で拒否ログを残す仕組みは未実装)
+- ドメインの制限だけでは、許可したドメインへの持ち出しは防げない。`api.anthropic.com` には、プロンプトとして
+  workspace の内容と Issue 本文が送られる。これはモデル API への外部送信として扱い、
+  `repository_model_data_policies` で承認を記録する
 
 production の `controller tick` は、新規 dispatch と `retry_wait` 再試行の直前に、PR の target
 branch である `main` を GitHub から照会する。適用中の active ruleset に `pull_request` rule があるか、
