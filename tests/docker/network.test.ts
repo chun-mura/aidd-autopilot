@@ -172,6 +172,24 @@ describe.skipIf(!enabled)("per-run egress network (real Docker)", () => {
     ]);
     expect(nameProbe.exitCode).not.toBe(0);
   });
+
+  // Runs last: it replaces run A's proxy with a different stage's allowlist, which the earlier
+  // tests do not expect. Each stage's list is a separate fixture, so the two lists must differ.
+  it("switches the allowlist per stage: the deps list and the agent list allow different hosts", async () => {
+    const depsBefore = await curl(runA, ["-x", proxyUrlA, "https://example.com", "-o", "/dev/null", "-w", "%{http_code}"]);
+    expect(depsBefore.stdout.trim()).toBe("200");
+
+    const agent = await egressA.startProxy(runA, "agent", ["example.org"]);
+    const allowedNow = await curl(runA, ["-x", agent.proxyUrl, "https://example.org", "-o", "/dev/null", "-w", "%{http_code}"]);
+    expect(allowedNow.stdout.trim()).toBe("200");
+    const deniedNow = await curl(runA, ["-x", agent.proxyUrl, "https://example.com", "-o", "/dev/null", "-w", "%{http_code}"]);
+    expect(["000", "403"]).toContain(deniedNow.stdout.trim());
+  });
+
+  // Not run: example.com does not redirect https to an off-list host, and no other harmless
+  // allowed host with a known redirect was chosen (no outside fixture is used). See the
+  // verification document, 未確認.
+  it.todo("refuses a redirect from an allowed https host to an off-list host (未確認: no harmless redirecting fixture)");
 });
 
 async function curl(run: string, args: readonly string[]) {
