@@ -124,6 +124,26 @@ describe("emergency stop gates in the controller", () => {
     expect(store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
   });
 
+  it("names the pull request in the block when the stop lands after the pull request was opened", async () => {
+    const stop: { reason?: string } = {};
+    const { controller, issue, store } = build(succeededResult({ branch: "aidd/issue-7-run-1", pr: { title: "t", body: "b" } }), stop);
+    // The stop lands right after the pull request is published, so the block must tell the operator where it is.
+    const publish = vi.spyOn(issue, "publishPullRequest").mockImplementation(async (taskRef, input) => {
+      stop.reason = REASON;
+      return QueuedIssue.prototype.publishPullRequest.call(issue, taskRef, input);
+    });
+
+    await controller.tick();
+
+    expect(publish).toHaveBeenCalled();
+    expect(issue.calls).not.toContain("markDone");
+    expect(issue.blocked).toEqual([{
+      message: `${REASON}; pull request https://example.test/o/r/pull/1 stays open`,
+      idempotencyKey: "run-1",
+    }]);
+    expect(store.records.get("run-1")).toMatchObject({ state: "blocked", pull_request_url: "https://example.test/o/r/pull/1" });
+  });
+
   it("blocks with the stop reason instead of the transient failure when reconcile fails during a stop", async () => {
     const stop: { reason?: string } = {};
     const { controller, issue, runner, store } = build(succeededResult({ branch: "aidd/issue-7-run-1", pr: { title: "t", body: "b" } }), stop);
