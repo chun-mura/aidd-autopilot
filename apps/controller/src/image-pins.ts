@@ -60,11 +60,36 @@ async function checkImagePin(runtime: string, image: PinnedImageRequest): Promis
     if (imageId !== image.ref) return { ...image, ok: false, image_id: imageId, problem: `local image ID ${imageId} does not match the pinned digest` };
   } else {
     const repositoryDigests = Array.isArray(inspected.RepoDigests) ? inspected.RepoDigests : [];
-    if (!repositoryDigests.includes(image.ref)) {
+    if (!repositoryDigests.some((entry) => typeof entry === "string" && sameRepositoryDigest(entry, image.ref))) {
       return { ...image, ok: false, image_id: imageId, problem: "no local repository digest matches the pinned reference" };
     }
   }
   return { ...image, ok: true, image_id: imageId };
+}
+
+/**
+ * Two `name@sha256:` references name the same image when their digests are equal and their
+ * repositories normalize to the same name. Normalization drops any tag and the `index.docker.io`
+ * alias, and a Docker Hub name without a namespace gets `library/`, the way Docker reports it in
+ * RepoDigests. Any other registry or repository spelling must match exactly.
+ */
+export function sameRepositoryDigest(first: string, second: string): boolean {
+  const left = parseRepositoryDigest(first);
+  const right = parseRepositoryDigest(second);
+  return left !== undefined && right !== undefined && left.digest === right.digest && left.repository === right.repository;
+}
+
+function parseRepositoryDigest(ref: string): { repository: string; digest: string } | undefined {
+  const match = /^(.+)@(sha256:[0-9a-f]{64})$/.exec(ref);
+  if (match?.[1] === undefined || match[2] === undefined) return undefined;
+  const name = match[1].replace(/:[^/:]+$/, "");
+  const segments = name.split("/");
+  const hasRegistry = segments.length > 1 && /[.:]|^localhost$/.test(segments[0]!);
+  let domain = hasRegistry ? segments.shift()! : "docker.io";
+  if (domain === "index.docker.io") domain = "docker.io";
+  let path = segments.join("/");
+  if (domain === "docker.io" && !path.includes("/")) path = `library/${path}`;
+  return { repository: `${domain}/${path}`, digest: match[2] };
 }
 
 function inspectImage(runtime: string, ref: string): Promise<string> {

@@ -91,6 +91,35 @@ describe("image pins", () => {
     expect(checks[0]?.problem).toContain("does not match the pinned digest");
   });
 
+  it("matches a repository digest across the tag and docker.io normalization Docker applies", async () => {
+    const digest = `sha256:${"f".repeat(64)}`;
+    const runtime = await fakeRuntime({
+      // Docker reports RepoDigests fully qualified, so the pinned reference must be normalized to match.
+      [`aidd/proxy:v1@${digest}`]: { Id: PROXY_ID, RepoDigests: [`docker.io/aidd/proxy@${digest}`] },
+      [`busybox@${digest}`]: { Id: PROXY_ID, RepoDigests: [`docker.io/library/busybox@${digest}`] },
+      [`index.docker.io/aidd/proxy@${digest}`]: { Id: PROXY_ID, RepoDigests: [`docker.io/aidd/proxy@${digest}`] },
+    });
+
+    const checks = await checkImagePins(runtime, [
+      { role: "proxy", ref: `aidd/proxy:v1@${digest}` },
+      { role: "proxy", ref: `busybox@${digest}` },
+      { role: "proxy", ref: `index.docker.io/aidd/proxy@${digest}` },
+    ]);
+
+    expect(checks.map((check) => check.ok)).toEqual([true, true, true]);
+  });
+
+  it("refuses a matching digest that belongs to a different repository", async () => {
+    const digest = `sha256:${"f".repeat(64)}`;
+    const runtime = await fakeRuntime({
+      [`aidd/other@${digest}`]: { Id: PROXY_ID, RepoDigests: [`docker.io/aidd/proxy@${digest}`] },
+    });
+
+    const checks = await checkImagePins(runtime, [{ role: "proxy", ref: `aidd/other@${digest}` }]);
+
+    expect(checks[0]).toMatchObject({ ok: false, problem: "no local repository digest matches the pinned reference" });
+  });
+
   it("extracts the digest from either reference form", () => {
     expect(digestOf(RUNNER_ID)).toBe(RUNNER_ID);
     expect(digestOf(PULLED_REF)).toBe(`sha256:${"c".repeat(64)}`);
