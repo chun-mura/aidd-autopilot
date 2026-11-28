@@ -1,0 +1,171 @@
+import { constants } from "node:fs";
+import { chmod, mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
+
+/**
+ * Publish stage: pushes one verified branch tip to one branch of one repository.
+ * It holds a single credential, never falls back to another one, and never forces.
+ */
+
+export type PublishErrorCode =
+  | "invalid-input"
+  | "branch-refused"
+  | "remote-refused"
+  | "token-invalid"
+  | "token-expiry-unparsable"
+  | "token-expired"
+  | "bundle-invalid"
+  | "tip-mismatch"
+  | "push-failed"
+  | "timeout";
+
+export class PublishError extends Error {
+  constructor(readonly code: PublishErrorCode, message: string) {
+    super(message);
+    this.name = "PublishError";
+  }
+}
+
+export interface PublishCredential {
+  token: string;
+  /** RFC 3339 timestamp with an explicit offset, e.g. 2026-12-31T00:00:00Z. */
+  expiresAt: string;
+}
+
+export interface PublishOptions {
+  bundlePath: string;
+  branch: string;
+  expectedTip: string;
+  remote: string;
+  credential: PublishCredential;
+  now?: Date;
+  scratchDirectory?: string;
+  timeoutMs?: number;
+  /**
+   * Test-only. Accepts an absolute local repository path as the remote. The CLI
+   * never sets it, so production remotes are limited to https://github.com/<owner>/<repo>.git.
+   */
+  testing?: { allowLocalRemote: true };
+}
+
+export interface PublishResult {
+  branch: string;
+  tip: string;
+}
+
+const TOKEN_ENVIRONMENT_NAME = "AIDD_PUBLISH_TOKEN";
+const PRODUCTION_REMOTE = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\.git$/;
+const EXPIRY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const TOKEN = /^[\x21-\x7e]{1,4096}$/;
+
+export function isProductionRemote(remote: string): boolean {
+  return PRODUCTION_REMOTE.test(remote);
+}
+
+export async function publishBranch(options: PublishOptions): Promise<PublishResult> {
+  if (!isAllowedBranch(options.branch)) throw new PublishError("branch-refused", "Branch is not an allowed aidd/ branch");
+  if (!isObjectId(options.expectedTip)) throw new PublishError("invalid-input", "Expected tip must be a full commit id");
+  checkRemote(options.remote, options.testing);
+  checkCredential(options.credential, options.now ?? new Date());
+
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const ref = `refs/heads/${options.branch}`;
+  const scratch = await mkdtemp(join(options.scratchDirectory ?? tmpdir(), "aidd-publish-"));
+  try {
+    const repository = join(scratch, "repository.git");
+    await mkdir(repository, { mode: 0o700 });
+    await git(["init", "--quiet", "--bare", "."], repository, timeoutMs, "bundle-invalid");
+    await git(
+      ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", resolve(options.bundlePath), `${ref}:${ref}`],
+      repository,
+      timeoutMs,
+      "bundle-invalid",
+    );
+    const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, timeoutMs, "bundle-invalid")).stdout.trim();
+    if (tip !== options.expectedTip) throw new PublishError("tip-mismatch", "Bundle tip does not match the expected tip");
+
+    const askpass = join(scratch, "askpass.sh");
+    await writeExecutable(askpass, [
+      "#!/bin/sh",
+      "case \"$1\" in",
+      "  Username*) printf '%s\\n' x-access-token ;;",
+      `  *) printf '%s\\n' "$${TOKEN_ENVIRONMENT_NAME}" ;;`,
+      "esac",
+      "",
+    ].join("\n"));
+
+    // Only the push process sees the token. Credential helpers are cleared so that no
+    // other source of credentials can answer in its place.
+    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", {
+      GIT_ASKPASS: askpass,
+      [TOKEN_ENVIRONMENT_NAME]: options.credential.token,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "credential.helper",
+      GIT_CONFIG_VALUE_0: "",
+    });
+    return { branch: options.branch, tip };
+  } catch (error: unknown) {
+    throw redact(error, options.credential.token);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+function checkRemote(remote: string, testing: PublishOptions["testing"]): void {
+  if (testing?.allowLocalRemote === true && isAbsolute(remote) && !remote.includes("@")) return;
+  if (!isProductionRemote(remote)) {
+    throw new PublishError("remote-refused", "Remote must be https://github.com/<owner>/<repo>.git");
+  }
+}
+
+function checkCredential(credential: PublishCredential, now: Date): void {
+  if (!TOKEN.test(credential.token)) throw new PublishError("token-invalid", "Credential token is malformed");
+  if (!EXPIRY.test(credential.expiresAt) || !Number.isFinite(Date.parse(credential.expiresAt))) {
+    throw new PublishError("token-expiry-unparsable", "Credential expiry is not a valid timestamp");
+  }
+  if (Date.parse(credential.expiresAt) <= now.getTime()) {
+    throw new PublishError("token-expired", "Credential has expired");
+  }
+}
+
+async function git(
+  arguments_: string[],
+  cwd: string,
+  timeoutMs: number,
+  failureCode: PublishErrorCode,
+  env: Record<string, string> = {},
+) {
+  try {
+    return await runGit(arguments_, { cwd, timeoutMs, env });
+  } catch (error: unknown) {
+    if (error instanceof GitCommandError && error.kind === "timeout") {
+      throw new PublishError("timeout", "Git operation timed out");
+    }
+    if (error instanceof GitCommandError) throw new PublishError(failureCode, failureMessage(failureCode));
+    throw error;
+  }
+}
+
+function failureMessage(code: PublishErrorCode): string {
+  return code === "push-failed" ? "Push was rejected or failed" : "Bundle could not be read or fetched";
+}
+
+/** Removes the token from anything that might be printed, including an unexpected error text. */
+function redact(error: unknown, token: string): unknown {
+  if (error instanceof PublishError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes(token)) return new PublishError("push-failed", "Publish failed");
+  return error;
+}
+
+async function writeExecutable(path: string, contents: string): Promise<void> {
+  const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o700);
+  try {
+    await handle.writeFile(contents);
+  } finally {
+    await handle.close();
+  }
+  await chmod(path, 0o700);
+}

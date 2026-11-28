@@ -1,9 +1,9 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { FileRunArtifacts } from "../src/file-run-artifacts.js";
+import { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts } from "../src/file-run-artifacts.js";
 
 const roots: string[] = [];
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
@@ -38,6 +38,61 @@ describe("FileRunArtifacts", () => {
 
     await expect(artifacts.readResult("run-1")).resolves.toEqual(expected);
     expect(JSON.parse(await readFile(join(root, "run-1", expected.manifest!.file), "utf8"))).toMatchObject({ schema_version: 1 });
+  });
+
+  it("refuses a result.json larger than the result byte cap before parsing it", async () => {
+    const root = await temporaryRoot();
+    const artifacts = new FileRunArtifacts(root, { maxResultBytes: 64 });
+    await artifacts.writeRequest(request(join(root, "run-1")));
+    await writeBundle(join(root, "run-1"));
+
+    await expect(artifacts.readResult("run-1")).rejects.toThrow("too large");
+  });
+
+  it("refuses an artifact larger than the per-file cap", async () => {
+    const root = await temporaryRoot();
+    const artifacts = new FileRunArtifacts(root, { maxArtifactBytes: 3 });
+    await artifacts.writeRequest(request(join(root, "run-1")));
+    await writeBundle(join(root, "run-1"));
+
+    await expect(artifacts.readResult("run-1")).rejects.toThrow("too large");
+  });
+
+  it("refuses more artifacts than the count cap", async () => {
+    const root = await temporaryRoot();
+    const artifacts = new FileRunArtifacts(root, { maxArtifactCount: 0 });
+    await artifacts.writeRequest(request(join(root, "run-1")));
+    await writeBundle(join(root, "run-1"));
+
+    await expect(artifacts.readResult("run-1")).rejects.toThrow("too many");
+  });
+
+  it("refuses artifacts whose combined size exceeds the total cap", async () => {
+    const root = await temporaryRoot();
+    const artifacts = new FileRunArtifacts(root, { maxTotalBytes: 3 });
+    await artifacts.writeRequest(request(join(root, "run-1")));
+    await writeBundle(join(root, "run-1"));
+
+    await expect(artifacts.readResult("run-1")).rejects.toThrow("total");
+  });
+
+  it("refuses an artifact that is a symlink, even when its target has the right bytes", async () => {
+    const root = await temporaryRoot();
+    const artifacts = new FileRunArtifacts(root);
+    await artifacts.writeRequest(request(join(root, "run-1")));
+    await writeBundle(join(root, "run-1"));
+    const outside = join(root, "outside.ndjson");
+    await writeFile(outside, "event\n");
+    await chmod(join(root, "run-1", "events.ndjson"), 0o600);
+    await rm(join(root, "run-1", "events.ndjson"));
+    await symlink(outside, join(root, "run-1", "events.ndjson"));
+
+    await expect(artifacts.readResult("run-1")).rejects.toThrow();
+  });
+
+  it("keeps the default limits when none are given", () => {
+    expect(DEFAULT_RUN_ARTIFACT_LIMITS.maxResultBytes).toBeGreaterThan(0);
+    expect(DEFAULT_RUN_ARTIFACT_LIMITS.maxArtifactCount).toBeGreaterThan(0);
   });
 });
 
