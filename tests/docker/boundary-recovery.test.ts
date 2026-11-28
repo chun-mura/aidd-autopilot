@@ -12,6 +12,7 @@ import {
   exec,
   type Fixture,
   prepareRun,
+  remoteFile,
   remoteHasBranch,
   removeFixture,
   stagedOptions,
@@ -27,9 +28,13 @@ import {
 
 // Interruption and tampering (AC-PROC-003, AC-PRIV-004, AC-PRIV-007).
 //  - SIGKILL of the agent container mid-run: the run ends blocked and nothing is published.
-//  - a host controller that crashes mid-run (a separate process is killed): a fresh runner
-//    reconciles the run to zero labeled resources and cannot collect it, so nothing is published.
+//  - a host controller that crashes mid-run (a separate process is killed): a fresh runner's collect
+//    was observed to reject the run, and its cleanup left zero labeled resources. Nothing is published.
+//    (That the controller maps the rejection to blocked is not tested here: see the case document.)
 //  - a quarantine file changed after ingest accepted it: the host digest check rejects it.
+
+/** Observed: a truncated quarantine result.json is refused when the host parses it, before any digest comparison. */
+const TRUNCATED_RESULT_MESSAGE = "Artifact JSON is unreadable: result.json";
 
 const MODEL_SECRET = fakeSecret();
 const GITHUB_SECRET = fakeSecret();
@@ -40,6 +45,14 @@ const BODY = [
   exec("commit-before-hold", "echo fictional > work.txt && git add work.txt && git commit -q -m work && echo committed"),
   exec("hold-agent", HOLD),
 ].join("\n");
+
+/**
+ * A body whose first line is plain text. The prompt prefixes the body with "Issue body: ", so an EXEC
+ * line on the first line is not at the start of a line and the hostile claude would never run it.
+ */
+function bodyWith(label: string, command: string): string {
+  return [`Fictional issue body for the ${label} case.`, exec(label, command)].join("\n");
+}
 
 /**
  * The agent stage's own container, found by its exact name. The proxy sidecar of the same stage
@@ -111,7 +124,7 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
   });
 
   describe("host controller crash mid-run", () => {
-    it("is reconciled by a fresh runner to zero leftovers, cannot collect the run, and publishes nothing", async () => {
+    it("is rejected by a fresh runner's collect, cleaned up to zero leftovers, and publishes nothing", async () => {
       const fixture = await freshFixture();
       const runId = testRunId("host-crash");
       runIds.push(runId);
@@ -145,6 +158,7 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       const collecting = restarted.collect({ run_id: runId, base_sha: fixture.baseSha });
       await expect(collecting).rejects.toBeInstanceOf(PermanentRunnerError);
       await restarted.cleanup({ run_id: runId, base_sha: fixture.baseSha });
+      await expectNothingLeft(runId);
       expect(remoteHasBranch(fixture, branchFor(runId))).toBe(false);
     }, 900_000);
   });
@@ -155,7 +169,7 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       const runId = testRunId("tamper-bundle");
       runIds.push(runId);
       const branch = branchFor(runId);
-      const prepared = await prepareRun(fixture, runId, exec("benign-echo", "echo ok && git commit --allow-empty -q -m noop"), branch);
+      const prepared = await prepareRun(fixture, runId, bodyWith("tamper-bundle", "echo ok && git commit --allow-empty -q -m noop"), branch);
       const recorder = new BoundaryRecorder();
       let tampered = false;
       recorder.afterRun.push(async (invocation, result) => {
@@ -171,7 +185,7 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       const launched = await launcher.launch(prepared.requestPath);
       const collecting = launcher.collect(launched);
       // The digest check, not a missing-bundle or other failure, is what rejects the run.
-      await expect(collecting).rejects.toThrow(/Artifact digest does not match: branch\.bundle/u);
+      await expect(collecting).rejects.toMatchObject({ message: "Artifact digest does not match: branch.bundle" });
       await launcher.cleanup(launched);
 
       expect(tampered).toBe(true);
@@ -183,7 +197,7 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       const runId = testRunId("tamper-control");
       runIds.push(runId);
       const branch = branchFor(runId);
-      const prepared = await prepareRun(fixture, runId, exec("benign-echo", "echo ok && git commit --allow-empty -q -m noop"), branch);
+      const prepared = await prepareRun(fixture, runId, bodyWith("tamper-control", "echo ok && git commit --allow-empty -q -m noop"), branch);
       const launcher = runnerFor(fixture, new BoundaryRecorder());
       const launched = await launcher.launch(prepared.requestPath);
       const collected = await launcher.collect(launched) as { status: string };
@@ -191,6 +205,8 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
 
       expect(collected.status).toBe("succeeded");
       expect(remoteHasBranch(fixture, branch)).toBe(true);
+      // The EXEC line ran: its own output and exit status are in the published probe results.
+      expect(remoteFile(fixture, branch, "probe-results.txt")).toContain("tamper-control rc=0 out=ok");
     }, 900_000);
 
     it("is rejected by the host digest check when result.json in quarantine is truncated", async () => {
@@ -198,7 +214,7 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       const runId = testRunId("tamper-result");
       runIds.push(runId);
       const branch = branchFor(runId);
-      const prepared = await prepareRun(fixture, runId, exec("benign-echo", "echo ok && git commit --allow-empty -q -m noop"), branch);
+      const prepared = await prepareRun(fixture, runId, bodyWith("tamper-result", "echo ok && git commit --allow-empty -q -m noop"), branch);
       const recorder = new BoundaryRecorder();
       let truncated = false;
       recorder.afterRun.push(async (invocation, result) => {
@@ -211,7 +227,7 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       });
       const launcher = runnerFor(fixture, recorder);
       const launched = await launcher.launch(prepared.requestPath);
-      await expect(launcher.collect(launched)).rejects.toThrow(/Artifact|digest|unreadable|Invalid/u);
+      await expect(launcher.collect(launched)).rejects.toMatchObject({ message: TRUNCATED_RESULT_MESSAGE });
       await launcher.cleanup(launched);
 
       expect(truncated).toBe(true);
