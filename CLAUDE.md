@@ -32,6 +32,7 @@ npm run typecheck
 npm run test:e2e
 npm run test:docker          # real Docker; sets AIDD_DOCKER_TESTS=1; needs images built first
 scripts/build-image.sh
+scripts/update-vendor.sh <name> <commit>   # raise a vendored plugin pin (aidd, superpowers); README "プラグインの pin を上げる"
 npm --prefix apps/controller run build
 bin/aidd-autopilot controller tick
 bin/aidd-autopilot controller status
