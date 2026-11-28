@@ -646,6 +646,17 @@ describe("Controller", () => {
     expect(ports.runner.launches).toBe(1);
   });
 
+  it("names the last retryable cause in the notice when the retry limit is exhausted", async () => {
+    const ports = makePorts(retryableModelFailure("model API returned 529 overloaded"));
+    ports.limits.max_attempts = 1;
+    const controller = new Controller(ports);
+    await controller.tick();
+
+    await controller.retry("run-1");
+
+    expect(ports.issue.blocked.at(-1)?.message).toBe("Runner retry limit exhausted: model API returned 529 overloaded");
+  });
+
   it("keeps the retry scheduled when persisting the atomic relaunch transition fails", async () => {
     const ports = makePorts(retryableModelFailure("rate limited"));
     const clock = { now: new Date("2026-07-31T00:00:00.000Z") };
