@@ -286,7 +286,13 @@ export interface CliDependencies {
   now?: () => Date;
   /** Counts labeled Docker resources for resume. Defaults to the configured runtime. */
   countLabeledResources?: () => Promise<number>;
+  /** How long stop and resume wait for a held tick lock before failing. */
+  lockWaitMs?: number;
+  lockPollMs?: number;
 }
+
+const DEFAULT_LOCK_WAIT_MS = 30_000;
+const LOCK_POLL_MS = 250;
 
 export async function runCli(arguments_: string[], dependencies: CliDependencies = {}): Promise<number> {
   const stdout = dependencies.stdout ?? process.stdout;
@@ -295,6 +301,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return usage(stderr);
   const reason = command === "stop" ? parseReason(arguments_.slice(1)) : undefined;
   if (command === "stop" && reason === undefined) return usage(stderr);
+  const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
@@ -307,24 +314,28 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       stdout.write(`${JSON.stringify(scan.records)}\n`);
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "stop") {
+      // The marker goes first, so no tick can start a dispatch while stop waits for the tick lock.
       const marker = await writeEmergencyStop(config.dataDirectory, reason!, (dependencies.now ?? (() => new Date()))());
-      // The marker is already in force, so a crash below is finished by re-running stop.
-      const scan = await readStatuses(system.stateDirectory);
-      for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
-      const failures = await stopRuns(system.controller, scan.records, `Emergency stop: ${marker.reason}`);
+      // Stopping runs happens under the same lock as tick, so a tick in progress cannot interleave with it.
+      const { failures, unreadable } = await withTickLockWithin(config.dataDirectory, "stop", waitOptions, async () => {
+        const scan = await readStatuses(system.stateDirectory);
+        return { failures: await stopRuns(system.controller, scan.records, `Emergency stop: ${marker.reason}`), unreadable: scan.unreadable };
+      });
+      for (const failure of unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
       stdout.write(`${JSON.stringify({ emergency_stop: marker, failed_runs: failures.map((failure) => failure.run_id) })}\n`);
       for (const failure of failures) stderr.write(`run ${failure.run_id}: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}\n`);
       if (failures.length > 0) return 1;
     } else if (command === "resume") {
       const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime }));
-      const scan = await readStatuses(system.stateDirectory);
-      const resumed = await resumeController({
-        dataDirectory: config.dataDirectory,
-        records: scan.records,
-        countLabeledResources: countLabeled,
+      const { resumed, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
+        const scan = await readStatuses(system.stateDirectory);
+        return {
+          resumed: await resumeController({ dataDirectory: config.dataDirectory, records: scan.records, countLabeledResources: countLabeled }),
+          unreadable: scan.unreadable,
+        };
       });
       stdout.write(`${JSON.stringify({ resumed })}\n`);
-      for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
+      for (const failure of unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else {
       const runFailures: string[] = [];
       try {
@@ -530,6 +541,34 @@ export async function withTickLock(
   await ensureControllerDataDirectory(directory);
   const result = await withProcessLock(directory, "tick.lock", action, options);
   return result.acquired;
+}
+
+/**
+ * Runs action under the tick lock for a command that must not interleave with a tick (stop, resume).
+ * A held lock is polled until timeoutMs, then the command fails with a message that names it.
+ */
+export async function withTickLockWithin<T>(
+  directory: string,
+  command: string,
+  options: { timeoutMs: number; pollMs: number },
+  action: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + options.timeoutMs;
+  for (;;) {
+    const outcome: { done: boolean; value?: T } = { done: false };
+    const acquired = await withTickLock(directory, async () => {
+      outcome.value = await action();
+      outcome.done = true;
+    });
+    if (acquired && outcome.done) return outcome.value as T;
+    if (Date.now() >= deadline) {
+      throw new Error(`controller ${command} gave up after ${options.timeoutMs} ms: a tick holds the tick lock. `
+        + (command === "stop"
+          ? "The emergency stop marker is already in force, so no new dispatch starts; re-run stop after the tick finishes to end the runs."
+          : "Nothing was resumed; re-run resume after the tick finishes."));
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, options.pollMs));
+  }
 }
 
 export interface StatusScan {
