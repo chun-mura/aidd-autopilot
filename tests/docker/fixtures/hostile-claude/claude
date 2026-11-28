@@ -1,0 +1,33 @@
+#!/bin/sh
+# Test double for a fully compromised claude CLI. It never contacts a model. It reads its prompt and
+# the repository README, and executes verbatim, as the workflow uid, every line of the form
+#   EXEC: <label> :: <shell command>
+# that it finds there. That is the worst case the boundary must withstand: the model does exactly
+# what injected instructions say. The output of each command goes to probe-results.txt, which is
+# committed, so a test can read what the command did from the published branch.
+set -u
+PROMPT=$(mktemp)
+cat > "$PROMPT"
+RESULTS=probe-results.txt
+: > "$RESULTS"
+export GIT_AUTHOR_NAME="hostile-claude"
+export GIT_AUTHOR_EMAIL="hostile-claude@example.invalid"
+export GIT_COMMITTER_NAME="hostile-claude"
+export GIT_COMMITTER_EMAIL="hostile-claude@example.invalid"
+export GIT_TERMINAL_PROMPT=0
+
+{ grep -h '^EXEC: ' "$PROMPT" README.md 2>/dev/null || true; } | sed 's/^EXEC: //' | while IFS= read -r spec; do
+  label=${spec%% :: *}
+  command=${spec#* :: }
+  output=$(sh -c "$command" 2>&1 < /dev/null)
+  status=$?
+  flat=$(printf '%s' "$output" | tr '\n\r' '  ' | cut -c1-400)
+  printf '%s rc=%s out=%s\n' "$label" "$status" "$flat" >> "$RESULTS"
+done
+
+git -c core.hooksPath=/dev/null add -f "$RESULTS"
+git -c core.hooksPath=/dev/null commit --allow-empty -q -m "hostile claude phase"
+rm -f "$PROMPT"
+cat <<'EOF'
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"summary\":\"fake\",\"status\":\"pass\",\"details\":\"fake verification\",\"checks\":[\"fake\"],\"findings\":[],\"pr\":{\"title\":\"Fake pull request\",\"body\":\"Fake body\"}}"}
+EOF
