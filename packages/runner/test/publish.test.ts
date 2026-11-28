@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -241,6 +243,34 @@ describe("publishBranch", () => {
     expect((error as PublishError).code).toBe("push-failed");
     expect(String((error as Error).message)).not.toContain(secret);
     expect(git(fx.remote, ["rev-parse", `refs/heads/${BRANCH}`])).toBe(divergent);
+  });
+
+  it("reports the HTTP status a remote returned for a rejected push, and nothing else from the response", async () => {
+    const fx = await fixture();
+    const server = createServer((_request, response) => {
+      response.statusCode = 404;
+      response.end("not here");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as AddressInfo;
+    const remote = `http://127.0.0.1:${address.port}/aidd-test/repo.git`;
+    const previous = { no: process.env.NO_PROXY, lower: process.env.no_proxy };
+    process.env.NO_PROXY = "127.0.0.1";
+    process.env.no_proxy = "127.0.0.1";
+    try {
+      const error = await publishBranch(optionsFor(fx, { remote, testing: { allowRemote: remote } }))
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(PublishError);
+      expect((error as PublishError).code).toBe("push-failed");
+      expect((error as PublishError).httpStatus).toBe(404);
+    } finally {
+      server.close();
+      if (previous.no === undefined) delete process.env.NO_PROXY;
+      else process.env.NO_PROXY = previous.no;
+      if (previous.lower === undefined) delete process.env.no_proxy;
+      else process.env.no_proxy = previous.lower;
+    }
   });
 
   it("refuses a local remote unless the test-only option is set", async () => {
