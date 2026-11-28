@@ -5,10 +5,11 @@
   "type": "module",
   "exports": "./src/index.ts",
   "bin": {
-    "aidd-autopilot-runner": "./dist/cli.js"
+    "aidd-autopilot-runner": "./dist/cli.js",
+    "aidd-ingest": "./dist/ingest.js"
   },
   "scripts": {
-    "build": "../../node_modules/esbuild/bin/esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.js"
+    "build": "../../node_modules/esbuild/bin/esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.js && ../../node_modules/esbuild/bin/esbuild src/ingest-cli.ts --bundle --platform=node --format=esm --outfile=dist/ingest.js"
   },
   "dependencies": {
     "@aidd-autopilot/contracts": "0.1.0"
