@@ -2,10 +2,12 @@ import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { RunRecord } from "@aidd-autopilot/core";
 import { isUnfinished } from "./emergency-stop.js";
+import { workspacePathFor } from "./run-paths.js";
 
-// Retention for terminal runs. Deletes a run's RunRecord, request and artifact directory, and workspace
-// directory once the record's last state change is older than the cutoff. Non-terminal runs, the
-// emergency-stop marker, the tick lock, and unreadable records are never touched.
+// Retention for terminal runs. Deletes every execution's artifact and workspace directory, then the run's
+// RunRecord, once the record's last state change is older than the cutoff. The record goes last: if a
+// removal fails, the record stays and the next prune finds and finishes the same run. Non-terminal runs,
+// the emergency-stop marker, the tick lock, and unreadable records are never touched.
 
 export const PRUNE_MODES = ["production", "shadow"] as const;
 
@@ -14,6 +16,8 @@ export interface PruneOptions {
   olderThanDays: number;
   now: Date;
   dryRun: boolean;
+  /** Removes one directory tree. Injected by tests to fail a removal; defaults to recursive force removal. */
+  removeTree?: (path: string) => Promise<void>;
 }
 
 export interface PruneCounts {
@@ -39,6 +43,7 @@ export interface PruneResult {
 }
 
 type RecordView = Pick<RunRecord, "run_id" | "state" | "state_changed_at" | "runner_cleanup_completed" | "pending_notice"> & {
+  execution_ids?: unknown;
   request?: { workspace?: { working_dir?: unknown; artifact_dir?: unknown } };
 };
 
@@ -80,19 +85,46 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
         continue;
       }
       const artifactsRoot = join(options.dataDirectory, mode, "artifacts");
-      const artifactDirectory = ownedPath(record.request?.workspace?.artifact_dir, artifactsRoot) ?? join(artifactsRoot, record.run_id);
-      const workspaceDirectory = ownedPath(record.request?.workspace?.working_dir, join(options.dataDirectory, mode, "workspaces"));
+      const workspacesRoot = join(options.dataDirectory, mode, "workspaces");
+      const executions = executionIds(record);
+      const artifactDirectories = unique([
+        ownedPath(record.request?.workspace?.artifact_dir, artifactsRoot) ?? join(artifactsRoot, record.run_id),
+        ...executions.map((executionId) => join(artifactsRoot, executionId)),
+      ]);
+      const workspaceDirectories = unique([
+        ownedPath(record.request?.workspace?.working_dir, workspacesRoot),
+        ...executions.map((executionId) => workspacePathFor(workspacesRoot, executionId)),
+      ].filter((path): path is string => path !== undefined));
+      const existingArtifacts = await existingPaths(artifactDirectories);
+      const existingWorkspaces = await existingPaths(workspaceDirectories);
       result.candidates.push({ mode, run_id: record.run_id, state_changed_at: record.state_changed_at });
       result.deleted.runs += 1;
-      if (artifactDirectory !== undefined && await exists(artifactDirectory)) result.deleted.artifacts += 1;
-      if (workspaceDirectory !== undefined && await exists(workspaceDirectory)) result.deleted.workspaces += 1;
+      result.deleted.artifacts += existingArtifacts.length;
+      result.deleted.workspaces += existingWorkspaces.length;
       if (options.dryRun) continue;
+      const removeTree = options.removeTree ?? ((path: string) => rm(path, { recursive: true, force: true }));
+      for (const path of [...existingArtifacts, ...existingWorkspaces]) await removeTree(path);
       await rm(join(runsDirectory, name), { force: true });
-      if (artifactDirectory !== undefined) await rm(artifactDirectory, { recursive: true, force: true });
-      if (workspaceDirectory !== undefined) await rm(workspaceDirectory, { recursive: true, force: true });
     }
   }
   return result;
+}
+
+/** Every execution of a run: the original run id, then each retry's execution id. Only safe ids are kept. */
+function executionIds(record: RecordView): string[] {
+  const recorded = Array.isArray(record.execution_ids) ? record.execution_ids : [];
+  return unique([record.run_id, ...recorded.filter((id): id is string => typeof id === "string")])
+    .filter((id) => SAFE_RUN_ID.test(id));
+}
+
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+async function existingPaths(paths: string[]): Promise<string[]> {
+  const found: string[] = [];
+  for (const path of paths) if (await exists(path)) found.push(path);
+  return found;
 }
 
 function isTerminalState(state: string): boolean {
