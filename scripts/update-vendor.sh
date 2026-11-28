@@ -3,10 +3,12 @@
 # Usage: scripts/update-vendor.sh <name> <40-hex commit>
 #
 # The repository is the one recorded in image/vendor/LOCK.json for <name>; it cannot be overridden
-# here. The commit is exported into a scratch directory and its Git tree is recomputed with the same
-# hashing that scripts/build-image.sh uses. The vendor directory, the commit object under
-# image/vendor/provenance/ and LOCK.json are replaced only after all three agree. If the final check
-# fails, the previous files are restored. Run scripts/build-image.sh afterwards to rebuild the image.
+# here. The commit is exported as raw blobs into a scratch directory, and its Git tree is recomputed
+# with the same hashing that scripts/build-image.sh uses. The export must also survive the repository's
+# .gitignore, because an ignored file would be missing from the commit. Only then is the new state
+# staged next to the old one and swapped in with same-filesystem renames, LOCK.json last. If anything
+# fails, or the process gets INT or TERM, the previous files are renamed back. A process that is killed
+# without a trap can leave a mixed state; README "プラグインの pin を上げる" describes the recovery.
 set -euo pipefail
 SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/lib/vendor.sh
@@ -36,7 +38,43 @@ vendor_path="$VENDOR_ROOT/$directory"
 commit_path="$VENDOR_ROOT/$commit_object"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/aidd-update-vendor.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+# Staging lives inside image/ so that the final renames stay on one filesystem. The Dockerfile copies
+# only image/vendor, so a leftover here cannot reach the image.
+stage_root="$AP_ROOT/image/.update-vendor.$$"
+swap_started=0
+swap_done=0
+
+restore_previous() {
+  local previous="$stage_root/previous"
+  # An item is restored only if it was moved out; an item not yet moved is still in place.
+  if [ -e "$previous/vendor" ]; then
+    rm -rf "$vendor_path"
+    mv "$previous/vendor" "$vendor_path"
+  fi
+  if [ -e "$previous/commit" ]; then
+    rm -f "$commit_path"
+    mv "$previous/commit" "$commit_path"
+  fi
+  if [ -e "$previous/LOCK.json" ]; then
+    rm -f "$LOCK_PATH"
+    mv "$previous/LOCK.json" "$LOCK_PATH"
+  fi
+}
+
+cleanup() {
+  local status=$?
+  if [ "$swap_started" = 1 ] && [ "$swap_done" = 0 ]; then
+    if restore_previous; then
+      echo "update-vendor: the previous $name vendor state was restored" >&2
+    else
+      echo "update-vendor: restore failed; see README recovery for image/vendor" >&2
+    fi
+  fi
+  rm -rf "$work" "$stage_root"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 git clone -q --no-checkout -- "$repository" "$work/source" || fail "clone failed: $repository"
 git -C "$work/source" cat-file -e "$commit^{commit}" 2>/dev/null \
@@ -65,6 +103,19 @@ manifest="$export_path/.claude-plugin/plugin.json"
 new_version="$(jq -r '.version // empty' "$manifest")"
 [[ "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "plugin.json version is not semver: $new_version"
 
+# The repository's ignore rules decide what git would commit. Check the export under those rules,
+# with the repository's own .gitignore files copied to the same relative paths, so that a file the
+# commit would silently drop is refused before anything is replaced.
+ignore_root="$work/ignore-check"
+mkdir -p "$ignore_root/image/vendor"
+cp "$SCRIPT_ROOT/.gitignore" "$ignore_root/.gitignore"
+cp -R "$export_path" "$ignore_root/image/vendor/$directory"
+git init -q "$ignore_root"
+(cd "$ignore_root" && find "image/vendor/$directory" -type f) > "$work/ignore-paths"
+ignored="$(git -C "$ignore_root" check-ignore --no-index --stdin < "$work/ignore-paths" || true)"
+[ -z "$ignored" ] \
+  || fail "the repository's .gitignore would ignore files in the new tree, so the commit would drop them: $(head -n 3 <<< "$ignored" | tr '\n' ' ')"
+
 git -C "$work/source" cat-file commit "$commit" > "$work/commit-object"
 [ "$(git hash-object -t commit "$work/commit-object")" = "$commit" ] \
   || fail "commit object does not hash to $commit"
@@ -76,27 +127,29 @@ jq --arg name "$name" --arg commit "$commit" --arg tree "$new_tree" --arg versio
   "$LOCK_PATH" > "$work/LOCK.json"
 vendor_check_lock "$work/LOCK.json" || fail "updated LOCK.json does not pass the schema check"
 
-cp -Rp "$vendor_path" "$work/previous-vendor"
-cp -p "$commit_path" "$work/previous-commit"
-cp -p "$LOCK_PATH" "$work/previous-LOCK.json"
-restore_previous() {
-  rm -rf "$vendor_path"
-  cp -Rp "$work/previous-vendor" "$vendor_path"
-  cp -p "$work/previous-commit" "$commit_path"
-  cp -p "$work/previous-LOCK.json" "$LOCK_PATH"
-}
-replace_vendor() {
-  rm -rf "$vendor_path" \
-    && cp -R "$export_path" "$vendor_path" \
-    && cp "$work/commit-object" "$commit_path" \
-    && cp "$work/LOCK.json" "$LOCK_PATH" \
-    && vendor_verify_source "$VENDOR_ROOT" "$directory" "$commit" "$new_tree" "$commit_object" \
-    && vendor_check_lock "$LOCK_PATH"
-}
-if ! replace_vendor; then
-  restore_previous
-  fail "final check failed; the previous $name vendor state was restored"
-fi
+# Stage the complete new state under image/ and verify it there before anything is renamed.
+mkdir -p "$stage_root/vendor/provenance" "$stage_root/previous"
+cp -R "$export_path" "$stage_root/vendor/$directory"
+cp "$work/commit-object" "$stage_root/vendor/$commit_object"
+cp "$work/LOCK.json" "$stage_root/vendor/LOCK.json"
+vendor_check_lock "$stage_root/vendor/LOCK.json" || fail "staged LOCK.json does not pass the schema check"
+vendor_verify_source "$stage_root/vendor" "$directory" "$commit" "$new_tree" "$commit_object" \
+  || fail "staged vendor does not match the commit"
+
+# Swap. Each rename is on one filesystem. The previous files are kept under previous/ until the
+# final check passes, and LOCK.json moves last, so the old pin stays in force until the new one is
+# complete.
+swap_started=1
+mv "$vendor_path" "$stage_root/previous/vendor"
+mv "$stage_root/vendor/$directory" "$vendor_path"
+mv "$commit_path" "$stage_root/previous/commit"
+mv "$stage_root/vendor/$commit_object" "$commit_path"
+mv "$LOCK_PATH" "$stage_root/previous/LOCK.json"
+mv "$stage_root/vendor/LOCK.json" "$LOCK_PATH"
+vendor_verify_source "$VENDOR_ROOT" "$directory" "$commit" "$new_tree" "$commit_object" \
+  || fail "final check failed"
+vendor_check_lock "$LOCK_PATH" || fail "final LOCK.json does not pass the schema check"
+swap_done=1
 
 echo "update-vendor: $name $old_commit ($old_version) -> $commit ($new_version)"
 echo "update-vendor: run scripts/build-image.sh to rebuild the runner image"
