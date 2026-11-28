@@ -25,6 +25,8 @@ export interface ProduceOptions {
   corruptBundle?: boolean;
   /** Extra commit content, e.g. a workflow file, added on the branch after base. */
   branchFiles?: Record<string, string | Buffer>;
+  /** Content committed to main before the branch, so it is history the bundle carries but the branch does not add. */
+  baseFiles?: Record<string, string | Buffer>;
   events?: string[];
   roots: string[];
 }
@@ -36,7 +38,10 @@ export interface ProduceOptions {
 export async function produceRun(options: ProduceOptions): Promise<ProducedRun> {
   const root = await temporaryDirectory(options.roots);
   const workspace = join(root, "work");
-  const { base } = await makeRepository(workspace);
+  let { base } = await makeRepository(workspace);
+  for (const [path, contents] of Object.entries(options.baseFiles ?? {})) {
+    base = await commitFile(workspace, path, contents, `base ${path}`);
+  }
   git(workspace, ["checkout", "-q", "-b", FIXTURE_BRANCH]);
   const files = options.branchFiles ?? { "src/feature.txt": "feature\n" };
   let tip = base;

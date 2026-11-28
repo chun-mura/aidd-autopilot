@@ -6,13 +6,14 @@ import { DEFAULT_INGEST_LIMITS, IngestUsageError, ingestRun, type IngestLimits, 
 export const INGEST_EXIT = { accept: 0, reject: 1, usage: 2, internal: 3 } as const;
 
 const USAGE = "Usage: aidd-ingest --input <dir> --output <dir> --base <sha> --branch <aidd/...> "
-  + "[--scratch-dir <dir>] [--max-total-bytes n] [--max-files n] [--max-file-bytes n] "
+  + "[--scratch-dir <dir>] [--max-total-bytes n] [--max-files n] [--max-file-bytes n] [--max-bundle-bytes n] "
   + "[--max-json-depth n] [--max-json-bytes n] [--wall-clock-ms n] [--auto-exec-path <pattern>]...\n";
 
 const NUMERIC_FLAGS: Record<string, keyof IngestLimits> = {
   "--max-total-bytes": "maxTotalBytes",
   "--max-files": "maxFiles",
   "--max-file-bytes": "maxFileBytes",
+  "--max-bundle-bytes": "maxBundleBytes",
   "--max-json-depth": "maxJsonDepth",
   "--max-json-bytes": "maxJsonBytes",
   "--wall-clock-ms": "wallClockMs",

@@ -19,10 +19,16 @@ export const EVENTS_FILE = "events.ndjson";
 export const BUNDLE_FILE = "branch.bundle";
 
 export interface IngestLimits {
-  /** Sum of raw file bytes, and also of uncompressed object bytes reachable from the bundle. */
+  /**
+   * Sum of raw bytes of every file except the bundle, and separately the uncompressed size of the
+   * objects in `base..tip` (the history the branch adds). History below base is not counted.
+   */
   maxTotalBytes: number;
   maxFiles: number;
+  /** Per-file limit for every file except the bundle. */
   maxFileBytes: number;
+  /** Size limit for the bundle file. It carries the full history, so it is sized separately. */
+  maxBundleBytes: number;
   maxJsonDepth: number;
   maxJsonBytes: number;
   wallClockMs: number;
@@ -44,6 +50,7 @@ export const DEFAULT_INGEST_LIMITS: IngestLimits = {
   maxTotalBytes: 64 * 1024 * 1024,
   maxFiles: 64,
   maxFileBytes: 32 * 1024 * 1024,
+  maxBundleBytes: 512 * 1024 * 1024,
   maxJsonDepth: 32,
   maxJsonBytes: 1024 * 1024,
   wallClockMs: 120_000,
@@ -251,19 +258,23 @@ async function readInput(
     else if (stats.isDirectory()) reasons.push(`unexpected-directory:${name}`);
     else if (!stats.isFile()) reasons.push(`special-file:${name}`);
     else if (stats.nlink > 1) reasons.push(`hardlink:${name}`);
-    else if (stats.size > limits.maxFileBytes) reasons.push(`too-large:${name}`);
+    else if (stats.size > fileLimit(name, limits)) reasons.push(`too-large:${name}`);
     else sizes.set(name, stats.size);
   }
   if (reasons.length > 0) return new Map();
-  const total = [...sizes.values()].reduce((sum, size) => sum + size, 0);
+  const total = [...sizes].filter(([name]) => name !== BUNDLE_FILE).reduce((sum, [, size]) => sum + size, 0);
   if (total > limits.maxTotalBytes) throw new Rejection("total-too-large");
 
   const contents = new Map<string, Buffer>();
   for (const name of sizes.keys()) {
     budget.remainingMs();
-    contents.set(name, await readRegularFile(join(directory, name), name, limits.maxFileBytes, reasons));
+    contents.set(name, await readRegularFile(join(directory, name), name, fileLimit(name, limits), reasons));
   }
   return contents;
+}
+
+function fileLimit(name: string, limits: IngestLimits): number {
+  return name === BUNDLE_FILE ? limits.maxBundleBytes : limits.maxFileBytes;
 }
 
 async function readRegularFile(path: string, name: string, maxBytes: number, reasons: string[]): Promise<Buffer> {
@@ -368,7 +379,7 @@ async function verifyBundle(
   const repository = join(scratch, "repository.git");
   await mkdir(repository, { mode: 0o700 });
   const ref = `refs/heads/${options.branch}`;
-  const git = (arguments_: string[], allowed: number[] = [0]) => gitStep(arguments_, repository, budget, allowed);
+  const git = (arguments_: string[], allowed: number[] = [0], input?: string) => gitStep(arguments_, repository, budget, allowed, input);
 
   await git(["init", "--quiet", "--bare", "."]);
   await git(["bundle", "verify", bundlePath]);
@@ -389,12 +400,19 @@ async function verifyBundle(
   const ancestor = await git(["merge-base", "--is-ancestor", options.base, tip], [0, 1]);
   if (ancestor.exitCode !== 0) throw new Rejection("not-descendant");
 
-  // Expanded size: object headers give the uncompressed size without inflating the blobs.
-  const objectSizes = (await git(["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"])).stdout
+  // Expanded size of what the branch adds: object headers give the uncompressed size without
+  // inflating the blobs. Objects below base come with the full-history bundle and are not counted.
+  const added = (await git(["rev-list", "--objects", `${options.base}..${tip}`])).stdout
     .split("\n")
     .filter((line) => line.length > 0)
-    .map(Number);
-  if (objectSizes.reduce((sum, size) => sum + size, 0) > limits.maxTotalBytes) {
+    .map((line) => line.split(" ")[0] ?? "");
+  const addedSizes = added.length === 0
+    ? []
+    : (await git(["cat-file", "--batch-check=%(objectsize)"], [0], `${added.join("\n")}\n`)).stdout
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map(Number);
+  if (addedSizes.some((size) => !Number.isSafeInteger(size)) || addedSizes.reduce((sum, size) => sum + size, 0) > limits.maxTotalBytes) {
     throw new Rejection("total-too-large");
   }
 
@@ -408,9 +426,14 @@ async function verifyBundle(
 }
 
 /** Runs git on the untrusted bundle. A timeout ends the whole run; any other failure rejects the bundle. */
-async function gitStep(arguments_: string[], cwd: string, budget: Budget, allowed: number[]) {
+async function gitStep(arguments_: string[], cwd: string, budget: Budget, allowed: number[], input?: string) {
   try {
-    return await runGit(arguments_, { cwd, timeoutMs: budget.remainingMs(), allowedExitCodes: allowed });
+    return await runGit(arguments_, {
+      cwd,
+      timeoutMs: budget.remainingMs(),
+      allowedExitCodes: allowed,
+      ...(input === undefined ? {} : { input }),
+    });
   } catch (error: unknown) {
     if (error instanceof GitCommandError && error.kind === "timeout") throw new BudgetExceeded();
     if (error instanceof GitCommandError) throw new Rejection("bundle-invalid");
@@ -463,7 +486,7 @@ function sha256(bytes: Buffer): string {
 }
 
 function validateLimits(limits: IngestLimits): void {
-  for (const key of ["maxTotalBytes", "maxFiles", "maxFileBytes", "maxJsonDepth", "maxJsonBytes", "wallClockMs"] as const) {
+  for (const key of ["maxTotalBytes", "maxFiles", "maxFileBytes", "maxBundleBytes", "maxJsonDepth", "maxJsonBytes", "wallClockMs"] as const) {
     const value = limits[key];
     if (!Number.isSafeInteger(value) || value < 1) throw new IngestUsageError(`${key} must be a positive integer`);
   }
