@@ -256,9 +256,10 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     if (command === "status") {
       stdout.write(`${JSON.stringify(await readStatuses(system.stateDirectory))}\n`);
     } else {
+      const runFailures: string[] = [];
       try {
         // dry-run is the same tick against shadow adapters: same lock, same gates, same recovery order.
-        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date())));
+        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date()), runFailures));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
@@ -267,6 +268,8 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         const projection = await persistShadowPrediction(system);
         stdout.write(`${JSON.stringify(projection ?? system.shadow.predictedTerminalResult())}\n`);
       }
+      for (const message of runFailures) stderr.write(`${message}\n`);
+      if (runFailures.length > 0) return 1;
     }
     return 0;
   } catch (error: unknown) {
@@ -275,8 +278,14 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   }
 }
 
-async function gatedTick(system: ControllerSystem, config: ControllerConfig, now: () => Date): Promise<void> {
-  await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory));
+async function gatedTick(
+  system: ControllerSystem,
+  config: ControllerConfig,
+  now: () => Date,
+  runFailures: string[],
+): Promise<void> {
+  // Recovery runs before the gates so terminal cleanup proceeds even while dispatch is refused.
+  runFailures.push(...(await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory))).map(describeRunFailure));
   assertProductionReleaseConfig(config, now());
   await assertContainerRuntimeAvailable(config.containerRuntime);
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
@@ -284,8 +293,12 @@ async function gatedTick(system: ControllerSystem, config: ControllerConfig, now
     repository,
     GITHUB_PULL_REQUEST_BASE_BRANCH,
   )));
-  await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory));
+  runFailures.push(...(await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory))).map(describeRunFailure));
   await system.controller.tick();
+}
+
+function describeRunFailure({ run_id, error }: RunFailure): string {
+  return `run ${run_id}: ${error instanceof Error ? error.message : String(error)}`;
 }
 
 async function persistShadowPrediction(system: ControllerSystem): Promise<ShadowProjection | undefined> {
@@ -367,26 +380,47 @@ export async function verifyWorkspaceRepository(directory: string, repository: s
   }
 }
 
+export interface RunFailure {
+  run_id: string;
+  error: unknown;
+}
+
+/** Reconciles every run that needs it. One run's failure is returned, never allowed to stop the others. */
 export async function reconcileExistingRuns(
   controller: Pick<Controller, "reconcile">,
-  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed">>,
-): Promise<void> {
+  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>,
+): Promise<RunFailure[]> {
+  const failures: RunFailure[] = [];
   for (const record of records) {
-    if (record.state === "starting" || record.state === "running" || record.state === "collecting") {
+    const needsReconcile = record.state === "starting"
+      || record.state === "running"
+      || record.state === "collecting"
+      || record.runner_cleanup_completed === false
+      || record.pending_notice !== undefined;
+    if (!needsReconcile) continue;
+    try {
       await controller.reconcile(record.run_id);
-    } else if (record.runner_cleanup_completed === false) {
-      await controller.reconcile(record.run_id);
+    } catch (error: unknown) {
+      failures.push({ run_id: record.run_id, error });
     }
   }
+  return failures;
 }
 
 export async function resumeRetryWaitRuns(
   controller: Pick<Controller, "retry">,
   records: ReadonlyArray<Pick<RunRecord, "run_id" | "state">>,
-): Promise<void> {
+): Promise<RunFailure[]> {
+  const failures: RunFailure[] = [];
   for (const record of records) {
-    if (record.state === "retry_wait") await controller.retry(record.run_id);
+    if (record.state !== "retry_wait") continue;
+    try {
+      await controller.retry(record.run_id);
+    } catch (error: unknown) {
+      failures.push({ run_id: record.run_id, error });
+    }
   }
+  return failures;
 }
 
 function githubRepositoryFromRemote(remote: string): string | undefined {
