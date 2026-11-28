@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { BranchBundleError, createBranchBundle } from "../src/branch-bundle.js";
@@ -99,6 +99,49 @@ describe("createBranchBundle", () => {
       .catch((caught: unknown) => caught);
 
     expect((error as BranchBundleError).code).toBe("invalid-input");
+  });
+
+  it("refuses a workspace that borrows objects from another repository through alternates", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    await mkdir(join(workspace, ".git", "objects", "info"), { recursive: true });
+    await writeFile(join(workspace, ".git", "objects", "info", "alternates"), "/somewhere/else/objects\n");
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile }).catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("unsafe-repository");
+  });
+
+  it("refuses a workspace whose .git is a symbolic link to another repository", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    const linked = join(await temporaryDirectory(roots), "linked");
+    await mkdir(linked);
+    await rename(join(workspace, ".git"), join(linked, ".git"));
+    await symlink(join(linked, ".git"), join(workspace, ".git"));
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile }).catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("unsafe-repository");
+  });
+
+  it("refuses a repository config that includes other files", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    await appendFile(join(workspace, ".git", "config"), "[include]\n\tpath = /etc/hosts\n");
+
+    const error = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile }).catch((caught: unknown) => caught);
+
+    expect((error as BranchBundleError).code).toBe("unsafe-repository");
+  });
+
+  it("ignores replace refs, so a replaced tip still counts its real commits", async () => {
+    const { workspace, base, outFile } = await workspaceOnBranch();
+    const tip = git(workspace, ["rev-parse", "HEAD"]);
+    const parent = git(workspace, ["rev-parse", "HEAD~1"]);
+    // Replacing the tip with its parent would make the branch look like it has no commits after base.
+    git(workspace, ["update-ref", `refs/replace/${tip}`, parent]);
+
+    const result = await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile });
+
+    expect(result).toEqual({ tip, commitCount: 2 });
   });
 
   it("never overwrites an existing output file", async () => {
