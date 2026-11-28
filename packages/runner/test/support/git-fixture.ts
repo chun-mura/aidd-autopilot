@@ -66,7 +66,7 @@ export async function installGitShim(
   const script = [
     "#!/bin/sh",
     sleep.trimEnd(),
-    `{ printf 'ARGV'; for a in "$@"; do printf '\\t%s' "$a"; done; printf '\\n'; env | grep '^GIT_' | sed 's/^/ENV\\t/'; } >> '${logPath}'`,
+    `{ printf 'ARGV'; for a in "$@"; do printf '\\t%s' "$a"; done; printf '\\n'; env | grep '^GIT_' | sed 's/^/ENV\\t/'; printf 'PUBLISH_TOKEN\\t%s\\n' "\${AIDD_PUBLISH_TOKEN-}"; } >> '${logPath}'`,
     `exec '${realGit}' "$@"`,
   ].filter((line) => line.length > 0).join("\n");
   const shimPath = join(binDirectory, "git");
