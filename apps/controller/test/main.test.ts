@@ -11,6 +11,8 @@ import { readPreparedBase } from "@aidd-autopilot/platform-docker";
 import { composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
+// The fixture images are fictional, so the dispatch image check is stubbed here. The real check runs in the docker drill.
+const imagesPinned = async () => undefined;
 
 afterEach(async () => {
   const { rm } = await import("node:fs/promises");
@@ -323,7 +325,7 @@ describe("shadow execution", () => {
     });
 
     const exitCode = await runCli(["dry-run"], {
-      load: async () => config,
+      load: async () => config, verifyImages: imagesPinned,
       compose: () => ({
         controller,
         pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
@@ -352,7 +354,7 @@ describe("production command gate", () => {
 
     expect(() => composeController(config)).not.toThrow();
     const status = captureStream();
-    await expect(runCli(["status"], { load: async () => config, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
+    await expect(runCli(["status"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
     expect(JSON.parse(status.text())).toEqual([]);
 
     for (const command of ["tick", "dry-run"] as const) {
@@ -381,7 +383,7 @@ describe("production command gate", () => {
     const config = { ...controllerConfigAt(directory), egress: "open" as const };
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config as unknown as ControllerConfig,
+      load: async () => config as unknown as ControllerConfig, verifyImages: imagesPinned,
       compose: () => ({
         controller: {
           reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
@@ -426,7 +428,7 @@ describe("production command gate", () => {
     await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config,
+      load: async () => config, verifyImages: imagesPinned,
       compose: () => ({
         controller: {
           reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
@@ -478,7 +480,7 @@ describe("production command gate", () => {
       stateDirectory,
     });
 
-    const exitCode = await runCli(["tick"], { load: async () => config, compose, stderr: stderr.stream, stdout: captureStream().stream });
+    const exitCode = await runCli(["tick"], { load: async () => config, verifyImages: imagesPinned, compose, stderr: stderr.stream, stdout: captureStream().stream });
 
     expect(exitCode).toBe(1);
     expect(calls).toEqual(["reconcile:run-healthy", "protect:owner/repo:main", "tick"]);
@@ -489,7 +491,7 @@ describe("production command gate", () => {
     expect((await stat(quarantined)).mode & 0o777).toBe(0o600);
 
     const status = captureStream();
-    const statusExitCode = await runCli(["status"], { load: async () => config, stdout: status.stream, stderr: captureStream().stream });
+    const statusExitCode = await runCli(["status"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream });
     expect(statusExitCode).toBe(0);
     expect(JSON.parse(status.text()).map((record: { run_id: string }) => record.run_id)).toEqual(["run-healthy"]);
   });
@@ -512,7 +514,7 @@ describe("production command gate", () => {
     const stderr = captureStream();
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config,
+      load: async () => config, verifyImages: imagesPinned,
       compose: () => ({
         controller: {
           reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
@@ -612,7 +614,7 @@ async function runGate(
   const calls: string[] = [];
   const stderr = captureStream();
   const exitCode = await runCli([command], {
-    load: async () => config,
+    load: async () => config, verifyImages: imagesPinned,
     compose: () => ({
       controller: {
         reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
@@ -872,7 +874,7 @@ describe("per-run failure isolation", () => {
     const stderr = captureStream();
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config,
+      load: async () => config, verifyImages: imagesPinned,
       compose: () => ({
         controller: {
           reconcile: async (runId: string) => {

@@ -28,6 +28,7 @@ import {
 } from "@aidd-autopilot/platform-docker";
 import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
+import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
 import { readEmergencyStop, resumeController, stopRuns, writeEmergencyStop } from "./emergency-stop.js";
 
 const EGRESS_POLICY_DIRECTORY = new URL("../../../config/egress/", import.meta.url);
@@ -263,7 +264,8 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     store: new FileRunStore(stateDirectory),
     artifacts,
     workflow: { id: "aidd", version: "1" },
-    runnerImageDigest: config.runnerImage.slice(config.runnerImage.lastIndexOf("@") + 1),
+    runnerImageDigest: digestOf(config.runnerImage),
+    proxyImageDigest: digestOf(config.proxyImage),
     adapterVersions: { issue: "github-0.1.0", runner: shadowMode ? "shadow-staged-0.1.0" : "docker-staged-0.1.0" },
     limits: config.limits,
     workspace: (task, runId) => ({
@@ -289,6 +291,8 @@ export interface CliDependencies {
   /** How long stop and resume wait for a held tick lock before failing. */
   lockWaitMs?: number;
   lockPollMs?: number;
+  /** Dispatch-time image check. Defaults to the local Docker inspection of both pinned images. */
+  verifyImages?: (config: ControllerConfig) => Promise<void>;
 }
 
 const DEFAULT_LOCK_WAIT_MS = 30_000;
@@ -336,11 +340,16 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       });
       stdout.write(`${JSON.stringify({ resumed })}\n`);
       for (const failure of unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
+    } else if (command === "verify-images") {
+      const checks = await checkImagePins(config.containerRuntime, pinnedImages(config));
+      stdout.write(`${JSON.stringify(checks)}\n`);
+      for (const check of checks.filter((candidate) => !candidate.ok)) stderr.write(`${check.role} image ${check.ref}: ${check.problem}\n`);
+      if (checks.some((check) => !check.ok)) return 1;
     } else {
       const runFailures: string[] = [];
       try {
         // dry-run is the same tick against shadow adapters: same lock, same gates, same recovery order.
-        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date()), runFailures));
+        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date()), runFailures, dependencies.verifyImages ?? defaultVerifyImages));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
@@ -364,6 +373,7 @@ async function gatedTick(
   config: ControllerConfig,
   now: () => Date,
   runFailures: string[],
+  verifyImages: (config: ControllerConfig) => Promise<void>,
 ): Promise<void> {
   // Recovery runs before the gates so terminal cleanup proceeds even while dispatch is refused.
   const beforeGates = await readStatuses(system.stateDirectory);
@@ -375,6 +385,7 @@ async function gatedTick(
   }
   assertProductionReleaseConfig(config, now());
   await assertContainerRuntimeAvailable(config.containerRuntime);
+  await verifyImages(config);
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
     repository,
@@ -571,6 +582,14 @@ export async function withTickLockWithin<T>(
   }
 }
 
+function pinnedImages(config: ControllerConfig): Array<{ role: "runner" | "proxy"; ref: string }> {
+  return [{ role: "runner", ref: config.runnerImage }, { role: "proxy", ref: config.proxyImage }];
+}
+
+function defaultVerifyImages(config: ControllerConfig): Promise<void> {
+  return assertImagePins(config.containerRuntime, pinnedImages(config));
+}
+
 export interface StatusScan {
   records: RunRecord[];
   /** Records that could not be read or validated. Each one was moved aside and is never reconciled or published. */
@@ -658,7 +677,7 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
   }
 }
 
-const COMMANDS = ["tick", "dry-run", "status", "stop", "resume"] as const;
+const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images"] as const;
 
 /** Returns the stop reason, or undefined when `--reason <text>` is missing or empty. */
 function parseReason(arguments_: string[]): string | undefined {
@@ -668,7 +687,7 @@ function parseReason(arguments_: string[]): string | undefined {
 }
 
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|dry-run|status|stop --reason <text>|resume>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status|stop --reason <text>|resume|verify-images>\n");
   return 2;
 }
 
