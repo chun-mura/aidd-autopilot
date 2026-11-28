@@ -30,6 +30,8 @@ export interface RunRecord {
   attempt: number;
   workflow: WorkflowRef;
   runner_image_digest: string;
+  /** Digest of the egress proxy image the run's stages were started with. Absent on records written before it was pinned. */
+  proxy_image_digest?: string;
   adapter_versions: Record<string, string>;
   request?: RunRequest;
   execution_ids?: string[];
