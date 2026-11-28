@@ -119,6 +119,18 @@ run の label が付いたものを全部削除して、残数が 0 であるこ
 - 1回実行: `bin/aidd-autopilot controller tick`
 - 状況確認: `bin/aidd-autopilot controller status`
 - 外部更新を抑止する shadow 実行: `bin/aidd-autopilot controller dry-run`
+- 緊急停止: `bin/aidd-autopilot controller stop --reason "<理由>"`
+  - `data_directory/emergency-stop.json` (owner-only) に理由と時刻を書いてから、未完了の run を順に
+    停止する。停止では、run の runner (stage container) を消して labeled resource が 0 になることを
+    確かめ、run を理由つきの `aidd:blocked` にする。publish はしない。同じ理由で再実行しても安全
+  - 停止中は `tick` と `dry-run` が新規 dispatch を拒否する。reconcile と cleanup は動くので、
+    途中で止まった停止は再実行で終えられる。launchd は止めない
+  - `status` は停止中であることを stderr に出す
+- 停止の解除: `bin/aidd-autopilot controller resume`。未完了の run と labeled Docker resource が
+  残っている間は拒否する。解除できるのは全 run の cleanup が終わった後だけ
+- 認証情報の失効 (drill): モデル token を回転しても、起動済みの run は止まらない (token は起動時に
+  1回だけ渡されるため)。進行中の run を遮断するには `controller stop` を使う。runner token の期限が
+  publish 時点で切れていれば、その run は push せず blocked になり、別の credential には切り替えない
 
 shadow 実行は request、event、予測 result を owner-only artifact directory に残すが、ラベル変更、
 branch push、PR 作成は行わない。本番実行経路は `controller tick` のみであり、移行時の比較経路は
@@ -133,6 +145,7 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
   試験は架空の秘密 (`AIDD_FAKE_SECRET_<乱数>`) と架空のリポジトリだけを使い、実モデルは呼ばない
   (claude は `tests/docker/fixtures/fake-claude` の偽の実行ファイルに差し替える)。
   試験は全部が label の付いたオブジェクトを作り、`afterAll` で残数 0 を確かめる。
+  緊急停止の試験は `tests/docker/ops-stop.test.ts`、認証情報失効の試験は `tests/docker/ops-revoke.test.ts`。
   試験の内容と主張 ID の対応、実行の記録は `docs/verification/2026-11-28-assurance-boundary-docker.md` に残す。
 
 ## 設定項目 (config.json)
