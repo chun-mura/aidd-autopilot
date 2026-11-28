@@ -21,7 +21,7 @@ import {
 import { GITHUB_PULL_REQUEST_BASE_BRANCH, GitHubBranchProtection, GitHubIssueSource } from "@aidd-autopilot/adapter-github";
 import { DockerRunnerLauncher } from "@aidd-autopilot/platform-docker";
 import { EgressProxy } from "@aidd-autopilot/platform-docker/egress-proxy";
-import { assertProductionReleaseConfig, loadConfig, type ControllerConfig } from "./config.js";
+import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 
 const DEFAULT_EGRESS_DOMAINS = readFileSync(
@@ -239,6 +239,7 @@ export interface CliDependencies {
   stderr?: NodeJS.WritableStream;
   load?: (path: string) => Promise<ControllerConfig>;
   compose?: (config: ControllerConfig, shadowMode: boolean) => ControllerSystem;
+  now?: () => Date;
 }
 
 export async function runCli(arguments_: string[], dependencies: CliDependencies = {}): Promise<number> {
@@ -250,28 +251,13 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
-    if (command === "dry-run") {
-      await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
-    }
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
     if (command === "status") {
       stdout.write(`${JSON.stringify(await readStatuses(system.stateDirectory))}\n`);
     } else {
       try {
-        if (command === "tick") {
-          await withTickLock(config.dataDirectory, async () => {
-            await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory));
-            assertProductionReleaseConfig(config);
-            await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
-            await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
-              repository,
-              GITHUB_PULL_REQUEST_BASE_BRANCH,
-            )));
-            await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory));
-            await system.controller.tick();
-          });
-        }
-        else await system.controller.tick();
+        // dry-run is the same tick against shadow adapters: same lock, same gates, same recovery order.
+        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date())));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
@@ -286,6 +272,19 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+}
+
+async function gatedTick(system: ControllerSystem, config: ControllerConfig, now: () => Date): Promise<void> {
+  await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory));
+  assertProductionReleaseConfig(config, now());
+  await assertContainerRuntimeAvailable(config.containerRuntime);
+  await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
+  await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
+    repository,
+    GITHUB_PULL_REQUEST_BASE_BRANCH,
+  )));
+  await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory));
+  await system.controller.tick();
 }
 
 async function persistShadowPrediction(system: ControllerSystem): Promise<ShadowProjection | undefined> {
