@@ -144,3 +144,16 @@ runner の workflow は Codex を使わない。名前空間の syscall (`clone`
 - tmpfs は VM のメモリを使う。上限の合計は VM のメモリを超えないように決める。
 - VM の root とコンテナの root は同じ (userns なし)。カーネルや OrbStack の脆弱性は境界を越えうる。
 - GitHub 側の権限 (ruleset・PAT の範囲) は実測していない (#230)。
+
+## 実装時の変更 (2026-11-28)
+
+統合の途中で、次の点を上の設計から変えた。本文は元の方針を残し、実装の事実をここに記録する。
+実際の Docker 上での試験の実行状況は `docs/verification/2026-11-28-assurance-boundary-docker.md` に分けて記録する。
+
+1. **config seed の所有者**: runner は CAP_CHOWN を持たず、コピー先の所有者を workflow uid に変えられない。そこで config の seed 先は root 所有・setgid の tmpfs (`mode=2770`、group を workflow uid にする) とし、group の rw で書かせる。setgid により、コピーされた各エントリは workflow group を継承する (`staged-runner.ts` の `WORKFLOW_CLAUDE_HOME_OPTIONS`、`config-seed.ts`)。
+2. **workspace の mode**: workspace volume の tmpfs は 0755 にする。agent stage の親は root だが CAP_DAC_OVERRIDE を持たないため、0700 では workflow uid が作業できない。output volume は 0700 のままで、workflow uid には見えない。
+3. **volume の共有**: tmpfs の volume は run ごとの holder container (idle、network なし) が保持し、各 stage は `--volumes-from` で接続する。ローカルの tmpfs volume を直接 mount した場合、stage 間で同じ tmpfs が共有されないことを実測した。
+4. **deps stage**: 常に起動する。lockfile の有無は host ではなく stage 内の固定スクリプト (`DEPS_SCRIPT`) で判定し、無ければ何もしない。
+5. **publish CLI の `--testing-local-remote`**: orchestrator のテスト option (`testing.localPublishRemote`) からだけ渡す。設定ファイルからは指定できない。
+6. **git の safe.directory**: `.git/config` に書かず、環境変数 (`GIT_CONFIG_COUNT`・`GIT_CONFIG_KEY_0`) で渡す (`branch-bundle.ts`)。
+7. **egress の open**: 設定の parse では受理するが、runtime は常に allowlist で動く (`StagedDockerRunner` に open のモードは無い)。production dispatch の release gate は open を拒否する。
