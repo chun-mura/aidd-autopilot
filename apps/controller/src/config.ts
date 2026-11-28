@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { ModelDataPolicy } from "@aidd-autopilot/core";
+import { parseDockerSize } from "@aidd-autopilot/platform-docker";
 
 export interface EgressAllowlist {
   deps: string[];
@@ -44,7 +45,6 @@ export interface ControllerConfig {
 const DIGEST_PINNED_IMAGE = /^(?:sha256:[0-9a-f]{64}|[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_.-]+)?@sha256:[0-9a-f]{64})$/;
 const DOMAIN = /^(?:\*\.)?(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
-const DOCKER_SIZE = /^[1-9][0-9]*[bkmg]?$/i;
 const EGRESS_STAGES = ["deps", "agent", "publish"] as const;
 const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "repositories",
@@ -168,6 +168,13 @@ export function assertProductionReleaseConfig(config: ControllerConfig, now: Dat
     throw new Error("Production dispatch requires immutable runner and proxy image digests");
   }
   if (!isAbsolute(config.containerRuntime)) throw new Error("Production dispatch requires an absolute container runtime");
+  // The output volume holds the bundle and the other artifacts at their caps. Checked here, not in the
+  // runner's constructor, so an undersized explicit output_size still lets status and reconcile run.
+  const output = parseDockerSize(config.outputSize);
+  const requiredOutputBytes = config.maxBundleBytes + config.maxArtifactBytes;
+  if (output === undefined || output.bytes < requiredOutputBytes) {
+    throw new Error(`Production dispatch refused: output_size (${config.outputSize}) must hold max_bundle_bytes plus max_artifact_bytes (${requiredOutputBytes} bytes); raise output_size or lower max_bundle_bytes or max_artifact_bytes`);
+  }
   const expiresAt = Date.parse(config.runnerGithubTokenExpiresAt);
   const requiredUntil = now.getTime() + config.limits.max_wall_clock_seconds * 1000 + 60 * 60 * 1000;
   if (!(expiresAt > requiredUntil)) {
@@ -307,9 +314,9 @@ function absolutePath(value: unknown, name: string): string {
 }
 
 function dockerSize(value: unknown, fallback: string, name: string): string {
-  const size = value === undefined ? fallback : string(value, name);
-  if (!DOCKER_SIZE.test(size)) throw new Error(`${name} must be a positive Docker size such as 512m or 2g`);
-  return size;
+  const size = parseDockerSize(value === undefined ? fallback : string(value, name));
+  if (size === undefined) throw new Error(`${name} must be a positive Docker size such as 512m or 2g`);
+  return size.text;
 }
 
 function optionalNonNegativeNumber(value: unknown, fallback: number, name: string): number {

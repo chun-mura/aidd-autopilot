@@ -217,10 +217,6 @@ export class StagedDockerRunner implements RunnerLauncher {
   constructor(private readonly options: StagedRunnerOptions) {
     if (!isAbsolute(options.runtime)) throw new Error("Container runtime must be an absolute path");
     if (!isAbsolute(options.artifactRoot)) throw new Error("Artifact root must be absolute");
-    // The output volume holds the bundle and the other artifacts at their caps, so it must be able to.
-    if (dockerSizeBytes(options.limits.outputSize) < options.limits.maxBundleBytes + options.limits.maxArtifactBytes) {
-      throw new Error("output_size must hold max_bundle_bytes plus max_artifact_bytes");
-    }
     this.commandRunner = options.commandRunner ?? new ExecFileCommandRunner();
     this.environment = options.environment ?? process.env;
     this.now = options.now ?? (() => new Date());
@@ -842,14 +838,6 @@ function leftoverCount(leftovers: RunLeftovers): number {
 }
 
 const MIB = 1024 * 1024;
-
-/** Docker size strings as the configuration accepts them: a whole number with an optional k, m or g. */
-function dockerSizeBytes(size: string): number {
-  const match = /^(\d+)([kmg]?)$/i.exec(size);
-  if (match === null) throw new Error(`Invalid Docker size: ${size}`);
-  const multiplier = { "": 1, k: 1024, m: MIB, g: 1024 * MIB }[match[2]!.toLowerCase()] ?? 1;
-  return Number(match[1]) * multiplier;
-}
 
 /**
  * Scratch for the ingest stage holds the copied bundle and the repository fetched from it, which

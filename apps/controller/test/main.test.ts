@@ -8,7 +8,7 @@ import { Controller, FileRunStore, type IssueContext, type IssueSource, type Pul
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { loadConfig, type ControllerConfig } from "../src/config.js";
 import { readPreparedBase } from "@aidd-autopilot/platform-docker";
-import { controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
+import { composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -163,6 +163,11 @@ describe("controller configuration", () => {
       maxArtifactFiles: 10,
       ingestTimeoutSeconds: 30,
     });
+  });
+
+  it("accepts a byte suffix in Docker sizes and passes Docker a form it understands", async () => {
+    await expect(loadConfig(await configFile({ workspace_size: "4096b" }))).resolves.toMatchObject({ workspaceSize: "4096" });
+    await expect(loadConfig(await configFile({ container_memory: "2G" }))).resolves.toMatchObject({ containerMemory: "2G" });
   });
 
   it.each([
@@ -340,6 +345,26 @@ describe("shadow execution", () => {
 });
 
 describe("production command gate", () => {
+  it("keeps composition and status working with an undersized output_size, and refuses dispatch naming the keys", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-size-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), outputSize: "256m" };
+
+    expect(() => composeController(config)).not.toThrow();
+    const status = captureStream();
+    await expect(runCli(["status"], { load: async () => config, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
+    expect(JSON.parse(status.text())).toEqual([]);
+
+    for (const command of ["tick", "dry-run"] as const) {
+      const result = await runGate(command, config);
+      expect(result.exitCode).toBe(1);
+      expect(result.calls).toEqual([]);
+      expect(result.stderr).toContain("output_size");
+      expect(result.stderr).toContain("max_bundle_bytes");
+      expect(result.stderr).toContain("max_artifact_bytes");
+    }
+  });
+
   it("reconciles cleanup before the production allowlist gate blocks dispatch", async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-release-gate-")));
     temporaryDirectories.push(directory);
