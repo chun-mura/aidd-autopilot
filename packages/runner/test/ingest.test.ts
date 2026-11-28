@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readdir, stat, symlink, link, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ingestRun, type IngestOptions, type IngestReport } from "../src/ingest.js";
+import { gitPathProblem, ingestRun, type IngestOptions, type IngestReport } from "../src/ingest.js";
 import { FIXTURE_BRANCH, produceRun, readReport, sha256, writeManifest, writeResult } from "./support/ingest-fixture.js";
 import { removeDirectories } from "./support/git-fixture.js";
 
@@ -228,6 +228,103 @@ describe("ingestRun", () => {
     const run = await produceRun({ roots, branchFiles: { ".github/workflows/ci.yml": "on: push\n" } });
 
     expect(reasonsOf(await expectReject(run))).toContain("auto-exec-path:.github/workflows/ci.yml");
+  });
+
+  it("rejects a symbolic link committed on the branch, whatever its target", async () => {
+    const run = await produceRun({ roots, branchSymlinks: { "leak": "/etc/passwd" } });
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:leak");
+  });
+
+  it("rejects a symbolic link that points at the output volume", async () => {
+    const run = await produceRun({ roots, branchSymlinks: { "out-link": "/run/aidd-output" } });
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:out-link");
+  });
+
+  it("rejects a symbolic link that a later commit removes again (the final diff is clean)", async () => {
+    const run = await produceRun({
+      roots,
+      branchSteps: [{ path: "leak", symlink: "/etc/passwd" }, { path: "leak", remove: true }],
+    });
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:leak");
+  });
+
+  it("rejects an auto-executed workflow file that a later commit removes again (the final diff is clean)", async () => {
+    const run = await produceRun({
+      roots,
+      branchSteps: [{ path: ".github/workflows/ci.yml", contents: "on: push\n" }, { path: ".github/workflows/ci.yml", remove: true }],
+    });
+
+    expect(reasonsOf(await expectReject(run))).toContain("auto-exec-path:.github/workflows/ci.yml");
+  });
+
+  it("rejects a regular file that a later commit replaces with a symbolic link (type change)", async () => {
+    const run = await produceRun({
+      roots,
+      branchSteps: [{ path: "notes.txt", contents: "plain\n" }, { path: "notes.txt", symlink: "/etc/passwd" }],
+    });
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:notes.txt");
+  });
+
+  it("rejects a file renamed to a symbolic link in one commit", async () => {
+    const run = await produceRun({
+      roots,
+      branchSteps: [{ path: "plain.txt", contents: "plain\n" }, { path: "plain.txt", renameTo: "link.txt", symlink: "/etc/passwd" }],
+    });
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:link.txt");
+  });
+
+  it.each([
+    ["..", "a top-level `..` entry"],
+    [".git", "a top-level `.git` entry"],
+    [".GIT", "a `.GIT` entry, which a case-insensitive checkout would treat as the git directory"],
+    [".git.", "a trailing dot that NTFS strips to `.git`"],
+    [".git ", "a trailing space that NTFS strips to `.git`"],
+  ])("rejects a tree crafted with %s (%s)", async (name) => {
+    const run = await produceRun({ roots, rawTreeNames: [name] });
+
+    // Refused either by fetch-time fsck (bundle-invalid, where git applies it) or by the path rule. Which one
+    // fires depends on the git build, so the path rule is pinned separately by the gitPathProblem table.
+    const reasons = reasonsOf(await expectReject(run));
+    expect(reasons).toHaveLength(1);
+    expect(["bundle-invalid", `path-escape:${name}`]).toContain(reasons[0]);
+  });
+
+  it("rejects a tree entry with a backslash, which git fsck accepts, through the path rule", async () => {
+    const run = await produceRun({ roots, rawTreeNames: ["a\\b"] });
+
+    expect(reasonsOf(await expectReject(run))).toEqual(["path-escape:a\\b"]);
+  });
+
+  it.each([
+    ["", "an empty path"],
+    ["/etc/passwd", "an absolute path"],
+    ["a/../b", "a `..` component"],
+    ["a//b", "an empty component"],
+    ["./a", "a `.` component"],
+    ["a/.git/config", "a `.git` component below the top level"],
+    ["a/.Git./x", "a `.Git.` component, which folds to `.git` on NTFS"],
+    ["a\\b", "a backslash"],
+    ["a\0b", "a NUL byte"],
+  ])("refuses the path %j (%s)", (path) => {
+    expect(gitPathProblem(path)).toBe(`path-escape:${path}`);
+  });
+
+  it.each([".gitignore", "..hidden", "a/.github/x.yml", "dot.git-notes", "a/b.git/c"])("allows the path %j", (path) => {
+    expect(gitPathProblem(path)).toBeUndefined();
+  });
+
+  it("accepts ordinary names that only resemble dot components", async () => {
+    const run = await produceRun({ roots, rawTreeNames: [".gitignore", "..hidden", "dot.git-notes"] });
+
+    const report = await ingestRun(optionsFor(run));
+
+    expect(report.reasons).toEqual([]);
+    expect(report.verdict).toBe("accept");
   });
 
   it("rejects auto-executed paths case-insensitively and for every default pattern", async () => {
