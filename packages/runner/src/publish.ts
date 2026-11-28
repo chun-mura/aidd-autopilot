@@ -163,8 +163,11 @@ function proxyEnvironment(source: NodeJS.ProcessEnv): Record<string, string> {
 }
 
 /**
- * Git configuration for one push only. For an HTTPS remote the token is sent as a Basic header
- * scoped to that remote's origin, so it is never offered to any other host.
+ * Git configuration for one push only. For an HTTPS remote the token is sent as a Basic header keyed
+ * to that remote's origin. The key does not stop a redirect: git re-sends extra headers after an
+ * initial redirect to another host. What limits the token is the fixed remote
+ * (https://github.com/<owner>/<repo>.git, set by the controller) and the publish stage's egress
+ * allowlist, which is the only route the push can take off that host.
  */
 function credentialEnvironment(remote: string, token: string): Record<string, string> {
   const entries: Array<[string, string]> = [["credential.helper", ""]];

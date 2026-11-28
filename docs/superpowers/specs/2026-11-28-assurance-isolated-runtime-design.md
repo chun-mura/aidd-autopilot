@@ -68,7 +68,7 @@ stage ごとに proxy を作り直す (許可リストは起動時の環境変�
 
 - 秘密は `docker run -i` の stdin で、1行の JSON として渡す。コンテナの env・引数・label・image には入れない。受け取った側は、それを必要とする子プロセスにだけ env で渡す。
 - agent stage: model token だけ。GitHub token は無い。
-- publish stage: runner token だけ。push できるのは、request の branch `refs/heads/aidd/...` への1つの refspec だけ (main・tag・削除・force は拒否)。モデルはこの stage で動かない。
+- publish stage: runner token だけ。push できるのは、request の branch `refs/heads/aidd/...` への1つの refspec だけ (main・tag・削除・force は拒否)。モデルはこの stage で動かない。token は `https://github.com/<owner>/<repo>.git` に固定した remote へだけ送り、接続先は publish stage の egress allowlist で制限する。origin 限定の extraHeader は redirect の防御にならない (git は redirect 後も extraHeader を送る)。
 - controller token はどのコンテナにも渡さない。
 - config に `runner_github_token_expires_at` を必須で持たせる。release gate と publish は、期限切れや期限が近いものを拒否する。publish が失敗しても、別の token には切り替えない。run は blocked で止まる。
 - 残るリスク: model token は claude の子プロセス (Bash ツール) から読める。許可先は `api.anthropic.com` だけだが、モデルは token を使える。権限を絞ったキーを使い、利用額の上限は `--max-budget-usd` と run の予算で掛ける。

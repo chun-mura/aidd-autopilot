@@ -128,15 +128,15 @@ OOM・pids・deny の応答時間は各 1 回の測定であり、ばらつき�
 設計書の本文は元の方針のまま残し、この作業で入れた実装上の変更をここに記す。
 
 1. **bundle の上限を分離** (`max_bundle_bytes`、既定 512 MiB)。上限は ingest (`--max-bundle-bytes`)・host の検証・controller の FileRunArtifacts に同じ値で入る。
-   `output_size` の既定は 768m に上げた。起動時に `output_size >= max_bundle_bytes + max_artifact_bytes` を検証する。
+   `output_size` の既定は 768m に上げた。`output_size >= max_bundle_bytes + max_artifact_bytes` は dispatch gate (`assertProductionReleaseConfig`) で検証する。runner の constructor では検証しないので、status と reconcile は小さい `output_size` でも動く。
    ingest の scratch tmpfs は `2 * max_bundle_bytes + max_artifact_bytes` で決める。総量の上限は base..tip のオブジェクトだけを数える。
 2. **初回の失敗の分類**: agent の container が起動する前の失敗は、model を呼んでいないため `failed` (`retryable_external`、`total_cost: 0`) の結果にする。
    core の再試行の上限と backoff で扱う。missing runtime と container の消失は恒久的なままにした。
 3. **publish の失敗詳細**: publish stage の標準出力の `code` と `http_status` だけを失敗メッセージに含める。応答本体や git の文言は含めない。
-4. **publish の認証**: askpass を廃止し、token は push プロセスの環境変数 (`GIT_CONFIG_*` の `Authorization` ヘッダー) にだけ置く。ヘッダーは remote の origin に限る。
+4. **publish の認証**: askpass を廃止し、token は push プロセスの環境変数 (`GIT_CONFIG_*` の `Authorization` ヘッダー) にだけ置く。ヘッダーは remote の origin に付くが、redirect は防がない (git は redirect 後も extraHeader を送る)。token を守るのは、remote を `https://github.com/<owner>/<repo>.git` に固定することと、publish stage の egress allowlist である。
    proxy の環境変数は push に明示的に渡し、他の環境変数は渡さない。
 5. **bundle の作成** (agent の書いた workspace): `--git-dir` を明示し、replace ref を無視し、symlink・alternates・config の include を拒否する。
-6. **controller の Issue 一覧**: サイズラベルの衝突は、その Issue だけを一覧から外して aidd:blocked にする (通知は best effort)。他の Issue の dispatch は止めない。
+6. **controller の Issue 一覧**: 一覧は読み取りのみ。サイズラベルの衝突は一覧から外し (`listSizeConflicts`)、tick が aidd:blocked にする (通知は best effort、拒否されたら次の tick で再試行)。dry-run の shadow は書かず、予測にだけ残す。他の Issue の dispatch は止めない。
 
 ## 未確認
 
