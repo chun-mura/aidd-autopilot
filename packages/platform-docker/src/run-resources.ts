@@ -99,6 +99,15 @@ export function runDocker(options: DockerOptions, arguments_: readonly string[],
   });
 }
 
+/** Counts containers, volumes and networks that carry any run-id label. Resume is refused while this is not zero. */
+export async function countLabeledRunResources(options: DockerOptions = {}): Promise<number> {
+  const filter = `label=${RUN_ID_LABEL}`;
+  const containers = await listIds(options, ["ps", "-aq", "--filter", filter], "containers");
+  const volumes = await listIds(options, ["volume", "ls", "-q", "--filter", filter], "volumes");
+  const networks = await listIds(options, ["network", "ls", "-q", "--filter", filter], "networks");
+  return containers.length + volumes.length + networks.length;
+}
+
 async function listIds(options: DockerOptions, arguments_: readonly string[], kind: string): Promise<string[]> {
   const result = await runDocker(options, arguments_);
   // A failed listing must not read as "nothing left": that would let a
