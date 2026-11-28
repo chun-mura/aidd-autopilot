@@ -76,6 +76,26 @@ export class Controller {
     }
   }
 
+  /**
+   * Ends one run as blocked for an emergency stop. Its runner is cleaned up first, so no stage is
+   * still running when the block is recorded, and the run never reaches publication. A run that
+   * already finished is left as it is. Repeating the call resumes from the persisted record.
+   */
+  async stopRun(runId: string, reason: string): Promise<void> {
+    const loaded = await this.dependencies.store.load(runId);
+    if (loaded === undefined || loaded.request === undefined) throw new Error(`Run record not found: ${runId}`);
+    if (loaded.pending_notice !== undefined) {
+      await this.deliverBlock(loaded);
+      return;
+    }
+    if (isTerminalState(loaded.state)) {
+      if (loaded.runner_cleanup_completed === false) await this.cleanupRunner(loaded);
+      return;
+    }
+    const cleaned = loaded.runner_cleanup_completed === true ? loaded : await this.cleanupRunner(loaded);
+    await this.blockWithNotice(cleaned, reason);
+  }
+
   async retry(runId: string): Promise<void> {
     const record = await this.dependencies.store.load(runId);
     if (record === undefined || record.request === undefined) throw new Error(`Run record not found: ${runId}`);
@@ -274,6 +294,9 @@ export class Controller {
         await this.blockWithNotice(record, errorMessage("Runner result is unreadable", error));
         return;
       }
+      // An emergency stop may have ended this run while collect was waiting. Its result must not publish.
+      const latest = await this.dependencies.store.load(request.run_id);
+      if (latest !== undefined && isTerminalState(latest.state)) return;
       let untrusted: unknown;
       try {
         untrusted = await this.dependencies.artifacts.readResult(request.run_id);
