@@ -128,6 +128,21 @@ run の label が付いたものを全部削除して、残数が 0 であるこ
   - `status` は停止中であることを stderr に出す
 - 停止の解除: `bin/aidd-autopilot controller resume`。未完了の run と labeled Docker resource が
   残っている間は拒否する。解除できるのは全 run の cleanup が終わった後だけ
+- 停止と解除は `tick` と同じ tick lock を取る。tick が実行中なら最大30秒待ち、それでも取れなければ
+  理由つきで失敗する (停止の marker は先に書かれているので、その間も新規 dispatch は始まらない)
+- image の検証: `bin/aidd-autopilot controller verify-images`
+  - `runner_image` と `proxy_image` が、ローカルに存在し、固定した digest と一致するかを確かめる。
+    digest 形式の `sha256:<image ID>` は image ID と一致すること、`name@sha256:<digest>` は
+    ローカルの repository digest に含まれること (ローカルでビルドしただけの image は後者では通らない)
+  - 不一致・不在は非0終了。出力は image ごとの判定 JSON
+  - dispatch (`tick` / `dry-run`) も同じ検査を、container を起動する前に行う。不一致なら拒否する
+  - rollback: 設定の `runner_image` / `proxy_image` を、以前に固定した digest に戻し、`verify-images` が通ることを確かめる。
+    設定を戻すだけで、コードは戻さない
+- 保持期間: `bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]`
+  - 終了済み (`succeeded` / `needs_info` / `blocked` / `failed`) で、最後の状態変更が日数より古い run の
+    RunRecord、request と artifact の directory、workspace の directory を削除する。tick lock を取って行う
+  - 未完了の run、pending notice のある run、停止 marker、読めない RunRecord は残す
+  - 件数を JSON で出す。`--dry-run` は削除せず候補を出す。2回目の実行は何も削除しない
 - 認証情報の失効 (drill): モデル token を回転しても、起動済みの run は止まらない (token は起動時に
   1回だけ渡されるため)。進行中の run を遮断するには `controller stop` を使う。runner token の期限が
   publish 時点で切れていれば、その run は push せず blocked になり、別の credential には切り替えない
@@ -140,6 +155,9 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 ## テスト
 
 - 通常の試験 (モック、実 git、ローカル): `npm test`、`npm run typecheck`、`npm run test:e2e`
+- 運用試験 (controller の停止・解除・image 検査・データ監査): `tests/docker/ops-stop.test.ts`、
+  `tests/docker/ops-revoke.test.ts`、`tests/docker/ops-verify-images.test.ts`。
+  実行の記録は `docs/verification/2026-11-28-assurance-operations-drill.md`
 - 実 Docker の境界試験: `npm run test:docker` (`AIDD_DOCKER_TESTS=1` を立てて実行する)。
   先に `scripts/build-image.sh` で runner / proxy image をビルドしておく。
   試験は架空の秘密 (`AIDD_FAKE_SECRET_<乱数>`) と架空のリポジトリだけを使い、実モデルは呼ばない

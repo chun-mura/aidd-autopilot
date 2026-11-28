@@ -38,6 +38,8 @@ bin/aidd-autopilot controller status
 bin/aidd-autopilot controller dry-run
 bin/aidd-autopilot controller stop --reason "<reason>"   # emergency stop: block dispatch, end in-flight runs as blocked
 bin/aidd-autopilot controller resume                      # only after no unfinished run and no labeled resource remains
+bin/aidd-autopilot controller verify-images               # runner/proxy digests exist locally and match; dispatch runs the same check
+bin/aidd-autopilot controller prune --older-than <days> [--dry-run]   # delete terminal runs' records, artifacts, and workspaces
 scripts/install-launchd.sh
 ```
 
@@ -80,6 +82,12 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   the marker exists, tick and dry-run refuse dispatch; reconcile and cleanup still run. A stopped run
   is cleaned up first and then blocked with the reason; it is never published. Resume is refused
   while any run is unfinished or any labeled Docker resource remains. Launchd is not unloaded.
+  Stop and resume take the tick lock (waiting up to 30 seconds, then failing), so they never interleave with a tick.
+- Dispatch verifies that the local runner and proxy images exist and match their pinned digests before any
+  container starts. `RunRecord` pins `runner_image_digest` and `proxy_image_digest`. Rollback is a config change
+  to an earlier digest that passes `verify-images`; the code is not reverted for it.
+- `prune` removes only terminal runs older than the cutoff. It never touches unfinished runs, the stop marker,
+  or unreadable records, and it refuses recorded paths outside its own mode directories.
 - Restart reconciliation and terminal cleanup must remain available even when a release gate
   blocks new dispatch. Cleanup removes every container, volume, and network that carries the run
   label, and counts the leftovers afterwards.
