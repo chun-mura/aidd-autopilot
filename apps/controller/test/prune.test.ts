@@ -7,6 +7,7 @@ import type { ControllerConfig } from "../src/config.js";
 import { writeEmergencyStop } from "../src/emergency-stop.js";
 import { runCli } from "../src/main.js";
 import { pruneTerminalRuns } from "../src/prune.js";
+import { workspacePathFor } from "../src/run-paths.js";
 
 const temporaryDirectories: string[] = [];
 const NOW = new Date("2026-11-28T00:00:00.000Z");
@@ -138,6 +139,64 @@ describe("pruneTerminalRuns", () => {
 
     expect(result.deleted.runs).toBe(1);
     expect(await exists(outside)).toBe(true);
+  });
+
+  it("deletes the artifact and workspace of every execution of a retried run, and the record last", async () => {
+    const root = await dataDirectory();
+    const first = "run-1";
+    const retry = "run-1-retry";
+    const firstArtifacts = join(root, "production", "artifacts", first);
+    const retryArtifacts = join(root, "production", "artifacts", retry);
+    const firstWorkspace = workspacePathFor(join(root, "production", "workspaces"), first);
+    const retryWorkspace = workspacePathFor(join(root, "production", "workspaces"), retry);
+    for (const directory of [firstArtifacts, retryArtifacts, firstWorkspace, retryWorkspace]) await mkdir(directory, { recursive: true });
+    await mkdir(join(root, "production", "runs"), { recursive: true });
+    await writeFile(join(root, "production", "runs", `${first}.json`), JSON.stringify({
+      run_id: first,
+      state: "blocked",
+      state_changed_at: OLD,
+      runner_cleanup_completed: true,
+      execution_ids: [first, retry],
+      request: { run_id: retry, workspace: { working_dir: retryWorkspace, artifact_dir: retryArtifacts } },
+    }));
+
+    const result = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false });
+
+    expect(result.deleted).toEqual({ runs: 1, artifacts: 2, workspaces: 2 });
+    for (const path of [firstArtifacts, retryArtifacts, firstWorkspace, retryWorkspace]) expect(await exists(path)).toBe(false);
+    expect(await exists(join(root, "production", "runs", `${first}.json`))).toBe(false);
+  });
+
+  it("keeps the record when a directory removal fails, so the next prune finishes the job", async () => {
+    const root = await dataDirectory();
+    const retry = "run-2-retry";
+    const retryArtifacts = join(root, "production", "artifacts", retry);
+    const retryWorkspace = workspacePathFor(join(root, "production", "workspaces"), retry);
+    const firstArtifacts = join(root, "production", "artifacts", "run-2");
+    for (const directory of [retryArtifacts, retryWorkspace, firstArtifacts]) await mkdir(directory, { recursive: true });
+    await mkdir(join(root, "production", "runs"), { recursive: true });
+    await writeFile(join(root, "production", "runs", "run-2.json"), JSON.stringify({
+      run_id: "run-2",
+      state: "failed",
+      state_changed_at: OLD,
+      runner_cleanup_completed: true,
+      execution_ids: ["run-2", retry],
+      request: { run_id: retry, workspace: { working_dir: retryWorkspace, artifact_dir: retryArtifacts } },
+    }));
+    const failing = async (path: string) => {
+      if (path === retryArtifacts) throw new Error("disk busy");
+      await rm(path, { recursive: true, force: true });
+    };
+
+    await expect(pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false, removeTree: failing })).rejects.toThrow("disk busy");
+    expect(await exists(join(root, "production", "runs", "run-2.json"))).toBe(true);
+
+    const second = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false });
+
+    expect(second.deleted.runs).toBe(1);
+    expect(await exists(join(root, "production", "runs", "run-2.json"))).toBe(false);
+    expect(await exists(retryArtifacts)).toBe(false);
+    expect(await exists(retryWorkspace)).toBe(false);
   });
 
   it("dry-run lists the candidates and deletes nothing", async () => {
