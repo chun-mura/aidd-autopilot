@@ -5,7 +5,7 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
 import { readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
-import { runCli } from "../src/main.js";
+import { runCli, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -83,7 +83,7 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
 async function cli(
   arguments_: string[],
   f: Awaited<ReturnType<typeof fixture>>,
-  extra: { countLabeledResources?: () => Promise<number> } = {},
+  extra: { countLabeledResources?: () => Promise<number>; lockWaitMs?: number; lockPollMs?: number } = {},
 ) {
   const stdout = captureStream();
   const stderr = captureStream();
@@ -117,6 +117,57 @@ describe("controller stop", () => {
     expect((await cli(["stop"], f)).exitCode).toBe(2);
     expect((await cli(["stop", "--reason", "  "], f)).exitCode).toBe(2);
     expect(await readEmergencyStop(f.directory)).toBeUndefined();
+  });
+
+  it("waits for a tick that holds the lock, then stops the runs", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const held = withTickLock(f.directory, async () => { await blocked; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    setTimeout(() => unblock?.(), 100);
+
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 5_000, lockPollMs: 10 });
+
+      expect(result.exitCode).toBe(0);
+      expect(f.calls).toEqual(["stop:live:Emergency stop: token leak"]);
+    } finally {
+      unblock?.();
+      await held;
+    }
+  });
+
+  it("gives up with a clear message when the tick lock stays held, and stops no run", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const held = withTickLock(f.directory, async () => { await blocked; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 60, lockPollMs: 10 });
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("controller stop gave up after 60 ms");
+      expect(result.stderr).toContain("tick lock");
+      expect(f.calls).toEqual([]);
+      expect(await readEmergencyStop(f.directory)).toEqual({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
+    } finally {
+      unblock?.();
+      await held;
+    }
+  });
+
+  it("a tick started after the stop marker dispatches nothing", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    expect((await cli(["stop", "--reason", "token leak"], f)).exitCode).toBe(0);
+
+    const result = await cli(["tick"], f);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("emergency stop is active");
+    expect(f.calls).not.toContain("tick");
   });
 
   it("is safe to re-run after a crash midway: the marker is kept and the unfinished run is stopped", async () => {
