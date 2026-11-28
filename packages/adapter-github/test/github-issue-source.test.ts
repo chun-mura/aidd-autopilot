@@ -115,9 +115,10 @@ describe("GitHubIssueSource", () => {
       { name: "aidd:run" }, { name: "aidd:size-S" }, { name: "aidd:size-L" },
     ] }];
     await expect(adapter.listQueued()).resolves.toEqual([]);
+    await expect(adapter.listSizeConflicts()).resolves.toEqual([expect.objectContaining({ issue_number: 43 })]);
   });
 
-  it("excludes only the Issue with conflicting size labels, flags it blocked, and keeps listing the others", async () => {
+  it("excludes an Issue with conflicting size labels from the queue and reports it without writing", async () => {
     const http = new FakeGitHubTransport();
     http.issues = [
       { ...issue(43, "Conflicting task"), labels: [{ name: "aidd:run" }, { name: "aidd:size-S" }, { name: "aidd:size-L" }] },
@@ -126,20 +127,29 @@ describe("GitHubIssueSource", () => {
     const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
 
     await expect(adapter.listQueued()).resolves.toEqual([expect.objectContaining({ issue_number: 44 })]);
-    expect(http.commentBodies.some((body) => body.includes("conflicting size labels"))).toBe(true);
-    expect(http.replacedLabels.some((labels) => labels.includes("aidd:blocked"))).toBe(true);
+    await expect(adapter.listSizeConflicts()).resolves.toEqual([
+      expect.objectContaining({ repository: "acme/widgets", issue_number: 43, display_name: "Conflicting task" }),
+    ]);
+    expect(http.requests.filter((request) => request.method !== "GET")).toEqual([]);
+    expect(http.commentBodies).toEqual([]);
   });
 
-  it("still lists the other Issues when the notice for a conflicting Issue cannot be posted", async () => {
+  it("keeps listing needs-info Issues read-only and leaves a conflicting one out of the resumable list", async () => {
     const http = new FakeGitHubTransport();
-    http.commentFailures = 1;
     http.issues = [
-      { ...issue(43, "Conflicting task"), labels: [{ name: "aidd:run" }, { name: "aidd:size-S" }, { name: "aidd:size-L" }] },
-      issue(44, "Clean task"),
+      { ...issue(43, "Conflicting answer"), labels: [{ name: "aidd:needs-info" }, { name: "aidd:size-S" }, { name: "aidd:size-M" }] },
+      issue(44, "Clean answer"),
+    ];
+    http.comments = [
+      { user: { login: "aidd-autopilot" }, body: "question <!-- aidd-autopilot:question -->", author_association: "NONE" },
+      { user: { login: "maintainer" }, body: "Use Node 22", author_association: "MEMBER" },
     ];
     const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
 
-    await expect(adapter.listQueued()).resolves.toEqual([expect.objectContaining({ issue_number: 44 })]);
+    await expect(adapter.listResumable()).resolves.toEqual([expect.objectContaining({ issue_number: 44 })]);
+    expect(http.requests.filter((request) => request.method !== "GET")).toEqual([]);
+    expect(http.commentBodies).toEqual([]);
+    expect(http.replacedLabels).toEqual([]);
   });
 
   it("lists needs-info Issues only when the latest comment is a trusted human reply", async () => {

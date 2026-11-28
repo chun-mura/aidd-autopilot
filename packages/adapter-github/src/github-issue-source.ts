@@ -132,12 +132,16 @@ export class GitHubIssueSource implements IssueSource {
   }
 
   async listQueued(): Promise<TaskRef[]> {
-    return this.listByLabel("aidd:run");
+    return (await this.listByLabel("aidd:run")).tasks;
+  }
+
+  async listSizeConflicts(): Promise<TaskRef[]> {
+    return (await this.listByLabel("aidd:run")).conflicts;
   }
 
   async listResumable(): Promise<TaskRef[]> {
     const resumable: TaskRef[] = [];
-    for (const task of await this.listByLabel("aidd:needs-info")) {
+    for (const task of (await this.listByLabel("aidd:needs-info")).tasks) {
       const comments = await this.listComments(task);
       let lastQuestion = -1;
       comments.forEach((comment, index) => {
@@ -158,8 +162,13 @@ export class GitHubIssueSource implements IssueSource {
     return (await this.listComments(task)).filter((comment) => comment.body?.includes(QUESTION_MARKER) === true).length;
   }
 
-  private async listByLabel(label: "aidd:run" | "aidd:needs-info"): Promise<TaskRef[]> {
-    const queued: TaskRef[] = [];
+  /**
+   * Read-only. Issues with more than one size label are returned as conflicts, not as tasks, so one
+   * bad Issue never stops the listing for the others and nothing is written to GitHub here.
+   */
+  private async listByLabel(label: "aidd:run" | "aidd:needs-info"): Promise<{ tasks: TaskRef[]; conflicts: TaskRef[] }> {
+    const tasks: TaskRef[] = [];
+    const conflicts: TaskRef[] = [];
     for (const repository of this.repositories) {
       const { owner, repo } = parseRepository(repository);
       for (let page = 1; ; page += 1) {
@@ -173,40 +182,16 @@ export class GitHubIssueSource implements IssueSource {
           const task: TaskRef = { provider: "github", repository, issue_number: issue.number, display_name: issue.title };
           const sizes = sizeLabels(issue.labels);
           if (sizes.length > 1) {
-            // One Issue with bad labels must not stop the listing for every other Issue.
-            await this.flagConflictingSize(task);
+            conflicts.push(task);
             continue;
           }
           const size = sizes[0];
-          queued.push({
-            provider: "github",
-            repository,
-            issue_number: issue.number,
-            display_name: issue.title,
-            ...(size === undefined ? {} : { size }),
-          });
+          tasks.push({ ...task, ...(size === undefined ? {} : { size }) });
         }
         if (issues.length < 100) break;
       }
     }
-    return queued;
-  }
-
-  /**
-   * Moves an Issue with conflicting size labels to blocked, so it is not listed again. The notice is
-   * best effort: if GitHub refuses it, the Issue is still excluded from this listing and the next
-   * tick tries again.
-   */
-  private async flagConflictingSize(task: TaskRef): Promise<void> {
-    try {
-      await this.markBlocked(
-        task,
-        "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.",
-        `size-conflict:${task.repository}:${task.issue_number}`,
-      );
-    } catch {
-      // Intentionally silent: the listing continues for the other Issues.
-    }
+    return { tasks, conflicts };
   }
 
   async fetchContext(task: TaskRef): Promise<IssueContext> {

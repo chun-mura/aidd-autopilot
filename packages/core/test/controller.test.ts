@@ -64,6 +64,7 @@ interface FakeIssueOptions {
   publishError?: Error;
   resumable?: boolean;
   questionRounds?: number;
+  sizeConflicts?: TaskRef[];
 }
 
 function githubError(message: string, status: number): Error {
@@ -74,11 +75,17 @@ class FakeIssueSource implements IssueSource {
   readonly calls: string[] = [];
   readonly questions: string[][] = [];
   readonly pullRequests: PullRequestInput[] = [];
+  /** Issues blocked through this port. Like GitHub, a blocked Issue leaves the aidd:run listing. */
+  readonly blocked: Array<{ task: TaskRef; message: string; idempotencyKey: string }> = [];
 
   constructor(private readonly options: FakeIssueOptions = {}) {}
 
   async listQueued(): Promise<TaskRef[]> {
     return this.options.resumable === true ? [] : [task];
+  }
+
+  async listSizeConflicts(): Promise<TaskRef[]> {
+    return (this.options.sizeConflicts ?? []).filter((conflict) => !this.blocked.some((entry) => entry.task.issue_number === conflict.issue_number));
   }
 
   async listResumable(): Promise<TaskRef[]> { return this.options.resumable === true ? [task] : []; }
@@ -101,13 +108,14 @@ class FakeIssueSource implements IssueSource {
     this.questions.push(questions);
   }
 
-  async markBlocked(_task: TaskRef, message: string): Promise<void> {
+  async markBlocked(blockedTask: TaskRef, message: string, idempotencyKey: string): Promise<void> {
     this.calls.push("markBlocked");
     if (this.options.markBlockedError !== undefined) throw this.options.markBlockedError;
     if ((this.options.markBlockedFailures ?? 0) > 0) {
       this.options.markBlockedFailures = (this.options.markBlockedFailures ?? 0) - 1;
       throw new Error("GitHub timeout while marking blocked");
     }
+    this.blocked.push({ task: blockedTask, message, idempotencyKey });
   }
 
   async publishPullRequest(_task: TaskRef, input: PullRequestInput): Promise<string> {
@@ -215,6 +223,35 @@ describe("Controller", () => {
     expect(ports.issue.pullRequests).toEqual([]);
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+  });
+
+  it("blocks a conflicting-size Issue exactly once and still dispatches the other Issues", async () => {
+    const conflict: TaskRef = { provider: "github", repository: "o/r", issue_number: 8 };
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      issue: { sizeConflicts: [conflict] },
+    });
+    const controller = new Controller(ports);
+
+    await controller.tick();
+
+    expect(ports.issue.blocked).toEqual([
+      expect.objectContaining({ task: conflict, idempotencyKey: "size-conflict:o/r:8" }),
+    ]);
+    expect(ports.artifacts.requests.map((request) => request.task.issue_number)).toEqual([7]);
+    await expect(ports.issue.listSizeConflicts()).resolves.toEqual([]);
+  });
+
+  it("keeps a conflicting-size Issue queued when GitHub refuses the block, and dispatches the others", async () => {
+    const conflict: TaskRef = { provider: "github", repository: "o/r", issue_number: 8 };
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      issue: { sizeConflicts: [conflict], markBlockedFailures: 1 },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.artifacts.requests.map((request) => request.task.issue_number)).toEqual([7]);
+    expect(ports.issue.blocked).toEqual([]);
+    await expect(ports.issue.listSizeConflicts()).resolves.toEqual([conflict]);
   });
 
   it("requeues a needs-info task after a verified human reply", async () => {
