@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { commitFile, git, makeRepository, temporaryDirectory } from "./git-fixture.js";
 
@@ -25,6 +25,8 @@ export interface ProduceOptions {
   corruptBundle?: boolean;
   /** Extra commit content, e.g. a workflow file, added on the branch after base. */
   branchFiles?: Record<string, string | Buffer>;
+  /** Symbolic links committed on the branch, as path -> link target. Each one is its own commit. */
+  branchSymlinks?: Record<string, string>;
   /** Content committed to main before the branch, so it is history the bundle carries but the branch does not add. */
   baseFiles?: Record<string, string | Buffer>;
   events?: string[];
@@ -47,6 +49,12 @@ export async function produceRun(options: ProduceOptions): Promise<ProducedRun> 
   let tip = base;
   for (const [path, contents] of Object.entries(files)) {
     tip = await commitFile(workspace, path, contents, `change ${path}`);
+  }
+  for (const [path, target] of Object.entries(options.branchSymlinks ?? {})) {
+    await symlink(target, join(workspace, path));
+    git(workspace, ["add", path]);
+    git(workspace, ["commit", "-q", "-m", `link ${path}`]);
+    tip = git(workspace, ["rev-parse", "HEAD"]);
   }
   const inputDirectory = join(root, "output");
   await mkdir(inputDirectory, { recursive: true });
