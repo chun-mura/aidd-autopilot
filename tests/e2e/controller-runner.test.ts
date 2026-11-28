@@ -51,6 +51,7 @@ async function fixtureSystem(name: string) {
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
     workspace: (_task, runId) => ({ branch: "aidd/issue-1", artifact_dir: `/artifacts/${runId}` }),
     createRunId: () => "run-1",
+    modelDataPolicy: () => ({ classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" }),
     now: () => new Date("2026-08-01T00:00:00.000Z"),
   });
   return {

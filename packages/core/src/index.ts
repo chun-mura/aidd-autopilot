@@ -1,4 +1,4 @@
-export type { RunState, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
+export type { ModelDataPolicy, RunState, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 export { transition, type TransitionEvent } from "./state.js";
 export { FileRunStore, type FileRunStoreDependencies } from "./file-run-store.js";
 export { FileRunArtifacts, verifyRunArtifactDirectory } from "./file-run-artifacts.js";

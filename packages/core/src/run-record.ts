@@ -16,6 +16,13 @@ export interface WorkflowRef {
   version: string;
 }
 
+/** Approval that allows a repository's content to be sent to the model API. Copied into each run. */
+export interface ModelDataPolicy {
+  classification: string;
+  approved_by: string;
+  approved_on: string;
+}
+
 export interface RunRecord {
   run_id: string;
   state: RunState;
@@ -32,6 +39,16 @@ export interface RunRecord {
   result?: RunResult;
   pull_request_url?: string;
   runner_cleanup_completed?: boolean;
+  /** Approval in force when this run was dispatched. Retries keep the original approval. */
+  model_data_policy?: ModelDataPolicy;
+  /** A blocked notice GitHub has not accepted yet. The run is terminal only after delivery. */
+  pending_notice?: { kind: "blocked"; message: string };
+  /** Set when GitHub permanently rejected the blocked notice; the run is blocked without it. */
+  notification_error?: string;
+  /** Reconciliation failures so far; the run is blocked after the bound in failure.ts. */
+  transient_failures?: number;
+  /** Earliest time a retry_wait run may be relaunched (exponential backoff). */
+  next_attempt_at?: string;
 }
 
 export interface RunStore {

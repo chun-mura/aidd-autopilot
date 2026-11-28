@@ -21,7 +21,7 @@ import {
 import { GITHUB_PULL_REQUEST_BASE_BRANCH, GitHubBranchProtection, GitHubIssueSource } from "@aidd-autopilot/adapter-github";
 import { DockerRunnerLauncher } from "@aidd-autopilot/platform-docker";
 import { EgressProxy } from "@aidd-autopilot/platform-docker/egress-proxy";
-import { assertProductionReleaseConfig, loadConfig, type ControllerConfig } from "./config.js";
+import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 
 const DEFAULT_EGRESS_DOMAINS = readFileSync(
@@ -203,7 +203,13 @@ export function composeController(config: ControllerConfig, shadowMode = false):
   );
   const artifacts = new FileRunArtifacts(artifactRoot);
   const egressProxy = new EgressProxy({
-    domains: [...DEFAULT_EGRESS_DOMAINS, ...config.egressAllowlist],
+    // Stage-scoped proxies are wired by the runner workstream; until then every stage shares one proxy.
+    domains: [
+      ...DEFAULT_EGRESS_DOMAINS,
+      ...config.egressAllowlist.deps,
+      ...config.egressAllowlist.agent,
+      ...config.egressAllowlist.publish,
+    ],
     image: config.proxyImage,
     runtime: config.containerRuntime,
   });
@@ -222,6 +228,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
       branch: `aidd/${task.repository.replaceAll("/", "-")}-issue-${task.issue_number}-${runId}`,
       artifact_dir: join(artifactRoot, runId),
     }),
+    modelDataPolicy: (repository) => config.repositoryModelDataPolicies[repository],
     createRunId: randomUUID,
   });
   return { controller, pullRequestPolicy: branchProtection, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
@@ -233,6 +240,7 @@ export interface CliDependencies {
   stderr?: NodeJS.WritableStream;
   load?: (path: string) => Promise<ControllerConfig>;
   compose?: (config: ControllerConfig, shadowMode: boolean) => ControllerSystem;
+  now?: () => Date;
 }
 
 export async function runCli(arguments_: string[], dependencies: CliDependencies = {}): Promise<number> {
@@ -244,28 +252,14 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
-    if (command === "dry-run") {
-      await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
-    }
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
     if (command === "status") {
       stdout.write(`${JSON.stringify(await readStatuses(system.stateDirectory))}\n`);
     } else {
+      const runFailures: string[] = [];
       try {
-        if (command === "tick") {
-          await withTickLock(config.dataDirectory, async () => {
-            await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory));
-            assertProductionReleaseConfig(config);
-            await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
-            await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
-              repository,
-              GITHUB_PULL_REQUEST_BASE_BRANCH,
-            )));
-            await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory));
-            await system.controller.tick();
-          });
-        }
-        else await system.controller.tick();
+        // dry-run is the same tick against shadow adapters: same lock, same gates, same recovery order.
+        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date()), runFailures));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
@@ -274,12 +268,37 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         const projection = await persistShadowPrediction(system);
         stdout.write(`${JSON.stringify(projection ?? system.shadow.predictedTerminalResult())}\n`);
       }
+      for (const message of runFailures) stderr.write(`${message}\n`);
+      if (runFailures.length > 0) return 1;
     }
     return 0;
   } catch (error: unknown) {
     stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+}
+
+async function gatedTick(
+  system: ControllerSystem,
+  config: ControllerConfig,
+  now: () => Date,
+  runFailures: string[],
+): Promise<void> {
+  // Recovery runs before the gates so terminal cleanup proceeds even while dispatch is refused.
+  runFailures.push(...(await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory))).map(describeRunFailure));
+  assertProductionReleaseConfig(config, now());
+  await assertContainerRuntimeAvailable(config.containerRuntime);
+  await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
+  await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
+    repository,
+    GITHUB_PULL_REQUEST_BASE_BRANCH,
+  )));
+  runFailures.push(...(await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory))).map(describeRunFailure));
+  await system.controller.tick();
+}
+
+function describeRunFailure({ run_id, error }: RunFailure): string {
+  return `run ${run_id}: ${error instanceof Error ? error.message : String(error)}`;
 }
 
 async function persistShadowPrediction(system: ControllerSystem): Promise<ShadowProjection | undefined> {
@@ -361,26 +380,47 @@ export async function verifyWorkspaceRepository(directory: string, repository: s
   }
 }
 
+export interface RunFailure {
+  run_id: string;
+  error: unknown;
+}
+
+/** Reconciles every run that needs it. One run's failure is returned, never allowed to stop the others. */
 export async function reconcileExistingRuns(
   controller: Pick<Controller, "reconcile">,
-  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed">>,
-): Promise<void> {
+  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>,
+): Promise<RunFailure[]> {
+  const failures: RunFailure[] = [];
   for (const record of records) {
-    if (record.state === "starting" || record.state === "running" || record.state === "collecting") {
+    const needsReconcile = record.state === "starting"
+      || record.state === "running"
+      || record.state === "collecting"
+      || record.runner_cleanup_completed === false
+      || record.pending_notice !== undefined;
+    if (!needsReconcile) continue;
+    try {
       await controller.reconcile(record.run_id);
-    } else if (record.runner_cleanup_completed === false) {
-      await controller.reconcile(record.run_id);
+    } catch (error: unknown) {
+      failures.push({ run_id: record.run_id, error });
     }
   }
+  return failures;
 }
 
 export async function resumeRetryWaitRuns(
   controller: Pick<Controller, "retry">,
   records: ReadonlyArray<Pick<RunRecord, "run_id" | "state">>,
-): Promise<void> {
+): Promise<RunFailure[]> {
+  const failures: RunFailure[] = [];
   for (const record of records) {
-    if (record.state === "retry_wait") await controller.retry(record.run_id);
+    if (record.state !== "retry_wait") continue;
+    try {
+      await controller.retry(record.run_id);
+    } catch (error: unknown) {
+      failures.push({ run_id: record.run_id, error });
+    }
   }
+  return failures;
 }
 
 function githubRepositoryFromRemote(remote: string): string | undefined {
