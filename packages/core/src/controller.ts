@@ -16,6 +16,7 @@ export interface ControllerDependencies {
   artifacts: RunArtifacts;
   workflow: WorkflowRef;
   runnerImageDigest: string;
+  proxyImageDigest?: string;
   adapterVersions: Record<string, string>;
   limits: RunRequest["limits"];
   workspace: (task: TaskRef, runId: string) => RunRequest["workspace"];
@@ -180,6 +181,7 @@ export class Controller {
       attempt,
       workflow: this.dependencies.workflow,
       runner_image_digest: this.dependencies.runnerImageDigest,
+      ...(this.dependencies.proxyImageDigest === undefined ? {} : { proxy_image_digest: this.dependencies.proxyImageDigest }),
       adapter_versions: this.dependencies.adapterVersions,
       request,
       execution_ids: [runId],

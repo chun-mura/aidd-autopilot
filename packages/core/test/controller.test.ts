@@ -185,6 +185,17 @@ describe("Controller", () => {
     expect(ports.store.records.get("run-1")?.model_data_policy).toEqual(policy);
   });
 
+  it("pins the runner and proxy image digests in the run record at dispatch", async () => {
+    const ports = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      proxyImageDigest: "sha256:proxy",
+    };
+
+    await new Controller(ports).tick();
+
+    expect(ports.store.records.get("run-1")).toMatchObject({ runner_image_digest: "sha256:runner", proxy_image_digest: "sha256:proxy" });
+  });
+
   it("refuses to dispatch a repository without an approved model data policy", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
     ports.modelDataPolicy = () => undefined;
