@@ -105,11 +105,25 @@ function snapshot(directory: string): Record<string, string> {
     for (const entry of readdirSync(current)) {
       const absolute = join(current, entry);
       if (statSync(absolute).isDirectory()) walk(absolute);
-      else files[relative(directory, absolute)] = readFileSync(absolute, "utf8");
+      else files[relative(directory, absolute)] = readFileSync(absolute).toString("base64");
     }
   };
   walk(directory);
   return files;
+}
+
+// Copies the scripts into a scratch repository root, with the updater text transformed. Only the copy
+// is changed; the real scripts are never touched. Returns the copied updater's path.
+function makeFaultCopy(name: string, transform: (text: string) => string): string {
+  const root = join(scratch, name);
+  mkdirSync(join(root, "scripts/lib"), { recursive: true });
+  const original = readFileSync(updateScript, "utf8");
+  const faulty = transform(original);
+  if (faulty === original) throw new Error(`fault injection did not apply to ${name}`);
+  writeFileSync(join(root, "scripts/update-vendor.sh"), faulty);
+  cpSync(libScript, join(root, "scripts/lib/vendor.sh"));
+  cpSync(join(repositoryRoot, ".gitignore"), join(root, ".gitignore"));
+  return join(root, "scripts/update-vendor.sh");
 }
 
 function runUpdate(args: string[], script = updateScript) {
@@ -263,6 +277,23 @@ describe("scripts/update-vendor.sh", () => {
 
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(workspace, "image/vendor/demo/tests/eval/results/run.gh.log"), "utf8")).toBe("log\n");
+  });
+
+  it("restores the previous state byte for byte when the post-swap check fails", () => {
+    // Fault injected only into a copy of the script: the post-swap verification is forced to fail, so the
+    // trap has to put the previous vendor directory, commit object and LOCK.json back.
+    const faultScript = makeFaultCopy("fault-restore", (text) =>
+      text.replace('\nvendor_verify_source "$VENDOR_ROOT"', '\nfalse && vendor_verify_source "$VENDOR_ROOT"'),
+    );
+    const before = snapshot(join(workspace, "image/vendor"));
+
+    const result = runUpdate(["demo", commitB], faultScript);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("final check failed");
+    expect(result.stderr).toContain("the previous demo vendor state was restored");
+    expect(snapshot(join(workspace, "image/vendor"))).toEqual(before);
+    expect(readdirSync(join(workspace, "image")).filter((entry) => entry.startsWith(".update-vendor"))).toEqual([]);
   });
 
   it("leaves no staging directory behind after a successful update", () => {
