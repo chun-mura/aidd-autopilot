@@ -217,10 +217,11 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     config.repositoryWorkspaces,
     join(config.dataDirectory, modeDirectory, "workspaces"),
   );
+  // Matches the staged runner's artifact limits: the bundle is the largest file and is bounded by its own cap.
   const artifactLimits = {
-    maxArtifactBytes: config.maxArtifactBytes,
+    maxArtifactBytes: config.maxBundleBytes,
     maxArtifactCount: config.maxArtifactFiles,
-    maxTotalBytes: config.maxArtifactBytes,
+    maxTotalBytes: config.maxArtifactBytes + config.maxBundleBytes,
   };
   const artifacts = new FileRunArtifacts(artifactRoot, artifactLimits);
   // The staged runtime always enforces the stage allowlists. Open egress is not a mode it has.
@@ -242,6 +243,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
       tmpSize: config.tmpSize,
       outputSize: config.outputSize,
       maxArtifactBytes: config.maxArtifactBytes,
+      maxBundleBytes: config.maxBundleBytes,
       maxArtifactFiles: config.maxArtifactFiles,
       ingestTimeoutSeconds: config.ingestTimeoutSeconds,
     },

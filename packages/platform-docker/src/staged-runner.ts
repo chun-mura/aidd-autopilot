@@ -9,7 +9,13 @@ import {
   type LaunchedRun,
   type RunnerLauncher,
 } from "@aidd-autopilot/core";
-import { dockerHostEnvironment, ExecFileCommandRunner, type CommandResult, type CommandRunner } from "./command-runner.js";
+import {
+  dockerHostEnvironment,
+  ExecFileCommandRunner,
+  RuntimeUnavailableError,
+  type CommandResult,
+  type CommandRunner,
+} from "./command-runner.js";
 import { RunEgress } from "./egress-proxy.js";
 import {
   PREPARED_BUNDLE_FILE,
@@ -101,7 +107,10 @@ export interface StagedRunnerLimits {
   workspaceSize: string;
   tmpSize: string;
   outputSize: string;
+  /** Per-file limit for every artifact except the branch bundle. */
   maxArtifactBytes: number;
+  /** Size limit for the branch bundle, which carries the full history. */
+  maxBundleBytes: number;
   maxArtifactFiles: number;
   ingestTimeoutSeconds: number;
   /** Host-side grace added to max_wall_clock_seconds before the agent stage is killed. */
@@ -168,6 +177,8 @@ interface RunContext {
   artifactDirectory: string;
   stages: Record<string, StageLimits>;
   startedAt: string;
+  /** Set only when the agent container is about to start, so the model may have been called. */
+  agentStarted: boolean;
 }
 
 interface StageSpec {
@@ -205,6 +216,10 @@ export class StagedDockerRunner implements RunnerLauncher {
   constructor(private readonly options: StagedRunnerOptions) {
     if (!isAbsolute(options.runtime)) throw new Error("Container runtime must be an absolute path");
     if (!isAbsolute(options.artifactRoot)) throw new Error("Artifact root must be absolute");
+    // The output volume holds the bundle and the other artifacts at their caps, so it must be able to.
+    if (dockerSizeBytes(options.limits.outputSize) < options.limits.maxBundleBytes + options.limits.maxArtifactBytes) {
+      throw new Error("output_size must hold max_bundle_bytes plus max_artifact_bytes");
+    }
     this.commandRunner = options.commandRunner ?? new ExecFileCommandRunner();
     this.environment = options.environment ?? process.env;
     this.now = options.now ?? (() => new Date());
@@ -238,6 +253,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       artifactDirectory: resolve(request.workspace.artifact_dir),
       stages: {},
       startedAt: this.now().toISOString(),
+      agentStarted: false,
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -289,7 +305,19 @@ export class StagedDockerRunner implements RunnerLauncher {
     await this.writeLimits(context, leftovers, result?.status ?? "failed");
     await removeTransientDirectories(context.root);
 
-    if (primary !== undefined) throw asPermanent(primary);
+    if (primary !== undefined) {
+      // Only a clean teardown may hand the run back for another attempt, so no resource is left behind.
+      const cleanTeardown = !teardownFailed && leftovers !== undefined && leftoverCount(leftovers) === 0;
+      if (cleanTeardown && isRetryableBeforeAgent(context, primary)) {
+        return this.writeTerminalResult(context, "failed", {
+          failure_code: "runner_infrastructure",
+          failure_kind: "retryable_external",
+          total_cost: "0",
+          message: "Runner infrastructure failed before the agent stage started",
+        });
+      }
+      throw asPermanent(primary);
+    }
     if (teardownFailed) throw new PermanentRunnerError(`Run teardown failed: ${context.runId}`);
     if (leftovers === undefined || leftoverCount(leftovers) > 0) {
       throw new PermanentRunnerError(`Run resources remain after teardown: ${context.runId}`);
@@ -313,7 +341,10 @@ export class StagedDockerRunner implements RunnerLauncher {
     const deps = await this.withProxy(context, "deps", this.options.egress.deps, (proxy) => this.runStage(context, this.depsSpec(context, proxy)));
     if (deps.exitCode !== 0) throw new PermanentRunnerError(`Dependency stage failed with exit ${deps.exitCode}: ${deps.stderrTail}`);
 
-    const agent = await this.withProxy(context, "agent", this.options.egress.agent, (proxy) => this.runStage(context, this.agentSpec(context, proxy)));
+    const agent = await this.withProxy(context, "agent", this.options.egress.agent, (proxy) => {
+      context.agentStarted = true;
+      return this.runStage(context, this.agentSpec(context, proxy));
+    });
 
     const quarantine = join(context.root, QUARANTINE_DIRECTORY);
     await mkdir(quarantine, { recursive: true, mode: 0o700 });
@@ -428,13 +459,16 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--scratch-dir", CONTAINER_SCRATCH,
         "--max-total-bytes", String(limits.maxArtifactBytes),
         "--max-file-bytes", String(limits.maxArtifactBytes),
+        "--max-bundle-bytes", String(limits.maxBundleBytes),
         "--max-files", String(limits.maxArtifactFiles),
         "--wall-clock-ms", String(limits.ingestTimeoutSeconds * 1000),
       ],
       environment: { PATH: CONTAINER_PATH, HOME: CONTAINER_SCRATCH },
       mounts: [bindMount(join(context.root, QUARANTINE_DIRECTORY), CONTAINER_QUARANTINE, false)],
       volumesFrom: [`${context.names.outputHolder}:ro`],
-      tmpfs: [tmpMount(limits.tmpSize), `${CONTAINER_SCRATCH}:rw,noexec,nosuid,nodev,size=${limits.tmpSize}`],
+      // The scratch copy of the bundle and its fetched pack are both on this tmpfs, so it is sized
+      // from the bundle cap rather than from tmp_size.
+      tmpfs: [tmpMount(limits.tmpSize), `${CONTAINER_SCRATCH}:rw,noexec,nosuid,nodev,size=${ingestScratchSize(limits)}`],
       timeoutMs: (limits.ingestTimeoutSeconds + (limits.graceSeconds ?? DEFAULT_GRACE_SECONDS)) * 1000,
     };
   }
@@ -498,35 +532,46 @@ export class StagedDockerRunner implements RunnerLauncher {
     if (names.length > limits.maxArtifactFiles + 2) throw new PermanentRunnerError("Quarantine holds too many files");
     for (const name of names) {
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(name)) throw new PermanentRunnerError("Quarantine holds an unexpected name");
-      const bytes = await readBounded(join(quarantine, name), limits.maxArtifactBytes);
+      const cap = name === BRANCH_BUNDLE_FILE ? limits.maxBundleBytes : limits.maxArtifactBytes;
+      const bytes = await readBounded(join(quarantine, name), cap);
       await writeFile(join(verifiedDirectory, name), bytes, { flag: "wx", mode: 0o600 });
     }
     return verifyRunArtifactDirectory(verifiedDirectory, context.runId, this.artifactLimits());
   }
 
+  /**
+   * The per-file ceiling is the bundle cap, because the bundle is the largest artifact. Every other
+   * file was already bounded by maxArtifactBytes when it was copied into the verified directory.
+   */
   private artifactLimits() {
+    const limits = this.options.limits;
     return {
       maxResultBytes: 256 * 1024,
       maxManifestBytes: 256 * 1024,
-      maxArtifactBytes: this.options.limits.maxArtifactBytes,
-      maxArtifactCount: this.options.limits.maxArtifactFiles,
-      maxTotalBytes: this.options.limits.maxArtifactBytes,
+      maxArtifactBytes: limits.maxBundleBytes,
+      maxArtifactCount: limits.maxArtifactFiles,
+      maxTotalBytes: limits.maxArtifactBytes + limits.maxBundleBytes,
     };
   }
 
   private async writeBlockedResult(context: RunContext, failureCode: string, reason: string | undefined): Promise<RunResult> {
+    return this.writeTerminalResult(context, "blocked", {
+      failure_code: failureCode,
+      message: reason === undefined ? `Runner output was rejected (${failureCode})` : `Runner output was rejected (${failureCode}: ${reason})`,
+    });
+  }
+
+  /** Writes an empty manifest and a result that refers to it, then verifies the directory as the controller will. */
+  private async writeTerminalResult(context: RunContext, status: "blocked" | "failed", artifacts: Record<string, string>): Promise<RunResult> {
     const manifest = `${JSON.stringify({ schema_version: 1, artifacts: {} })}\n`;
     const sha256 = createHash("sha256").update(manifest).digest("hex");
     const file = `manifest.${sha256}.json`;
     const result = {
       schema_version: 1 as const,
       run_id: context.runId,
-      status: "blocked" as const,
+      status,
       finished_at: this.now().toISOString(),
-      artifacts: {
-        failure_code: failureCode,
-        message: reason === undefined ? `Runner output was rejected (${failureCode})` : `Runner output was rejected (${failureCode}: ${reason})`,
-      },
+      artifacts,
       manifest: { file, sha256 },
     };
     await writeFile(join(context.artifactDirectory, file), manifest, { flag: "wx", mode: 0o400 });
@@ -699,6 +744,7 @@ export class StagedDockerRunner implements RunnerLauncher {
         tmp_size: limits.tmpSize,
         output_size: limits.outputSize,
         max_artifact_bytes: limits.maxArtifactBytes,
+        max_bundle_bytes: limits.maxBundleBytes,
         max_artifact_files: limits.maxArtifactFiles,
         ingest_timeout_seconds: limits.ingestTimeoutSeconds,
         max_wall_clock_seconds: context.maxWallClockSeconds,
@@ -756,6 +802,15 @@ export class StagedDockerRunner implements RunnerLauncher {
   }
 }
 
+/**
+ * A failure before the agent container starts spends nothing, and a later attempt can succeed, so
+ * core may retry it. A missing runtime or a vanished container will fail the same way again.
+ */
+function isRetryableBeforeAgent(context: RunContext, error: unknown): boolean {
+  if (context.agentStarted) return false;
+  return !(error instanceof RuntimeUnavailableError) && !(error instanceof RunnerVanishedError);
+}
+
 /** Keeps the parent process from ever returning a non-permanent error for a stage that failed. */
 function asPermanent(error: unknown): Error {
   if (error instanceof PermanentRunnerError) return error;
@@ -768,6 +823,24 @@ function resourceRunIdFor(runId: string): string {
 
 function leftoverCount(leftovers: RunLeftovers): number {
   return leftovers.containers + leftovers.volumes + leftovers.networks;
+}
+
+const MIB = 1024 * 1024;
+
+/** Docker size strings as the configuration accepts them: a whole number with an optional k, m or g. */
+function dockerSizeBytes(size: string): number {
+  const match = /^(\d+)([kmg]?)$/i.exec(size);
+  if (match === null) throw new Error(`Invalid Docker size: ${size}`);
+  const multiplier = { "": 1, k: 1024, m: MIB, g: 1024 * MIB }[match[2]!.toLowerCase()] ?? 1;
+  return Number(match[1]) * multiplier;
+}
+
+/**
+ * Scratch for the ingest stage holds the copied bundle and the repository fetched from it, which
+ * can be as large as the bundle again, plus the expanded branch objects.
+ */
+function ingestScratchSize(limits: StagedRunnerLimits): string {
+  return `${Math.ceil((2 * limits.maxBundleBytes + limits.maxArtifactBytes) / MIB)}m`;
 }
 
 function bindMount(source: string, target: string, readonly: boolean): string {
