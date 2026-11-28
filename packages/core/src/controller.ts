@@ -16,11 +16,18 @@ export interface ControllerDependencies {
   artifacts: RunArtifacts;
   workflow: WorkflowRef;
   runnerImageDigest: string;
+  proxyImageDigest?: string;
   adapterVersions: Record<string, string>;
   limits: RunRequest["limits"];
   workspace: (task: TaskRef, runId: string) => RunRequest["workspace"];
   /** Returns the approval for a repository's model data, or undefined when dispatch must be refused. */
   modelDataPolicy: (repository: string) => ModelDataPolicy | undefined;
+  /**
+   * The block message of the active emergency stop, or undefined. Checked right before a runner is
+   * launched, before a pull request is published, and before a run is marked done, so a stop that
+   * arrives at any point ends the run as blocked instead of publishing it.
+   */
+  emergencyStop?: () => Promise<string | undefined>;
   createRunId?: () => string;
   now?: () => Date;
 }
@@ -74,6 +81,34 @@ export class Controller {
         // Intentionally silent: the Issue stays queued and the next tick retries it.
       }
     }
+  }
+
+  /**
+   * Ends one run as blocked for an emergency stop. Its runner is cleaned up first, so no stage is
+   * still running when the block is recorded, and the run never reaches publication. A run that
+   * already finished is left as it is. Repeating the call resumes from the persisted record.
+   */
+  async stopRun(runId: string, reason: string): Promise<void> {
+    const loaded = await this.dependencies.store.load(runId);
+    if (loaded === undefined || loaded.request === undefined) throw new Error(`Run record not found: ${runId}`);
+    if (loaded.pending_notice !== undefined) {
+      await this.deliverBlock(loaded);
+      return;
+    }
+    if (isTerminalState(loaded.state)) {
+      if (loaded.runner_cleanup_completed === false) await this.cleanupRunner(loaded);
+      return;
+    }
+    // The intent is durable before any container is touched. The in-flight collect fails once its
+    // containers are removed, and that failure must find the stop's notice here, not block the run
+    // with its own message first.
+    const intent: RunRecord = { ...loaded, pending_notice: { kind: "blocked", message: reason, origin: "emergency_stop" } };
+    await this.dependencies.store.save(intent);
+    await this.deliverBlock(intent);
+  }
+
+  private async activeStop(): Promise<string | undefined> {
+    return this.dependencies.emergencyStop === undefined ? undefined : this.dependencies.emergencyStop();
   }
 
   async retry(runId: string): Promise<void> {
@@ -156,6 +191,7 @@ export class Controller {
       attempt,
       workflow: this.dependencies.workflow,
       runner_image_digest: this.dependencies.runnerImageDigest,
+      ...(this.dependencies.proxyImageDigest === undefined ? {} : { proxy_image_digest: this.dependencies.proxyImageDigest }),
       adapter_versions: this.dependencies.adapterVersions,
       request,
       execution_ids: [runId],
@@ -170,6 +206,12 @@ export class Controller {
   }
 
   private async launch(task: TaskRef, starting: RunRecord, requestPath: string, markRunning: boolean): Promise<void> {
+    // The last check before a container can start. A stop that landed after the tick's own gate ends the run here.
+    const stopped = await this.activeStop();
+    if (stopped !== undefined) {
+      await this.stopRun(starting.run_id, stopped);
+      return;
+    }
     if (markRunning) await this.dependencies.issue.markRunning(task);
 
     let launched;
@@ -224,6 +266,18 @@ export class Controller {
       await this.dependencies.store.save(counted);
       throw error;
     }
+    // An emergency stop owns the block of this run, so the failure it caused is recorded but not reported.
+    if (current.pending_notice?.origin === "emergency_stop") {
+      await this.dependencies.store.save(counted);
+      throw error;
+    }
+    // A failure while a stop is in force is the stop's doing (its containers were removed). The run ends with the stop's reason.
+    const stopped = await this.activeStop();
+    if (stopped !== undefined) {
+      await this.dependencies.store.save(counted);
+      await this.stopRun(runId, stopped);
+      return;
+    }
     if (isPermanentFailure(error)) {
       await this.blockWithNotice(counted, errorMessage("Run cannot continue", error));
       return;
@@ -274,6 +328,14 @@ export class Controller {
         await this.blockWithNotice(record, errorMessage("Runner result is unreadable", error));
         return;
       }
+        // An emergency stop may have ended this run while collect was waiting. Its result must not publish.
+      const stopped = await this.activeStop();
+      if (stopped !== undefined) {
+        await this.stopRun(loaded.run_id, stopped);
+        return;
+      }
+      const latest = await this.dependencies.store.load(loaded.run_id);
+      if (latest !== undefined && (isTerminalState(latest.state) || latest.pending_notice?.origin === "emergency_stop")) return;
       let untrusted: unknown;
       try {
         untrusted = await this.dependencies.artifacts.readResult(request.run_id);
@@ -319,6 +381,12 @@ export class Controller {
 
   private async publishResult(request: RunRequest, record: RunRecord, result: RunResult): Promise<void> {
     const task: TaskRef = request.task;
+    // A stopped run is never published, whatever its result says. The stop's block is the only outcome left.
+    const stoppedBeforePublish = await this.activeStop();
+    if (stoppedBeforePublish !== undefined) {
+      await this.stopRun(record.run_id, stoppedBeforePublish);
+      return;
+    }
     if (result.status === "succeeded") {
       let branch: string;
       let title: string;
@@ -338,6 +406,11 @@ export class Controller {
       let pullRequestUrl = record.pull_request_url;
       let withPullRequest = record;
       if (pullRequestUrl === undefined) {
+        const stopped = await this.activeStop();
+        if (stopped !== undefined) {
+          await this.stopRun(record.run_id, stopped);
+          return;
+        }
         pullRequestUrl = await this.dependencies.issue.publishPullRequest(task, {
           branch,
           title,
@@ -346,6 +419,12 @@ export class Controller {
         });
         withPullRequest = { ...record, pull_request_url: pullRequestUrl };
         await this.dependencies.store.save(withPullRequest);
+      }
+      // A pull request opened before the stop stays open for the operator, who is told its URL. The issue is blocked.
+      const stoppedBeforeDone = await this.activeStop();
+      if (stoppedBeforeDone !== undefined) {
+        await this.stopRun(record.run_id, `${stoppedBeforeDone}; pull request ${pullRequestUrl} stays open`);
+        return;
       }
       await this.dependencies.issue.markDone(task, pullRequestUrl, record.run_id);
       await this.dependencies.store.save(transition(withPullRequest, {
@@ -406,6 +485,11 @@ export class Controller {
     const notice = record.pending_notice;
     const request = record.request;
     if (notice === undefined || request === undefined) throw new Error(`No pending notice for run ${record.run_id}`);
+    // An emergency stop removes the runner before GitHub hears about the block. A failed cleanup throws
+    // here, so no block is sent and the notice stays pending for the next attempt.
+    if (notice.origin === "emergency_stop" && record.runner_cleanup_completed !== true) {
+      record = await this.cleanupRunner(record);
+    }
     let notificationError: string | undefined;
     try {
       await this.dependencies.issue.markBlocked(request.task, notice.message, record.run_id);

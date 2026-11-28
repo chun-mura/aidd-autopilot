@@ -24,9 +24,26 @@ import {
   PREPARED_BUNDLE_FILE,
   PREPARED_INPUT_DIRECTORY,
   StagedDockerRunner,
+  countLabeledRunResources,
+  removeRunContainers,
+  resourceRunId,
+  type DockerOptions,
 } from "@aidd-autopilot/platform-docker";
 import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
+import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
+import { pruneTerminalRuns } from "./prune.js";
+import { workspacePathFor } from "./run-paths.js";
+import {
+  activeEmergencyStopMessage,
+  emergencyStopMessage,
+  isUnfinished,
+  readEmergencyStop,
+  resumeController,
+  stopRuns,
+  writeEmergencyStop,
+  type EmergencyStopMarker,
+} from "./emergency-stop.js";
 
 const EGRESS_POLICY_DIRECTORY = new URL("../../../config/egress/", import.meta.url);
 const DEFAULT_EGRESS: EgressAllowlist = {
@@ -139,9 +156,7 @@ export class GitWorkspaceManager {
   ) {}
 
   pathForRun(runId: string): string {
-    const digest = createHash("sha256").update(runId).digest("hex").slice(0, 16);
-    const prefix = runId.replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 48) || "run";
-    return join(this.root, `${prefix}-${digest}`);
+    return workspacePathFor(this.root, runId);
   }
 
   /**
@@ -227,6 +242,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
   const artifacts = new FileRunArtifacts(artifactRoot, artifactLimits);
   // The staged runtime always enforces the stage allowlists. Open egress is not a mode it has.
   const staged = new StagedDockerRunner({
+    emergencyStopRequested: async () => await activeEmergencyStopMessage(config.dataDirectory) !== undefined,
     image: config.runnerImage,
     proxyImage: config.proxyImage,
     runtime: config.containerRuntime,
@@ -256,12 +272,14 @@ export function composeController(config: ControllerConfig, shadowMode = false):
   });
   const runner = new PreparingRunnerLauncher(staged, workspaceManager);
   const controller = new Controller({
+    emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
     issue,
     runner,
     store: new FileRunStore(stateDirectory),
     artifacts,
     workflow: { id: "aidd", version: "1" },
-    runnerImageDigest: config.runnerImage.slice(config.runnerImage.lastIndexOf("@") + 1),
+    runnerImageDigest: digestOf(config.runnerImage),
+    proxyImageDigest: digestOf(config.proxyImage),
     adapterVersions: { issue: "github-0.1.0", runner: shadowMode ? "shadow-staged-0.1.0" : "docker-staged-0.1.0" },
     limits: config.limits,
     workspace: (task, runId) => ({
@@ -282,27 +300,96 @@ export interface CliDependencies {
   load?: (path: string) => Promise<ControllerConfig>;
   compose?: (config: ControllerConfig, shadowMode: boolean) => ControllerSystem;
   now?: () => Date;
+  /** Counts labeled Docker resources for resume. Defaults to the configured runtime. */
+  countLabeledResources?: () => Promise<number>;
+  /** How long stop and resume wait for a held tick lock before failing. */
+  lockWaitMs?: number;
+  lockPollMs?: number;
+  /** Dispatch-time image check. Defaults to the local Docker inspection of both pinned images. */
+  verifyImages?: (config: ControllerConfig) => Promise<void>;
+  /** Test seam for stop: runs at each wait iteration, after the tick-lock attempt and before the marker re-write. */
+  stopHooks?: { onWaitIteration?: () => Promise<void> };
 }
+
+const DEFAULT_LOCK_WAIT_MS = 30_000;
+const LOCK_POLL_MS = 250;
 
 export async function runCli(arguments_: string[], dependencies: CliDependencies = {}): Promise<number> {
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const command = arguments_[0];
-  if (command !== "tick" && command !== "dry-run" && command !== "status") return usage(stderr);
+  if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return usage(stderr);
+  const reason = command === "stop" ? parseReason(arguments_.slice(1)) : undefined;
+  if (command === "stop" && reason === undefined) return usage(stderr);
+  const prune = command === "prune" ? parsePrune(arguments_.slice(1)) : undefined;
+  if (command === "prune" && prune === undefined) return usage(stderr);
+  const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
     if (command === "status") {
+      const stop = await readEmergencyStop(config.dataDirectory);
+      if (stop !== undefined) stderr.write(`Emergency stop active since ${stop.stopped_at}: ${stop.reason}\n`);
       const scan = await readStatuses(system.stateDirectory);
       stdout.write(`${JSON.stringify(scan.records)}\n`);
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
+    } else if (command === "stop") {
+      const outcome = await runEmergencyStop({
+        system,
+        dataDirectory: config.dataDirectory,
+        reason: reason!,
+        now: dependencies.now ?? (() => new Date()),
+        wait: waitOptions,
+        docker: { runtime: config.containerRuntime },
+        hooks: dependencies.stopHooks ?? {},
+      });
+      for (const failure of outcome.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
+      stdout.write(`${JSON.stringify({
+        emergency_stop: outcome.marker,
+        marker_read_under_lock: outcome.markerReadUnderLock,
+        marker_write_error: outcome.markerWriteError ?? null,
+        runs: outcome.runs,
+        failed_runs: outcome.failures.map((failure) => failure.run_id),
+        pending_runs: outcome.pending,
+        container_removal_errors: outcome.removal_errors,
+      })}\n`);
+      if (outcome.markerWriteError !== undefined) stderr.write(`${outcome.markerWriteError}\n`);
+      for (const failure of outcome.failures) stderr.write(`run ${failure.run_id}: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}\n`);
+      if (outcome.pending.length > 0) {
+        stderr.write(`Emergency stop is in force, but runs are still pending: ${outcome.pending.join(", ")}. A tick holds the tick lock and will finish them, or re-run stop after it exits.\n`);
+      }
+      if (outcome.markerWriteError !== undefined || outcome.failures.length > 0 || outcome.pending.length > 0) return 1;
+    } else if (command === "resume") {
+      const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime }));
+      const { resumed, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
+        const scan = await readStatuses(system.stateDirectory);
+        return {
+          resumed: await resumeController({ dataDirectory: config.dataDirectory, records: scan.records, countLabeledResources: countLabeled }),
+          unreadable: scan.unreadable,
+        };
+      });
+      stdout.write(`${JSON.stringify({ resumed })}\n`);
+      for (const failure of unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
+    } else if (command === "prune") {
+      const result = await withTickLockWithin(config.dataDirectory, "prune", waitOptions, () => pruneTerminalRuns({
+        dataDirectory: config.dataDirectory,
+        olderThanDays: prune!.olderThanDays,
+        now: (dependencies.now ?? (() => new Date()))(),
+        dryRun: prune!.dryRun,
+      }));
+      stdout.write(`${JSON.stringify(result)}\n`);
+    } else if (command === "verify-images") {
+      const checks = await checkImagePins(config.containerRuntime, pinnedImages(config));
+      stdout.write(`${JSON.stringify(checks)}\n`);
+      for (const check of checks.filter((candidate) => !candidate.ok)) stderr.write(`${check.role} image ${check.ref}: ${check.problem}\n`);
+      if (checks.some((check) => !check.ok)) return 1;
     } else {
       const runFailures: string[] = [];
       try {
         // dry-run is the same tick against shadow adapters: same lock, same gates, same recovery order.
-        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date()), runFailures));
+        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date()), runFailures, dependencies.verifyImages ?? defaultVerifyImages));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
@@ -321,18 +408,142 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   }
 }
 
+export interface EmergencyStopRun {
+  run_id: string;
+  state: string;
+  branch: string;
+  pull_request_url?: string;
+}
+
+export interface EmergencyStopOutcome {
+  /** The marker in force, read under the tick lock when the lock was obtained. */
+  marker: EmergencyStopMarker;
+  markerReadUnderLock: boolean;
+  /** Set when the marker could not be written. The stop still removes containers and finalizes runs. */
+  markerWriteError?: string;
+  /** Runs that were unfinished when stop started, with their state after this stop's attempts. */
+  runs: EmergencyStopRun[];
+  failures: RunFailure[];
+  /** Runs still unfinished when stop returned. Non-empty only when a tick kept the lock for the whole wait. */
+  pending: string[];
+  /** Container removals that failed while a tick held the lock. Each is retried on the next poll. */
+  removal_errors: string[];
+  unreadable: RunFailure[];
+}
+
+/**
+ * Stops every unfinished run. The marker goes first, so no new dispatch starts. A tick that holds the
+ * tick lock is not waited for: stop removes the in-flight run containers (idempotent, no lock), and the
+ * tick finalizes each run as blocked when its collect fails. Whenever the lock is free, stop takes it and
+ * finalizes the remaining runs itself. Stop returns when the lock was obtained, or after the wait, and
+ * then reports the runs still pending.
+ *
+ * The stop writes its own marker (its id is fixed for the whole stop) on every attempt, so a resume that
+ * removed it is undone by the next attempt. A marker that cannot be written does not stop the stop: the
+ * runs are still removed and finalized (core treats an unreadable marker as stopped), and the failure is reported.
+ */
+async function runEmergencyStop(input: {
+  system: ControllerSystem;
+  dataDirectory: string;
+  reason: string;
+  now: () => Date;
+  wait: { timeoutMs: number; pollMs: number };
+  docker: DockerOptions;
+  hooks?: { onWaitIteration?: () => Promise<void> };
+}): Promise<EmergencyStopOutcome> {
+  const { system, dataDirectory, reason, wait } = input;
+  let marker: EmergencyStopMarker = { id: randomUUID(), reason, stopped_at: input.now().toISOString() };
+  let markerWriteError: string | undefined;
+  const assertMarker = async (): Promise<void> => {
+    try {
+      marker = await writeEmergencyStop(dataDirectory, marker.reason, new Date(marker.stopped_at), marker.id);
+      markerWriteError = undefined;
+    } catch (error: unknown) {
+      markerWriteError = `emergency stop marker could not be written: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
+  let markerReadUnderLock = false;
+  let failures: RunFailure[] = [];
+  let unreadable: RunFailure[] = [];
+  const removalErrors: string[] = [];
+  await assertMarker();
+  // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
+  const initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
+  const deadline = Date.now() + wait.timeoutMs;
+  for (;;) {
+    const finalized = await withTickLock(dataDirectory, async () => {
+      await assertMarker();
+      markerReadUnderLock = markerWriteError === undefined;
+      const scan = await readStatuses(system.stateDirectory);
+      unreadable = scan.unreadable;
+      failures = await stopRuns(system.controller, scan.records, emergencyStopMessage(marker));
+    });
+    if (finalized) break;
+    await input.hooks?.onWaitIteration?.();
+    await assertMarker();
+    const scan = await readStatuses(system.stateDirectory, { quarantine: false });
+    for (const record of scan.records.filter(isUnfinished)) {
+      for (const executionId of executionIdsOf(record)) {
+        await removeRunContainers(resourceRunId(executionId), input.docker).catch((error: unknown) => {
+          removalErrors.push(`run ${executionId}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));
+  }
+  if (!markerReadUnderLock) {
+    // Once more under the lock before returning, so the marker reported is the one in force if the lock is free now.
+    await withTickLock(dataDirectory, async () => {
+      await assertMarker();
+      markerReadUnderLock = markerWriteError === undefined;
+    });
+  }
+  const finalScan = await readStatuses(system.stateDirectory, { quarantine: false });
+  const pending = finalScan.records.filter(isUnfinished).map((record) => record.run_id);
+  const runs = finalScan.records
+    .filter((record) => initiallyUnfinished.includes(record.run_id))
+    .map((record) => ({
+      run_id: record.run_id,
+      state: record.state,
+      branch: record.request?.workspace.branch ?? "",
+      ...(record.pull_request_url === undefined ? {} : { pull_request_url: record.pull_request_url }),
+    }));
+  return {
+    marker,
+    markerReadUnderLock,
+    ...(markerWriteError === undefined ? {} : { markerWriteError }),
+    runs,
+    failures,
+    pending,
+    removal_errors: removalErrors,
+    unreadable,
+  };
+}
+
+/** Every id a run's containers may carry: its original id and each retry's execution id. */
+function executionIdsOf(record: RunRecord): string[] {
+  return [...new Set([record.run_id, ...(record.execution_ids ?? []), ...(record.request === undefined ? [] : [record.request.run_id])])];
+}
+
 async function gatedTick(
   system: ControllerSystem,
   config: ControllerConfig,
   now: () => Date,
   runFailures: string[],
+  verifyImages: (config: ControllerConfig) => Promise<void>,
 ): Promise<void> {
   // Recovery runs before the gates so terminal cleanup proceeds even while dispatch is refused.
   const beforeGates = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
   runFailures.push(...(await reconcileExistingRuns(system.controller, beforeGates.records)).map(describeRunFailure));
+  const stop = await readEmergencyStop(config.dataDirectory);
+  if (stop !== undefined) {
+    throw new Error(`Dispatch refused: an emergency stop is active since ${stop.stopped_at} (${stop.reason}). Run "controller resume" after cleanup.`);
+  }
   assertProductionReleaseConfig(config, now());
   await assertContainerRuntimeAvailable(config.containerRuntime);
+  await verifyImages(config);
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
     repository,
@@ -501,6 +712,42 @@ export async function withTickLock(
   return result.acquired;
 }
 
+/**
+ * Runs action under the tick lock for a command that must not interleave with a tick (stop, resume).
+ * A held lock is polled until timeoutMs, then the command fails with a message that names it.
+ */
+export async function withTickLockWithin<T>(
+  directory: string,
+  command: string,
+  options: { timeoutMs: number; pollMs: number },
+  action: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + options.timeoutMs;
+  for (;;) {
+    const outcome: { done: boolean; value?: T } = { done: false };
+    const acquired = await withTickLock(directory, async () => {
+      outcome.value = await action();
+      outcome.done = true;
+    });
+    if (acquired && outcome.done) return outcome.value as T;
+    if (Date.now() >= deadline) {
+      throw new Error(`controller ${command} gave up after ${options.timeoutMs} ms: a tick holds the tick lock. `
+        + (command === "stop"
+          ? "The emergency stop marker is already in force, so no new dispatch starts; re-run stop after the tick finishes to end the runs."
+          : "Nothing was resumed; re-run resume after the tick finishes."));
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, options.pollMs));
+  }
+}
+
+function pinnedImages(config: ControllerConfig): Array<{ role: "runner" | "proxy"; ref: string }> {
+  return [{ role: "runner", ref: config.runnerImage }, { role: "proxy", ref: config.proxyImage }];
+}
+
+function defaultVerifyImages(config: ControllerConfig): Promise<void> {
+  return assertImagePins(config.containerRuntime, pinnedImages(config));
+}
+
 export interface StatusScan {
   records: RunRecord[];
   /** Records that could not be read or validated. Each one was moved aside and is never reconciled or published. */
@@ -512,7 +759,11 @@ export interface StatusScan {
  * sibling (owner-only, bytes kept for a human) and reported as a RunFailure, so one bad file cannot
  * stop reconciliation, retry, or dispatch for the other runs.
  */
-export async function readStatuses(directory: string): Promise<StatusScan> {
+/**
+ * Reads every run record. A corrupt record is moved aside only when `quarantine` is not false: a scan
+ * that runs outside the tick lock must not move files a concurrent tick is reading.
+ */
+export async function readStatuses(directory: string, options: { quarantine?: boolean } = {}): Promise<StatusScan> {
   let names: string[];
   try {
     names = await readdir(directory);
@@ -535,6 +786,10 @@ export async function readStatuses(directory: string): Promise<StatusScan> {
     const parsed = parseRunRecord(text);
     if (parsed.ok) {
       records.push(parsed.record);
+      continue;
+    }
+    if (options.quarantine === false) {
+      unreadable.push({ run_id: runId, error: new Error(`unreadable run record (${parsed.reason}); left in place`) });
       continue;
     }
     const quarantined = await quarantineRecord(directory, name);
@@ -588,8 +843,32 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
   }
 }
 
+const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune"] as const;
+
+/** Parses `--older-than <days>` and an optional `--dry-run`. Returns undefined for anything else. */
+function parsePrune(arguments_: string[]): { olderThanDays: number; dryRun: boolean } | undefined {
+  let olderThanDays: number | undefined;
+  let dryRun = false;
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const argument = arguments_[index];
+    if (argument === "--dry-run") dryRun = true;
+    else if (argument === "--older-than" && /^\d+$/.test(arguments_[index + 1] ?? "")) {
+      olderThanDays = Number(arguments_[index + 1]);
+      index += 1;
+    } else return undefined;
+  }
+  return olderThanDays === undefined ? undefined : { olderThanDays, dryRun };
+}
+
+/** Returns the stop reason, or undefined when `--reason <text>` is missing or empty. */
+function parseReason(arguments_: string[]): string | undefined {
+  if (arguments_.length !== 2 || arguments_[0] !== "--reason") return undefined;
+  const reason = arguments_[1]!.trim();
+  return reason.length === 0 ? undefined : reason;
+}
+
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|status|dry-run>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]>\n");
   return 2;
 }
 

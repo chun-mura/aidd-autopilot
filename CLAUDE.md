@@ -36,6 +36,10 @@ npm --prefix apps/controller run build
 bin/aidd-autopilot controller tick
 bin/aidd-autopilot controller status
 bin/aidd-autopilot controller dry-run
+bin/aidd-autopilot controller stop --reason "<reason>"   # emergency stop: block dispatch, end in-flight runs as blocked
+bin/aidd-autopilot controller resume                      # only after no unfinished run and no labeled resource remains
+bin/aidd-autopilot controller verify-images               # runner/proxy digests exist locally and match; dispatch runs the same check
+bin/aidd-autopilot controller prune --older-than <days> [--dry-run]   # delete terminal runs' records, artifacts, and workspaces
 scripts/install-launchd.sh
 ```
 
@@ -74,6 +78,23 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   size-bounded regular files. A zero-commit success and any change to an automatically executed
   path are rejected.
 - Every `RunRecord` pins workflow version, runner image digest, and adapter versions.
+- An emergency stop (`controller stop`) writes `emergency-stop.json` (with a unique `id`) before it touches any run,
+  and it does not wait for the tick lock to cut off in-flight work. While the marker exists, tick and dry-run refuse
+  dispatch, and the controller re-checks it right before each runner launch, before each publication, and before
+  each done mark. The staged runner re-checks it before every stage container starts, so the publish stage never
+  starts under a stop. A run that stop reaches is cleaned up first and then blocked with the reason; it is never
+  published. A stop whose tick holds the lock removes that run's labeled containers (no lock), and the owning tick
+  finalizes the run. Once the lock is free, stop takes it and finalizes the rest itself. Stop returns after the lock
+  is obtained or after the wait, and reports `pending_runs` if any remain. A branch published before the stop may exist
+  on the remote; the stop output names it (`runs[].branch`). Resume is refused while any run is unfinished or any
+  labeled Docker resource remains, and it removes only the marker it validated. Launchd is not unloaded.
+- Dispatch verifies that the local runner and proxy images exist and match their pinned digests before any
+  container starts. `RunRecord` pins `runner_image_digest` and `proxy_image_digest`. Rollback is a config change
+  to an earlier digest that passes `verify-images`; the code is not reverted for it.
+- `prune` removes only terminal runs older than the cutoff. It deletes the artifact and workspace directories of
+  every execution of a run, then the RunRecord last, so an interrupted prune is finished by the next one. It never
+  touches unfinished runs, the stop marker, or unreadable records, and it refuses recorded paths outside its own
+  mode directories.
 - Restart reconciliation and terminal cleanup must remain available even when a release gate
   blocks new dispatch. Cleanup removes every container, volume, and network that carries the run
   label, and counts the leftovers afterwards.

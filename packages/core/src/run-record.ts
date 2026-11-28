@@ -30,6 +30,8 @@ export interface RunRecord {
   attempt: number;
   workflow: WorkflowRef;
   runner_image_digest: string;
+  /** Digest of the egress proxy image the run's stages were started with. Absent on records written before it was pinned. */
+  proxy_image_digest?: string;
   adapter_versions: Record<string, string>;
   request?: RunRequest;
   execution_ids?: string[];
@@ -44,7 +46,7 @@ export interface RunRecord {
   /** Approval in force when this run was dispatched. Retries keep the original approval. */
   model_data_policy?: ModelDataPolicy;
   /** A blocked notice GitHub has not accepted yet. The run is terminal only after delivery. */
-  pending_notice?: { kind: "blocked"; message: string };
+  pending_notice?: { kind: "blocked"; message: string; origin?: "emergency_stop" };
   /** Set when GitHub permanently rejected the blocked notice; the run is blocked without it. */
   notification_error?: string;
   /** Reconciliation failures so far; the run is blocked after the bound in failure.ts. */
