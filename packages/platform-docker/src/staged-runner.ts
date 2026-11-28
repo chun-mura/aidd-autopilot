@@ -1,0 +1,890 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import {
+  PermanentRunnerError,
+  verifyRunArtifactDirectory,
+  type LaunchedRun,
+  type RunnerLauncher,
+} from "@aidd-autopilot/core";
+import { dockerHostEnvironment, ExecFileCommandRunner, type CommandResult, type CommandRunner } from "./command-runner.js";
+import { RunEgress } from "./egress-proxy.js";
+import {
+  PREPARED_BUNDLE_FILE,
+  PREPARED_INPUT_DIRECTORY,
+  readBounded,
+  readPreparedBase,
+} from "./prepared-base.js";
+import {
+  RUN_ID_LABEL,
+  STAGE_LABEL,
+  resourceRunId,
+  runDocker,
+  runResourceNames,
+  teardownRun,
+  type RunLeftovers,
+  type RunResourceNames,
+  type RunStage,
+} from "./run-resources.js";
+
+/**
+ * Per-run staged runtime. One run is a sequence of short-lived containers (seed, deps, agent,
+ * ingest, publish). Each stage has its own network policy, its own proxy, and only the mounts and
+ * secrets it needs. Everything the run created is removed by its run label in a `finally`, and the
+ * removal is counted.
+ */
+
+/** UIDs fixed in image/Dockerfile. The workflow identity never equals the node image's uid 1000. */
+export const WORKFLOW_UID = 10001;
+export const COORDINATOR_UID = 10000;
+
+const CONTAINER_INPUT = "/run/aidd-input";
+const CONTAINER_OUTPUT = "/run/aidd-output";
+const CONTAINER_PUBLISH = "/run/aidd-publish";
+const CONTAINER_QUARANTINE = "/quarantine";
+const CONTAINER_SCRATCH = "/scratch";
+const CONTAINER_WORKSPACE = "/workspace";
+const CONTAINER_REPO = "/workspace/repo";
+const CONTAINER_WORKFLOW_HOME = "/home/workflow";
+const CONTAINER_COORDINATOR_HOME = "/home/coordinator";
+const CONTAINER_CLAUDE_CONFIG = "/claude-config";
+const CONTAINER_CLAUDE_SEED = "/opt/claude-seed";
+const CONTAINER_TESTING_REMOTE = "/run/aidd-test-remote";
+const CONTAINER_PATH = "/usr/local/bin:/usr/bin:/bin";
+const CONTAINER_NODE = "/usr/local/bin/node";
+const CONTAINER_WORKFLOW_JS = "/opt/aidd-autopilot/workflow.js";
+const CONTAINER_INGEST_JS = "/opt/aidd-autopilot/ingest.js";
+const CONTAINER_PUBLISH_JS = "/opt/aidd-autopilot/publish.js";
+const NOFILE_LIMIT = "nofile=1024:4096";
+const ENVELOPE_SCHEMA = "aidd-runner-secrets/v1";
+
+const REQUEST_FILE = "request.json";
+const BRANCH_BUNDLE_FILE = "branch.bundle";
+const INGEST_REPORT_FILE = "ingest-report.json";
+const LIMITS_FILE = "limits.json";
+const VERIFIED_DIRECTORY = "verified";
+const PUBLISH_DIRECTORY = "publish";
+const QUARANTINE_DIRECTORY = "quarantine";
+const INGEST_OK = 0;
+const INGEST_REJECT = 1;
+
+const SEED_SCRIPT = [
+  "set -eu",
+  `git init -q ${CONTAINER_REPO}`,
+  `cd ${CONTAINER_REPO}`,
+  `git -c core.hooksPath=/dev/null fetch -q --no-tags ${CONTAINER_INPUT}/${PREPARED_BUNDLE_FILE} refs/heads/aidd-base:refs/heads/aidd-base`,
+  "git -c core.hooksPath=/dev/null checkout -q -b \"$1\" \"$2\"",
+  "git remote add origin \"$3\"",
+].join("\n");
+
+const DEPS_SCRIPT = [
+  "set -eu",
+  `cd ${CONTAINER_REPO}`,
+  "if [ -f package-lock.json ]; then exec npm ci --ignore-scripts --no-audit --no-fund; fi",
+].join("\n");
+
+const DEFAULT_STAGE_TIMEOUT_MS = { seed: 300_000, deps: 900_000, publish: 300_000 } as const;
+const DEFAULT_GRACE_SECONDS = 60;
+
+// Root owns the config directory, and the workflow group may write in it. The setgid bit makes
+// every entry the runner copies there inherit the workflow group (the runner has no CAP_CHOWN).
+const WORKFLOW_CLAUDE_HOME_OPTIONS = `rw,nosuid,nodev,uid=0,gid=${WORKFLOW_UID},mode=2770`;
+
+export interface StagedRunnerLimits {
+  /** Fractional CPU count passed to --cpus. */
+  cpus: number;
+  /** Docker memory size, used for both --memory and --memory-swap (no swap). */
+  memory: string;
+  pidsLimit: number;
+  workspaceSize: string;
+  tmpSize: string;
+  outputSize: string;
+  maxArtifactBytes: number;
+  maxArtifactFiles: number;
+  ingestTimeoutSeconds: number;
+  /** Host-side grace added to max_wall_clock_seconds before the agent stage is killed. */
+  graceSeconds?: number;
+}
+
+export interface StagedRunnerEgress {
+  deps: readonly string[];
+  agent: readonly string[];
+  publish: readonly string[];
+}
+
+export interface StagedRunnerOptions {
+  /** Runner image, pinned by digest. */
+  image: string;
+  /** Egress proxy image, pinned by digest. */
+  proxyImage: string;
+  /** Absolute path of the container runtime binary. */
+  runtime: string;
+  /** Directory that receives each run's verified artifacts: <artifactRoot>/<run_id>. */
+  artifactRoot: string;
+  egress: StagedRunnerEgress;
+  limits: StagedRunnerLimits;
+  /** Model credential. Sent to the agent stage on stdin only. */
+  modelToken: string;
+  modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_API_KEY";
+  /** Runner credential. Sent to the publish stage on stdin only. */
+  runnerGitHubToken: string;
+  runnerGitHubTokenExpiresAt: string;
+  /** Shadow runs never publish a branch. */
+  shadowMode?: boolean;
+  commandRunner?: CommandRunner;
+  environment?: NodeJS.ProcessEnv;
+  now?: () => Date;
+  stageTimeoutsMs?: Partial<Record<"seed" | "deps" | "publish", number>>;
+  /**
+   * Tests only, never set from configuration. Publishes to an absolute path on the host (a local
+   * bare repository) instead of GitHub. The publish stage receives the path as a bind mount.
+   */
+  testing?: { localPublishRemote: string };
+}
+
+export interface StageLimits {
+  exit_code: number;
+  timed_out: boolean;
+  oom_killed: boolean;
+  host_config: Record<string, unknown>;
+}
+
+interface ActiveRun {
+  resourceId: string;
+  outcome: Promise<{ ok: true; result: RunResult } | { ok: false; error: unknown }>;
+}
+
+interface RunContext {
+  runId: string;
+  resourceId: string;
+  names: RunResourceNames;
+  repository: string;
+  branch: string;
+  baseSha: string;
+  maxWallClockSeconds: number;
+  root: string;
+  artifactDirectory: string;
+  stages: Record<string, StageLimits>;
+  startedAt: string;
+}
+
+interface StageSpec {
+  stage: RunStage;
+  network: string;
+  user: string;
+  entrypoint?: string;
+  arguments: string[];
+  environment: Record<string, string>;
+  /** Bind mounts only. Run volumes are attached through `volumesFrom`. */
+  mounts: string[];
+  /** Holder containers whose run volumes this stage mounts. A `:ro` suffix mounts read-only. */
+  volumesFrom: string[];
+  tmpfs: string[];
+  capabilities?: string[];
+  stdin?: string;
+  timeoutMs: number;
+}
+
+export class RunnerVanishedError extends PermanentRunnerError {
+  constructor(stage: string) {
+    super(`Runner container vanished during the ${stage} stage`);
+    this.name = "RunnerVanishedError";
+  }
+}
+
+export class StagedDockerRunner implements RunnerLauncher {
+  private readonly commandRunner: CommandRunner;
+  private readonly environment: NodeJS.ProcessEnv;
+  private readonly egress: RunEgress;
+  private readonly now: () => Date;
+  private readonly runs = new Map<string, ActiveRun>();
+  private readonly secrets: string[];
+
+  constructor(private readonly options: StagedRunnerOptions) {
+    if (!isAbsolute(options.runtime)) throw new Error("Container runtime must be an absolute path");
+    if (!isAbsolute(options.artifactRoot)) throw new Error("Artifact root must be absolute");
+    this.commandRunner = options.commandRunner ?? new ExecFileCommandRunner();
+    this.environment = options.environment ?? process.env;
+    this.now = options.now ?? (() => new Date());
+    this.egress = new RunEgress({
+      image: options.proxyImage,
+      runtime: options.runtime,
+      commandRunner: this.commandRunner,
+      environment: this.environment,
+    });
+    this.secrets = [options.modelToken, options.runnerGitHubToken].filter((value) => value.length > 0);
+    if (this.secrets.length === 0) throw new Error("Model credential is required");
+  }
+
+  async launch(requestPath: string): Promise<LaunchedRun> {
+    const request = await this.readRequest(requestPath);
+    if (this.runs.has(request.run_id)) throw new Error(`Runner is already active: ${request.run_id}`);
+    const workingDirectory = resolve(request.workspace.working_dir ?? "");
+    const prepared = await readPreparedBase(workingDirectory, request.task.repository);
+    await writeContainerRequest(workingDirectory, request);
+
+    const resourceId = resourceRunIdFor(request.run_id);
+    const context: RunContext = {
+      runId: request.run_id,
+      resourceId,
+      names: runResourceNames(resourceId),
+      repository: request.task.repository,
+      branch: request.workspace.branch,
+      baseSha: prepared.base_sha,
+      maxWallClockSeconds: request.limits.max_wall_clock_seconds,
+      root: workingDirectory,
+      artifactDirectory: resolve(request.workspace.artifact_dir),
+      stages: {},
+      startedAt: this.now().toISOString(),
+    };
+    const outcome = this.execute(context).then(
+      (result) => ({ ok: true as const, result }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    this.runs.set(request.run_id, { resourceId, outcome });
+    return { run_id: request.run_id, base_sha: prepared.base_sha };
+  }
+
+  async collect(run: LaunchedRun): Promise<unknown> {
+    const active = this.runs.get(run.run_id);
+    if (active === undefined) {
+      throw new PermanentRunnerError(`Runner state is not recoverable after a controller restart: ${run.run_id}`);
+    }
+    const settled = await active.outcome;
+    if (!settled.ok) throw settled.error;
+    return settled.result;
+  }
+
+  async cleanup(run: LaunchedRun): Promise<void> {
+    const active = this.runs.get(run.run_id);
+    const resourceId = active?.resourceId ?? resourceRunIdFor(run.run_id);
+    if (active !== undefined) {
+      // A run still in flight is stopped first, so its pipeline ends and its own teardown runs.
+      await this.removeRunContainers(resourceId);
+      await active.outcome;
+      this.runs.delete(run.run_id);
+    }
+    const leftovers = await teardownRun(resourceId, this.dockerOptions());
+    if (leftoverCount(leftovers) > 0) throw new Error(`Run resources remain after cleanup: ${run.run_id}`);
+  }
+
+  private async execute(context: RunContext): Promise<RunResult> {
+    let result: RunResult | undefined;
+    let primary: unknown;
+    try {
+      result = await this.stages(context);
+    } catch (error: unknown) {
+      primary = error;
+    }
+
+    let leftovers: RunLeftovers | undefined;
+    let teardownFailed = false;
+    try {
+      leftovers = await teardownRun(context.resourceId, this.dockerOptions());
+    } catch {
+      teardownFailed = true;
+    }
+    await this.writeLimits(context, leftovers, result?.status ?? "failed");
+    await removeTransientDirectories(context.root);
+
+    if (primary !== undefined) throw asPermanent(primary);
+    if (teardownFailed) throw new PermanentRunnerError(`Run teardown failed: ${context.runId}`);
+    if (leftovers === undefined || leftoverCount(leftovers) > 0) {
+      throw new PermanentRunnerError(`Run resources remain after teardown: ${context.runId}`);
+    }
+    if (result === undefined) throw new PermanentRunnerError(`Run produced no result: ${context.runId}`);
+    return result;
+  }
+
+  private async stages(context: RunContext): Promise<RunResult> {
+    const { names, resourceId } = context;
+    await this.egress.ensureNetwork(resourceId);
+    // Mode 0755, not 0700: the agent stage's parent is root without CAP_DAC_OVERRIDE, and it must be
+    // able to traverse the workspace to start the workflow child and to bundle its branch.
+    await this.createVolume(names.workspaceVolume, this.options.limits.workspaceSize, WORKFLOW_UID, WORKFLOW_UID, "0755", resourceId);
+    await this.createVolume(names.outputVolume, this.options.limits.outputSize, 0, 0, "0700", resourceId);
+    await this.startHolders(context);
+
+    const seed = await this.runStage(context, this.seedSpec(context));
+    if (seed.exitCode !== 0) throw new PermanentRunnerError(`Seed stage failed with exit ${seed.exitCode}: ${seed.stderrTail}`);
+
+    const deps = await this.withProxy(context, "deps", this.options.egress.deps, (proxy) => this.runStage(context, this.depsSpec(context, proxy)));
+    if (deps.exitCode !== 0) throw new PermanentRunnerError(`Dependency stage failed with exit ${deps.exitCode}: ${deps.stderrTail}`);
+
+    const agent = await this.withProxy(context, "agent", this.options.egress.agent, (proxy) => this.runStage(context, this.agentSpec(context, proxy)));
+
+    const quarantine = join(context.root, QUARANTINE_DIRECTORY);
+    await mkdir(quarantine, { recursive: true, mode: 0o700 });
+    const ingest = await this.runStage(context, this.ingestSpec(context));
+    if (ingest.exitCode !== INGEST_OK && ingest.exitCode !== INGEST_REJECT) {
+      throw new PermanentRunnerError(`Ingest stage failed with exit ${ingest.exitCode}`);
+    }
+    const report = await readIngestReport(quarantine);
+    if (report === undefined) throw new PermanentRunnerError("Ingest stage wrote no report");
+
+    if (report.verdict !== "accept") {
+      return this.writeBlockedResult(context, blockedCodeFor(agent), report.reason);
+    }
+
+    const verifiedDirectory = join(context.root, VERIFIED_DIRECTORY);
+    const verified = await this.verifyQuarantine(context, verifiedDirectory);
+    const bundlePresent = await entryExists(join(verifiedDirectory, BRANCH_BUNDLE_FILE));
+    if (verified.status === "succeeded" && !bundlePresent) {
+      throw new PermanentRunnerError("Succeeded result has no verified branch bundle");
+    }
+    // Only a verified branch with commits is published; a blocked result publishes its WIP branch
+    // only when the bundle itself was accepted.
+    if (!this.options.shadowMode && bundlePresent && (verified.status === "succeeded" || verified.status === "blocked")) {
+      if (report.tip === undefined) throw new PermanentRunnerError("Ingest accepted a bundle without a tip");
+      await this.publish(context, verifiedDirectory, report.tip);
+    }
+
+    await commitVerified(verifiedDirectory, context.artifactDirectory);
+    return verifyRunArtifactDirectory(context.artifactDirectory, context.runId, this.artifactLimits());
+  }
+
+  private seedSpec(context: RunContext): StageSpec {
+    return {
+      stage: "seed",
+      network: "none",
+      user: `${WORKFLOW_UID}:${WORKFLOW_UID}`,
+      entrypoint: "/bin/sh",
+      arguments: ["-c", SEED_SCRIPT, "sh", context.branch, context.baseSha, `https://github.com/${context.repository}.git`],
+      environment: { PATH: CONTAINER_PATH, HOME: CONTAINER_WORKFLOW_HOME },
+      mounts: [bindMount(join(context.root, PREPARED_INPUT_DIRECTORY), CONTAINER_INPUT, true)],
+      volumesFrom: [context.names.workspaceHolder],
+      tmpfs: [tmpMount(this.options.limits.tmpSize), workflowHomeMount(this.options.limits.tmpSize)],
+      timeoutMs: this.options.stageTimeoutsMs?.seed ?? DEFAULT_STAGE_TIMEOUT_MS.seed,
+    };
+  }
+
+  private depsSpec(context: RunContext, proxyUrl: string): StageSpec {
+    return {
+      stage: "deps",
+      network: context.names.network,
+      user: `${WORKFLOW_UID}:${WORKFLOW_UID}`,
+      entrypoint: "/bin/sh",
+      arguments: ["-c", DEPS_SCRIPT],
+      environment: { ...proxyEnvironment(proxyUrl), PATH: CONTAINER_PATH, HOME: CONTAINER_WORKFLOW_HOME },
+      mounts: [],
+      volumesFrom: [context.names.workspaceHolder],
+      tmpfs: [tmpMount(this.options.limits.tmpSize), workflowHomeMount(this.options.limits.tmpSize)],
+      timeoutMs: this.options.stageTimeoutsMs?.deps ?? DEFAULT_STAGE_TIMEOUT_MS.deps,
+    };
+  }
+
+  private agentSpec(context: RunContext, proxyUrl: string): StageSpec {
+    const graceSeconds = this.options.limits.graceSeconds ?? DEFAULT_GRACE_SECONDS;
+    return {
+      stage: "agent",
+      network: context.names.network,
+      // The parent runs as root only to switch the workflow child to its own uid. It holds
+      // nothing else: SETUID and SETGID are the only capabilities added to this stage.
+      user: "0:0",
+      capabilities: ["SETUID", "SETGID"],
+      arguments: ["--request", `${CONTAINER_INPUT}/${REQUEST_FILE}`],
+      environment: {
+        ...proxyEnvironment(proxyUrl),
+        PATH: CONTAINER_PATH,
+        HOME: CONTAINER_WORKFLOW_HOME,
+        CLAUDE_CONFIG_DIR: CONTAINER_CLAUDE_CONFIG,
+        AIDD_RUNNER_CONFIG_SEED: CONTAINER_CLAUDE_SEED,
+        AIDD_RUNNER_ARTIFACT_DIR: CONTAINER_OUTPUT,
+        AIDD_RUNNER_WORKFLOW_UID: String(WORKFLOW_UID),
+        AIDD_RUNNER_WORKFLOW_GID: String(WORKFLOW_UID),
+        AIDD_RUNNER_WORKFLOW_COMMAND: CONTAINER_NODE,
+        AIDD_RUNNER_WORKFLOW_ARGUMENTS: JSON.stringify([CONTAINER_WORKFLOW_JS]),
+        AIDD_RUNNER_MODEL_ENV: this.options.modelEnvironmentName,
+        AIDD_RUNNER_BASE_SHA: context.baseSha,
+        ...(this.options.shadowMode === true ? { AIDD_AUTOPILOT_SHADOW: "1" } : {}),
+      },
+      mounts: [bindMount(join(context.root, PREPARED_INPUT_DIRECTORY), CONTAINER_INPUT, true)],
+      volumesFrom: [context.names.workspaceHolder, context.names.outputHolder],
+      tmpfs: [
+        tmpMount(this.options.limits.tmpSize),
+        workflowHomeMount(this.options.limits.tmpSize),
+        `${CONTAINER_CLAUDE_CONFIG}:${WORKFLOW_CLAUDE_HOME_OPTIONS},size=${this.options.limits.tmpSize}`,
+      ],
+      stdin: envelopeLine({ model_token: this.options.modelToken }),
+      timeoutMs: (context.maxWallClockSeconds + graceSeconds) * 1000,
+    };
+  }
+
+  private ingestSpec(context: RunContext): StageSpec {
+    const limits = this.options.limits;
+    return {
+      stage: "ingest",
+      network: "none",
+      user: "0:0",
+      entrypoint: CONTAINER_NODE,
+      arguments: [
+        CONTAINER_INGEST_JS,
+        "--input", CONTAINER_OUTPUT,
+        "--output", CONTAINER_QUARANTINE,
+        "--base", context.baseSha,
+        "--branch", context.branch,
+        "--scratch-dir", CONTAINER_SCRATCH,
+        "--max-total-bytes", String(limits.maxArtifactBytes),
+        "--max-file-bytes", String(limits.maxArtifactBytes),
+        "--max-files", String(limits.maxArtifactFiles),
+        "--wall-clock-ms", String(limits.ingestTimeoutSeconds * 1000),
+      ],
+      environment: { PATH: CONTAINER_PATH, HOME: CONTAINER_SCRATCH },
+      mounts: [bindMount(join(context.root, QUARANTINE_DIRECTORY), CONTAINER_QUARANTINE, false)],
+      volumesFrom: [`${context.names.outputHolder}:ro`],
+      tmpfs: [tmpMount(limits.tmpSize), `${CONTAINER_SCRATCH}:rw,noexec,nosuid,nodev,size=${limits.tmpSize}`],
+      timeoutMs: (limits.ingestTimeoutSeconds + (limits.graceSeconds ?? DEFAULT_GRACE_SECONDS)) * 1000,
+    };
+  }
+
+  private publishSpec(context: RunContext, proxyUrl: string, publishDirectory: string, tip: string): StageSpec {
+    const testing = this.options.testing;
+    const remote = testing === undefined ? `https://github.com/${context.repository}.git` : CONTAINER_TESTING_REMOTE;
+    return {
+      stage: "publish",
+      network: context.names.network,
+      user: `${COORDINATOR_UID}:${COORDINATOR_UID}`,
+      entrypoint: CONTAINER_NODE,
+      arguments: [
+        CONTAINER_PUBLISH_JS,
+        "--bundle", `${CONTAINER_PUBLISH}/${BRANCH_BUNDLE_FILE}`,
+        "--branch", context.branch,
+        "--expected-tip", tip,
+        "--remote", remote,
+        ...(testing === undefined ? [] : ["--testing-local-remote", CONTAINER_TESTING_REMOTE]),
+      ],
+      environment: {
+        ...proxyEnvironment(proxyUrl),
+        PATH: CONTAINER_PATH,
+        HOME: CONTAINER_COORDINATOR_HOME,
+      },
+      mounts: [
+        bindMount(publishDirectory, CONTAINER_PUBLISH, true),
+        ...(testing === undefined ? [] : [bindMount(testing.localPublishRemote, CONTAINER_TESTING_REMOTE, false)]),
+      ],
+      volumesFrom: [],
+      tmpfs: [
+        tmpMount(this.options.limits.tmpSize),
+        `${CONTAINER_COORDINATOR_HOME}:rw,nosuid,nodev,uid=${COORDINATOR_UID},gid=${COORDINATOR_UID},mode=0700,size=${this.options.limits.tmpSize}`,
+      ],
+      stdin: envelopeLine({
+        token: this.options.runnerGitHubToken,
+        expires_at: this.options.runnerGitHubTokenExpiresAt,
+      }),
+      timeoutMs: this.options.stageTimeoutsMs?.publish ?? DEFAULT_STAGE_TIMEOUT_MS.publish,
+    };
+  }
+
+  private async publish(context: RunContext, verifiedDirectory: string, tip: string): Promise<void> {
+    const publishDirectory = join(context.root, PUBLISH_DIRECTORY);
+    await mkdir(publishDirectory, { recursive: true, mode: 0o755 });
+    await copyFile(join(verifiedDirectory, BRANCH_BUNDLE_FILE), join(publishDirectory, BRANCH_BUNDLE_FILE), constants.COPYFILE_EXCL);
+    await chmod(join(publishDirectory, BRANCH_BUNDLE_FILE), 0o444);
+    const result = await this.withProxy(context, "publish", this.options.egress.publish, (proxy) => this.runStage(
+      context,
+      this.publishSpec(context, proxy, publishDirectory, tip),
+    ));
+    if (result.exitCode !== 0) throw new PermanentRunnerError(`Publish stage failed with exit ${result.exitCode}`);
+  }
+
+  private async verifyQuarantine(context: RunContext, verifiedDirectory: string): Promise<RunResult> {
+    const quarantine = join(context.root, QUARANTINE_DIRECTORY);
+    await rm(verifiedDirectory, { recursive: true, force: true });
+    await mkdir(verifiedDirectory, { mode: 0o700 });
+    const limits = this.options.limits;
+    const names = (await readdir(quarantine)).filter((name) => name !== INGEST_REPORT_FILE);
+    if (names.length > limits.maxArtifactFiles + 2) throw new PermanentRunnerError("Quarantine holds too many files");
+    for (const name of names) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(name)) throw new PermanentRunnerError("Quarantine holds an unexpected name");
+      const bytes = await readBounded(join(quarantine, name), limits.maxArtifactBytes);
+      await writeFile(join(verifiedDirectory, name), bytes, { flag: "wx", mode: 0o600 });
+    }
+    return verifyRunArtifactDirectory(verifiedDirectory, context.runId, this.artifactLimits());
+  }
+
+  private artifactLimits() {
+    return {
+      maxResultBytes: 256 * 1024,
+      maxManifestBytes: 256 * 1024,
+      maxArtifactBytes: this.options.limits.maxArtifactBytes,
+      maxArtifactCount: this.options.limits.maxArtifactFiles,
+      maxTotalBytes: this.options.limits.maxArtifactBytes,
+    };
+  }
+
+  private async writeBlockedResult(context: RunContext, failureCode: string, reason: string | undefined): Promise<RunResult> {
+    const manifest = `${JSON.stringify({ schema_version: 1, artifacts: {} })}\n`;
+    const sha256 = createHash("sha256").update(manifest).digest("hex");
+    const file = `manifest.${sha256}.json`;
+    const result = {
+      schema_version: 1 as const,
+      run_id: context.runId,
+      status: "blocked" as const,
+      finished_at: this.now().toISOString(),
+      artifacts: {
+        failure_code: failureCode,
+        message: reason === undefined ? `Runner output was rejected (${failureCode})` : `Runner output was rejected (${failureCode}: ${reason})`,
+      },
+      manifest: { file, sha256 },
+    };
+    await writeFile(join(context.artifactDirectory, file), manifest, { flag: "wx", mode: 0o400 });
+    await writeFile(join(context.artifactDirectory, "result.json"), `${JSON.stringify(result)}\n`, { flag: "wx", mode: 0o400 });
+    return verifyRunArtifactDirectory(context.artifactDirectory, context.runId, this.artifactLimits());
+  }
+
+  /**
+   * Runs one stage container to completion. Its stderr tail is returned only for stages that
+   * never receive a secret; the secret-bearing stages report exit codes and nothing else.
+   */
+  private async runStage(context: RunContext, spec: StageSpec): Promise<{ exitCode: number; timedOut: boolean; stderrTail: string }> {
+    const name = context.names.stageContainer(spec.stage);
+    const memory = this.options.limits.memory;
+    const argv = [
+      "run",
+      "--name", name,
+      "--label", `${RUN_ID_LABEL}=${context.resourceId}`,
+      "--label", `${STAGE_LABEL}=${spec.stage}`,
+      "--init",
+      "--read-only",
+      "--cap-drop", "ALL",
+      ...(spec.capabilities ?? []).flatMap((capability) => ["--cap-add", capability]),
+      "--security-opt", "no-new-privileges",
+      "--cpus", String(this.options.limits.cpus),
+      "--memory", memory,
+      "--memory-swap", memory,
+      "--pids-limit", String(this.options.limits.pidsLimit),
+      "--ulimit", NOFILE_LIMIT,
+      "--network", spec.network,
+      "--user", spec.user,
+      ...spec.tmpfs.flatMap((mount) => ["--tmpfs", mount]),
+      ...spec.mounts.flatMap((mount) => ["--mount", mount]),
+      ...spec.volumesFrom.flatMap((holder) => ["--volumes-from", holder]),
+      ...Object.entries(spec.environment).flatMap(([key, value]) => ["-e", `${key}=${value}`]),
+      ...(spec.stdin === undefined ? [] : ["-i"]),
+      ...(spec.entrypoint === undefined ? [] : ["--entrypoint", spec.entrypoint]),
+      this.options.image,
+      ...spec.arguments,
+    ];
+    this.assertNoSecretInArguments(argv);
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void this.docker(["kill", name]);
+    }, spec.timeoutMs);
+    let exited: CommandResult;
+    try {
+      exited = await this.commandRunner.run({
+        command: this.options.runtime,
+        arguments: argv,
+        environment: this.dockerEnvironment(),
+        ...(spec.stdin === undefined ? {} : { input: spec.stdin }),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (/no such (?:object|container)/iu.test(exited.stderr)) throw new RunnerVanishedError(spec.stage);
+
+    const limits = await this.captureAndRemove(name, spec.stage, exited.exitCode, timedOut);
+    context.stages[spec.stage] = limits;
+    const stderrTail = spec.stdin === undefined ? sanitizeTail(exited.stderr) : "";
+    return { exitCode: exited.exitCode, timedOut, stderrTail };
+  }
+
+  /** Reads the effective HostConfig before removal. Config.Env is never read or stored. */
+  private async captureAndRemove(name: string, stage: string, exitCode: number, timedOut: boolean): Promise<StageLimits> {
+    const hostConfig = await this.docker(["inspect", "--format", "{{json .HostConfig}}", name]);
+    if (hostConfig.exitCode !== 0) {
+      if (/no such (?:object|container)/iu.test(hostConfig.stderr)) throw new RunnerVanishedError(stage);
+      throw new Error(`Failed to inspect the ${stage} stage`);
+    }
+    const state = await this.docker(["inspect", "--format", "{{json .State}}", name]);
+    if (state.exitCode !== 0) throw new Error(`Failed to inspect the ${stage} stage state`);
+    await this.docker(["rm", "-f", name]);
+    const parsed = JSON.parse(hostConfig.stdout) as Record<string, unknown>;
+    const stateParsed = JSON.parse(state.stdout) as { OOMKilled?: unknown };
+    return {
+      exit_code: exitCode,
+      timed_out: timedOut,
+      oom_killed: stateParsed.OOMKilled === true,
+      host_config: pick(parsed, [
+        "Memory", "MemorySwap", "NanoCpus", "PidsLimit", "ReadonlyRootfs", "CapDrop", "CapAdd",
+        "SecurityOpt", "Tmpfs", "Ulimits", "NetworkMode", "Init",
+      ]),
+    };
+  }
+
+  private async withProxy<T>(context: RunContext, stage: RunStage, domains: readonly string[], action: (proxyUrl: string) => Promise<T>): Promise<T> {
+    const started = await this.egress.startProxy(context.resourceId, stage, domains);
+    try {
+      return await action(started.proxyUrl);
+    } finally {
+      await this.egress.stopProxy(context.resourceId);
+    }
+  }
+
+  private async createVolume(name: string, size: string, uid: number, gid: number, mode: string, resourceId: string): Promise<void> {
+    const created = await this.docker([
+      "volume", "create",
+      "--label", `${RUN_ID_LABEL}=${resourceId}`,
+      "--driver", "local",
+      "--opt", "type=tmpfs",
+      "--opt", "device=tmpfs",
+      "--opt", `o=size=${size},uid=${uid},gid=${gid},mode=${mode}`,
+      name,
+    ]);
+    if (created.exitCode !== 0) throw new Error(`Failed to create run volume ${name}`);
+  }
+
+  /**
+   * Each shared tmpfs volume is held by one idle container for the whole run. A stage that mounts
+   * the volume directly does not reliably share the tmpfs with the other stages, so every stage
+   * attaches through --volumes-from the holder. The holder runs no work, has no network, and is
+   * removed with the rest of the run.
+   */
+  private async startHolders(context: RunContext): Promise<void> {
+    await this.startHolder(context, context.names.workspaceHolder, context.names.workspaceVolume, CONTAINER_WORKSPACE);
+    await this.startHolder(context, context.names.outputHolder, context.names.outputVolume, CONTAINER_OUTPUT);
+  }
+
+  private async startHolder(context: RunContext, name: string, volume: string, target: string): Promise<void> {
+    const limits = this.options.limits;
+    const started = await this.docker([
+      "run", "-d",
+      "--name", name,
+      "--label", `${RUN_ID_LABEL}=${context.resourceId}`,
+      "--label", `${STAGE_LABEL}=holder`,
+      "--init",
+      "--read-only",
+      "--cap-drop", "ALL",
+      "--security-opt", "no-new-privileges",
+      "--cpus", "0.1",
+      "--memory", "64m",
+      "--memory-swap", "64m",
+      "--pids-limit", "32",
+      "--network", "none",
+      "--user", `${COORDINATOR_UID}:${COORDINATOR_UID}`,
+      "--tmpfs", `/tmp:rw,noexec,nosuid,nodev,size=${limits.tmpSize}`,
+      "--mount", volumeMount(volume, target),
+      "--entrypoint", "/bin/sleep",
+      this.options.image,
+      "infinity",
+    ]);
+    if (started.exitCode !== 0) throw new Error(`Failed to start the run volume holder for ${target}`);
+  }
+
+  private async removeRunContainers(resourceId: string): Promise<void> {
+    const listed = await this.docker(["ps", "-aq", "--filter", `label=${RUN_ID_LABEL}=${resourceId}`]);
+    const ids = listed.stdout.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+    if (ids.length > 0) await this.docker(["rm", "-f", ...ids]);
+  }
+
+  private async writeLimits(context: RunContext, leftovers: RunLeftovers | undefined, outcome: string): Promise<void> {
+    const limits = this.options.limits;
+    const record = {
+      schema_version: 1,
+      run_id: context.runId,
+      base_sha: context.baseSha,
+      branch: context.branch,
+      started_at: context.startedAt,
+      outcome,
+      effective: {
+        cpus: limits.cpus,
+        memory: limits.memory,
+        memory_swap: limits.memory,
+        pids_limit: limits.pidsLimit,
+        workspace_size: limits.workspaceSize,
+        tmp_size: limits.tmpSize,
+        output_size: limits.outputSize,
+        max_artifact_bytes: limits.maxArtifactBytes,
+        max_artifact_files: limits.maxArtifactFiles,
+        ingest_timeout_seconds: limits.ingestTimeoutSeconds,
+        max_wall_clock_seconds: context.maxWallClockSeconds,
+        grace_seconds: limits.graceSeconds ?? DEFAULT_GRACE_SECONDS,
+      },
+      stages: context.stages,
+      teardown: leftovers ?? null,
+    };
+    await writeFile(join(context.root, LIMITS_FILE), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  private async readRequest(requestPath: string): Promise<RunRequest> {
+    if (!isAbsolute(requestPath)) throw new Error("Run request path must be absolute");
+    let value: unknown;
+    try {
+      value = JSON.parse(await readFile(requestPath, "utf8")) as unknown;
+    } catch {
+      throw new Error("Run request is not readable JSON");
+    }
+    const validation = validateRunRequest(value);
+    if (!validation.ok) throw new Error(`Invalid run request: ${validation.errors.join("; ")}`);
+    const request = validation.value;
+    const artifactDirectory = resolve(request.workspace.artifact_dir);
+    if (resolve(requestPath) !== join(artifactDirectory, REQUEST_FILE)) {
+      throw new Error("Run request must be inside its artifact directory");
+    }
+    if (resolve(this.options.artifactRoot, request.run_id) !== artifactDirectory) {
+      throw new Error("Run request artifact directory does not match its run id");
+    }
+    if (request.workspace.working_dir === undefined || !isAbsolute(request.workspace.working_dir)) {
+      throw new Error("Run request working directory must be the absolute prepared directory");
+    }
+    if (resolve(request.workspace.working_dir) === artifactDirectory) {
+      throw new Error("Prepared directory and artifact directory must differ");
+    }
+    return request;
+  }
+
+  private assertNoSecretInArguments(argv: readonly string[]): void {
+    for (const secret of this.secrets) {
+      if (argv.some((argument) => argument.includes(secret))) throw new Error("Secret value must not appear in container arguments");
+    }
+  }
+
+  private dockerEnvironment(): Readonly<Record<string, string>> {
+    return dockerHostEnvironment(this.environment);
+  }
+
+  private dockerOptions() {
+    return { commandRunner: this.commandRunner, runtime: this.options.runtime, environment: this.environment };
+  }
+
+  private docker(arguments_: readonly string[], input?: string): Promise<CommandResult> {
+    return runDocker(this.dockerOptions(), arguments_, input);
+  }
+}
+
+/** Keeps the parent process from ever returning a non-permanent error for a stage that failed. */
+function asPermanent(error: unknown): Error {
+  if (error instanceof PermanentRunnerError) return error;
+  return new PermanentRunnerError(error instanceof Error ? error.message : "Runner pipeline failed");
+}
+
+function resourceRunIdFor(runId: string): string {
+  return resourceRunId(runId);
+}
+
+function leftoverCount(leftovers: RunLeftovers): number {
+  return leftovers.containers + leftovers.volumes + leftovers.networks;
+}
+
+function bindMount(source: string, target: string, readonly: boolean): string {
+  if (source.includes(",") || target.includes(",")) throw new Error("Docker bind mount paths must not contain commas");
+  return `type=bind,source=${source},target=${target}${readonly ? ",readonly" : ""}`;
+}
+
+function volumeMount(source: string, target: string, readonly = false): string {
+  return `type=volume,source=${source},target=${target}${readonly ? ",readonly" : ""}`;
+}
+
+function tmpMount(size: string): string {
+  return `/tmp:rw,noexec,nosuid,nodev,size=${size}`;
+}
+
+function workflowHomeMount(size: string): string {
+  return `${CONTAINER_WORKFLOW_HOME}:rw,nosuid,nodev,size=${size},uid=${WORKFLOW_UID},gid=${WORKFLOW_UID},mode=0700`;
+}
+
+function proxyEnvironment(proxyUrl: string): Record<string, string> {
+  return {
+    HTTP_PROXY: proxyUrl,
+    HTTPS_PROXY: proxyUrl,
+    http_proxy: proxyUrl,
+    https_proxy: proxyUrl,
+    NO_PROXY: "localhost,127.0.0.1",
+    no_proxy: "localhost,127.0.0.1",
+  };
+}
+
+/** One JSON line with the schema marker. It is written to stdin and never placed in argv or env. */
+function envelopeLine(fields: Record<string, string>): string {
+  return `${JSON.stringify({ schema: ENVELOPE_SCHEMA, ...fields })}\n`;
+}
+
+function blockedCodeFor(agent: { exitCode: number; timedOut: boolean }): string {
+  if (agent.timedOut) return "runner_timeout";
+  if (agent.exitCode !== 0) return "runner_failed";
+  return "ingest_rejected";
+}
+
+function pick(record: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(keys.filter((key) => key in record).map((key) => [key, record[key]]));
+}
+
+async function entryExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error: unknown) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+interface IngestReport {
+  verdict: "accept" | "reject";
+  tip?: string;
+  reason?: string;
+}
+
+async function readIngestReport(quarantine: string): Promise<IngestReport | undefined> {
+  let bytes: Buffer;
+  try {
+    bytes = await readBounded(join(quarantine, INGEST_REPORT_FILE), 256 * 1024);
+  } catch (error: unknown) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  const value = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
+  if (value.verdict !== "accept" && value.verdict !== "reject") throw new PermanentRunnerError("Ingest report has an invalid verdict");
+  const tip = typeof value.tip === "string" && /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(value.tip) ? value.tip : undefined;
+  const reasons = Array.isArray(value.reasons) ? value.reasons.filter((reason): reason is string => typeof reason === "string") : [];
+  const reason = reasons.length > 0 ? sanitizeReason(reasons[0]!) : undefined;
+  return { verdict: value.verdict, ...(tip === undefined ? {} : { tip }), ...(reason === undefined ? {} : { reason }) };
+}
+
+/** The last line of a non-secret stage's stderr, trimmed to a safe length for an error message. */
+function sanitizeTail(stderr: string): string {
+  const lastLine = stderr.trim().split("\n").at(-1) ?? "";
+  return lastLine.replace(/[^\x20-\x7e]/g, "").slice(0, 200);
+}
+
+/** Reasons name untrusted file names; only a short, safe token is kept for the operator. */
+function sanitizeReason(reason: string): string | undefined {
+  const safe = reason.replace(/[^A-Za-z0-9:._/-]/g, "").slice(0, 80);
+  return safe.length === 0 ? undefined : safe;
+}
+
+/** Copies verified files into the run's artifact directory, read-only, without overwriting. */
+async function commitVerified(verifiedDirectory: string, artifactDirectory: string): Promise<void> {
+  for (const name of await readdir(verifiedDirectory)) {
+    const target = join(artifactDirectory, name);
+    await copyFile(join(verifiedDirectory, name), target, constants.COPYFILE_EXCL);
+    await chmod(target, 0o400);
+  }
+}
+
+async function removeTransientDirectories(root: string): Promise<void> {
+  for (const name of [PREPARED_INPUT_DIRECTORY, QUARANTINE_DIRECTORY, PUBLISH_DIRECTORY, VERIFIED_DIRECTORY]) {
+    await rm(join(root, name), { recursive: true, force: true });
+  }
+}
+
+async function writeContainerRequest(preparedDirectory: string, request: RunRequest): Promise<void> {
+  // The container sees its own paths. The host paths in the request never enter a container.
+  const containerRequest: RunRequest = {
+    ...request,
+    workspace: {
+      branch: request.workspace.branch,
+      working_dir: CONTAINER_REPO,
+      artifact_dir: CONTAINER_OUTPUT,
+    },
+  };
+  await writeFile(join(preparedDirectory, PREPARED_INPUT_DIRECTORY, REQUEST_FILE), `${JSON.stringify(containerRequest)}\n`, {
+    flag: "w",
+    mode: 0o644,
+  });
+}
+

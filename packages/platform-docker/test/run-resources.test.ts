@@ -1,12 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
   RUN_ID_LABEL,
+  resourceRunId,
   runResourceNames,
   teardownRun,
   type CommandInvocation,
   type CommandResult,
   type CommandRunner,
 } from "../src/run-resources.js";
+
+describe("resourceRunId", () => {
+  it("keeps a contract run id that already fits Docker's naming rules", () => {
+    expect(resourceRunId("11111111-2222-4333-8444-555555555555")).toBe("11111111-2222-4333-8444-555555555555");
+  });
+
+  it("maps any other run id to a deterministic digest name with no caller text", () => {
+    const mapped = resourceRunId("owner/repo: 1 $(rm -rf /)");
+
+    expect(mapped).toMatch(/^r[0-9a-f]{32}$/);
+    expect(resourceRunId("owner/repo: 1 $(rm -rf /)")).toBe(mapped);
+    expect(runResourceNames(mapped).network).toBe(`aap-${mapped}-net`);
+  });
+});
 
 describe("runResourceNames", () => {
   it("derives every per-run object name from the run id with the aap- prefix", () => {

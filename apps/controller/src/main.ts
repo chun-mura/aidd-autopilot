@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,18 +19,33 @@ import {
   type TaskRef,
 } from "@aidd-autopilot/core";
 import { GITHUB_PULL_REQUEST_BASE_BRANCH, GitHubBranchProtection, GitHubIssueSource } from "@aidd-autopilot/adapter-github";
-import { DockerRunnerLauncher } from "@aidd-autopilot/platform-docker";
-import { EgressProxy } from "@aidd-autopilot/platform-docker/egress-proxy";
-import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig } from "./config.js";
+import {
+  PREPARED_BASE_FILE,
+  PREPARED_BUNDLE_FILE,
+  PREPARED_INPUT_DIRECTORY,
+  StagedDockerRunner,
+} from "@aidd-autopilot/platform-docker";
+import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 
-const DEFAULT_EGRESS_DOMAINS = readFileSync(
-  new URL("../../../config/egress-default-domains.txt", import.meta.url),
-  "utf8",
-).split(/\s+/).filter((domain) => domain.length > 0);
+const EGRESS_POLICY_DIRECTORY = new URL("../../../config/egress/", import.meta.url);
+const DEFAULT_EGRESS: EgressAllowlist = {
+  deps: readEgressPolicy("deps"),
+  agent: readEgressPolicy("agent"),
+  publish: readEgressPolicy("publish"),
+};
 
+function readEgressPolicy(stage: keyof EgressAllowlist): string[] {
+  return readFileSync(new URL(`${stage}.txt`, EGRESS_POLICY_DIRECTORY), "utf8").split(/\s+/).filter((domain) => domain.length > 0);
+}
+
+/** Every default domain, for the release gate's view of the policy. Each stage gets only its own. */
 export function controllerDefaultEgressDomains(): string[] {
-  return [...DEFAULT_EGRESS_DOMAINS];
+  return [...new Set([...DEFAULT_EGRESS.deps, ...DEFAULT_EGRESS.agent, ...DEFAULT_EGRESS.publish])];
+}
+
+export function controllerDefaultEgress(): EgressAllowlist {
+  return { deps: [...DEFAULT_EGRESS.deps], agent: [...DEFAULT_EGRESS.agent], publish: [...DEFAULT_EGRESS.publish] };
 }
 
 export interface PredictedTerminalResult {
@@ -75,76 +90,45 @@ interface ControllerSystem {
   shadow?: ShadowIssueSource;
 }
 
-class MappedDockerRunnerLauncher implements RunnerLauncher {
-  private readonly launchers = new Map<string, DockerRunnerLauncher>();
-
+/**
+ * Prepares the fixed copy of the base commit on the host, then hands the request to the staged
+ * runtime. The host never runs git inside a tree the agent has written.
+ */
+export class PreparingRunnerLauncher implements RunnerLauncher {
   constructor(
-    private readonly config: ControllerConfig,
-    private readonly egressProxy: EgressProxy,
-    private readonly shadowMode: boolean,
+    private readonly staged: StagedDockerRunner,
     private readonly workspaceManager: GitWorkspaceManager,
   ) {}
 
-  async launch(requestPath: string): Promise<{ run_id: string }> {
+  async launch(requestPath: string) {
     let value: unknown;
     try { value = JSON.parse(await readFile(requestPath, "utf8")) as unknown; } catch { throw new Error("Controller request is not readable JSON"); }
     const validated = validateRunRequest(value);
     if (!validated.ok) throw new Error(`Invalid controller request: ${validated.errors.join("; ")}`);
     const request = validated.value;
-    const expectedWorkspace = this.workspaceManager.pathForRun(request.run_id);
-    if (request.workspace.working_dir !== expectedWorkspace) throw new Error("Run request does not use its dedicated workspace");
-    const workspace = await this.workspaceManager.prepare({
+    if (request.workspace.working_dir !== this.workspaceManager.pathForRun(request.run_id)) {
+      throw new Error("Run request does not use its dedicated workspace");
+    }
+    await this.workspaceManager.prepare({
       repository: request.task.repository,
       runId: request.run_id,
       branch: request.workspace.branch,
     });
-    const launcher = this.launcherFor(workspace);
-    try {
-      return await launcher.launch(requestPath);
-    } catch (error: unknown) {
-      await this.workspaceManager.cleanup(request.run_id);
-      throw error;
-    }
+    return this.staged.launch(requestPath);
   }
 
   collect(run: { run_id: string }): Promise<unknown> {
-    return this.runnerFor(run.run_id).collect(run);
+    return this.staged.collect(run);
   }
 
-  async cleanup(run: { run_id: string }): Promise<void> {
-    await this.runnerFor(run.run_id).cleanup(run);
-    await this.workspaceManager.cleanup(run.run_id);
-    this.launchers.delete(this.workspaceManager.pathForRun(run.run_id));
+  cleanup(run: { run_id: string }): Promise<void> {
+    return this.staged.cleanup(run);
   }
+}
 
-  private runnerFor(runId: string): DockerRunnerLauncher {
-    return this.launcherFor(this.workspaceManager.pathForRun(runId));
-  }
-
-  private launcherFor(targetWorkDirectory: string): DockerRunnerLauncher {
-    let launcher = this.launchers.get(targetWorkDirectory);
-    if (launcher !== undefined) return launcher;
-    launcher = new DockerRunnerLauncher({
-      image: this.config.runnerImage,
-      targetWorkDirectory,
-      egressProxy: this.egressProxy,
-      egressMode: this.config.egress,
-      shadowMode: this.shadowMode,
-      runtime: this.config.containerRuntime,
-      memory: this.config.containerMemory,
-      pidsLimit: this.config.containerPidsLimit,
-      environment: {
-        ...process.env,
-        AIDD_CONTROLLER_RUNNER_GITHUB_TOKEN: this.config.runnerGithubToken,
-        AIDD_CONTROLLER_RUNNER_MODEL_TOKEN: this.config.runnerModelToken,
-      },
-      runnerGitHubCredential: "AIDD_CONTROLLER_RUNNER_GITHUB_TOKEN",
-      runnerModelCredential: "AIDD_CONTROLLER_RUNNER_MODEL_TOKEN",
-      modelCredentialEnvironmentName: this.config.runnerModelAuthMode === "oauth" ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY",
-    });
-    this.launchers.set(targetWorkDirectory, launcher);
-    return launcher;
-  }
+export interface PreparedRun {
+  directory: string;
+  baseSha: string;
 }
 
 export class GitWorkspaceManager {
@@ -159,33 +143,65 @@ export class GitWorkspaceManager {
     return join(this.root, `${prefix}-${digest}`);
   }
 
-  async prepare(input: { repository: string; runId: string; branch: string }): Promise<string> {
+  /**
+   * Fetches the repository's default branch from origin into a throwaway bare repository, then
+   * writes that base commit as one bundle under the run's directory. Only the bundle and a record
+   * with its digest leave this function. The source tree is read, never checked out or written.
+   */
+  async prepare(input: { repository: string; runId: string; branch: string }): Promise<PreparedRun> {
     const source = this.sourceWorkspaces[input.repository];
     if (source === undefined) throw new Error(`No workspace mapping for repository ${input.repository}`);
     await verifyWorkspaceRepository(source, input.repository);
     const target = this.pathForRun(input.runId);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     await chmod(this.root, 0o700);
-    try {
-      const remote = (await executeFile("git", ["-C", source, "remote", "get-url", "origin"])).trim();
-      await executeFile("git", ["clone", "--no-local", "--no-checkout", source, target]);
-      await executeFile("git", ["-C", target, "remote", "set-url", "origin", remote]);
-      const branchExists = await executeFile("git", ["-C", target, "show-ref", "--verify", "--quiet", `refs/remotes/origin/${input.branch}`])
-        .then(() => true)
-        .catch(() => false);
-      await executeFile("git", branchExists
-        ? ["-C", target, "checkout", "-b", input.branch, `origin/${input.branch}`]
-        : ["-C", target, "checkout", "-b", input.branch, "origin/HEAD"]);
-      await verifyWorkspaceRepository(target, input.repository);
-      return target;
-    } catch (error: unknown) {
-      await rm(target, { recursive: true, force: true });
-      throw error;
-    }
+    return prepareBaseBundle({ repositoryDirectory: source, remote: "origin", repository: input.repository, target });
   }
+}
 
-  async cleanup(runId: string): Promise<void> {
-    await rm(this.pathForRun(runId), { recursive: true, force: true });
+/**
+ * Fetches a remote's default branch into a throwaway bare repository and writes that base commit
+ * as one bundle, plus a record with its digest, under `target`. The repository directory is only
+ * read. Nothing in the source tree is checked out or written.
+ */
+export async function prepareBaseBundle(input: {
+  repositoryDirectory: string;
+  remote: string;
+  repository: string;
+  target: string;
+}): Promise<PreparedRun> {
+  const { repositoryDirectory: source, remote, target } = input;
+  await rm(target, { recursive: true, force: true });
+  await mkdir(join(target, PREPARED_INPUT_DIRECTORY), { recursive: true, mode: 0o700 });
+  try {
+    const defaultBranch = await defaultBranchOf(source, remote);
+    await executeFile("git", ["-C", source, "fetch", "--quiet", "--no-tags", remote, defaultBranch]);
+    const baseSha = (await executeFile("git", ["-C", source, "rev-parse", "--verify", "FETCH_HEAD^{commit}"])).trim();
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) throw new Error("Default branch did not resolve to a commit");
+
+    const baseRepository = join(target, "base.git");
+    await executeFile("git", ["init", "--quiet", "--bare", "--template=", baseRepository]);
+    await executeFile("git", [
+      "-C", baseRepository,
+      "-c", "uploadpack.allowAnySHA1InWant=true",
+      "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", source, `${baseSha}:refs/heads/aidd-base`,
+    ]);
+    const bundlePath = join(target, PREPARED_INPUT_DIRECTORY, PREPARED_BUNDLE_FILE);
+    await executeFile("git", ["-C", baseRepository, "bundle", "create", bundlePath, "refs/heads/aidd-base"]);
+    await rm(baseRepository, { recursive: true, force: true });
+    await chmod(bundlePath, 0o400);
+
+    const bundleSha256 = createHash("sha256").update(await readFile(bundlePath)).digest("hex");
+    await writeFile(join(target, PREPARED_BASE_FILE), `${JSON.stringify({
+      schema_version: 1,
+      repository: input.repository,
+      base_sha: baseSha,
+      bundle_sha256: bundleSha256,
+    })}\n`, { flag: "wx", mode: 0o600 });
+    return { directory: target, baseSha };
+  } catch (error: unknown) {
+    await rm(target, { recursive: true, force: true });
+    throw error;
   }
 }
 
@@ -201,19 +217,41 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     config.repositoryWorkspaces,
     join(config.dataDirectory, modeDirectory, "workspaces"),
   );
-  const artifacts = new FileRunArtifacts(artifactRoot);
-  const egressProxy = new EgressProxy({
-    // Stage-scoped proxies are wired by the runner workstream; until then every stage shares one proxy.
-    domains: [
-      ...DEFAULT_EGRESS_DOMAINS,
-      ...config.egressAllowlist.deps,
-      ...config.egressAllowlist.agent,
-      ...config.egressAllowlist.publish,
-    ],
-    image: config.proxyImage,
+  const artifactLimits = {
+    maxArtifactBytes: config.maxArtifactBytes,
+    maxArtifactCount: config.maxArtifactFiles,
+    maxTotalBytes: config.maxArtifactBytes,
+  };
+  const artifacts = new FileRunArtifacts(artifactRoot, artifactLimits);
+  // The staged runtime always enforces the stage allowlists. Open egress is not a mode it has.
+  const staged = new StagedDockerRunner({
+    image: config.runnerImage,
+    proxyImage: config.proxyImage,
     runtime: config.containerRuntime,
+    artifactRoot,
+    egress: {
+      deps: [...DEFAULT_EGRESS.deps, ...config.egressAllowlist.deps],
+      agent: [...DEFAULT_EGRESS.agent, ...config.egressAllowlist.agent],
+      publish: [...DEFAULT_EGRESS.publish, ...config.egressAllowlist.publish],
+    },
+    limits: {
+      cpus: config.containerCpus,
+      memory: config.containerMemory,
+      pidsLimit: config.containerPidsLimit,
+      workspaceSize: config.workspaceSize,
+      tmpSize: config.tmpSize,
+      outputSize: config.outputSize,
+      maxArtifactBytes: config.maxArtifactBytes,
+      maxArtifactFiles: config.maxArtifactFiles,
+      ingestTimeoutSeconds: config.ingestTimeoutSeconds,
+    },
+    modelToken: config.runnerModelToken,
+    modelEnvironmentName: config.runnerModelAuthMode === "oauth" ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY",
+    runnerGitHubToken: config.runnerGithubToken,
+    runnerGitHubTokenExpiresAt: config.runnerGithubTokenExpiresAt,
+    shadowMode,
   });
-  const runner = new MappedDockerRunnerLauncher(config, egressProxy, shadowMode, workspaceManager);
+  const runner = new PreparingRunnerLauncher(staged, workspaceManager);
   const controller = new Controller({
     issue,
     runner,
@@ -221,7 +259,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     artifacts,
     workflow: { id: "aidd", version: "1" },
     runnerImageDigest: config.runnerImage.slice(config.runnerImage.lastIndexOf("@") + 1),
-    adapterVersions: { issue: "github-0.1.0", runner: shadowMode ? "shadow-0.1.0" : "docker-0.1.0" },
+    adapterVersions: { issue: "github-0.1.0", runner: shadowMode ? "shadow-staged-0.1.0" : "docker-staged-0.1.0" },
     limits: config.limits,
     workspace: (task, runId) => ({
       working_dir: workspaceManager.pathForRun(runId),
@@ -428,6 +466,13 @@ function githubRepositoryFromRemote(remote: string): string | undefined {
   return match?.[1];
 }
 
+async function defaultBranchOf(source: string, remote: string): Promise<string> {
+  const output = await executeFile("git", ["-C", source, "ls-remote", "--symref", remote, "HEAD"]);
+  const match = /^ref: refs\/heads\/([^\s]+)\tHEAD$/m.exec(output);
+  if (match?.[1] === undefined) throw new Error("Origin does not advertise a default branch");
+  return match[1];
+}
+
 function executeFile(command: string, arguments_: string[]): Promise<string> {
   return new Promise((resolveOutput, reject) => {
     execFile(command, arguments_, (error, stdout, stderr) => {
@@ -445,10 +490,6 @@ export async function withTickLock(
   await ensureControllerDataDirectory(directory);
   const result = await withProcessLock(directory, "tick.lock", action, options);
   return result.acquired;
-}
-
-function isErrorCode(error: unknown, code: string): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error && error.code === code;
 }
 
 async function readStatuses(directory: string): Promise<RunRecord[]> {
