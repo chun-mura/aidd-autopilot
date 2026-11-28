@@ -1,12 +1,3 @@
-api.anthropic.com
-console.anthropic.com
-claude.ai
-statsig.anthropic.com
-github.com
-api.github.com
-codeload.github.com
-objects.githubusercontent.com
-raw.githubusercontent.com
 registry.npmjs.org
 registry.yarnpkg.com
 pypi.org
