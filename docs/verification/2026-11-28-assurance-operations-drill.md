@@ -9,10 +9,10 @@ credential は使っていない。
 
 | コマンド | 役割 | 主な安全条件 |
 |---|---|---|
-| `bin/aidd-autopilot controller stop --reason "<理由>"` | 緊急停止。`emergency-stop.json` を先に書き、未完了 run を cleanup してから理由つきで `blocked` にする | tick lock を取る (最大30秒待ち、取れなければ理由つきで失敗)。停止中は tick / dry-run が dispatch を拒否する |
-| `bin/aidd-autopilot controller resume` | 停止の解除 | 未完了 run と labeled Docker resource が残っていれば拒否する。tick lock を取る |
+| `bin/aidd-autopilot controller stop --reason "<理由>"` | 緊急停止。`emergency-stop.json` (一意な `id` つき) を先に書き、未完了 run を理由つきで `blocked` にする | tick lock を待たない。tick が持っていれば run の labeled container を `docker rm -f` で消す (冪等、lock 不要)。stage 起動の前と publish の前に停止 marker を確かめ、停止中は次の stage を起動しない。tick が lock を離せば stop が lock を取って残りを finalize する。待ち時間 (30秒) を超えたら未完了 run を `pending_runs` に出して終了コード1。停止中は tick / dry-run が dispatch を拒否する |
+| `bin/aidd-autopilot controller resume` | 停止の解除 | 未完了 run と labeled Docker resource が残っていれば拒否する。tick lock を取る。検査したのと同じ marker (`id`) であることを削除の直前に確かめる |
 | `bin/aidd-autopilot controller verify-images` | runner / proxy image が存在し、固定した digest と一致するかを確かめる | 不一致・不在は非0終了。dispatch (`tick` / `dry-run`) も同じ検査を container 起動前に行い、失敗なら拒否する |
-| `bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]` | 終了済み run の RunRecord、request / artifact directory、workspace を削除する | tick lock を取る。未完了 run、停止 marker、読めない RunRecord は残す。記録された path が自分の mode directory の直下でない場合は削除しない。2回目は何も削除しない |
+| `bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]` | 終了済み run の全 execution (retry 含む) の artifact / workspace directory を削除し、最後に RunRecord を削除する | tick lock を取る。未完了 run、停止 marker、読めない RunRecord は残す。記録された path が自分の mode directory の直下でない場合は削除しない。途中で失敗したら RunRecord が残り、次の prune が続きを行う。2回目は何も削除しない |
 
 rollback 手順: `runner_image` / `proxy_image` を以前に固定した digest に戻し、
 `controller verify-images` が通ることを確かめる。コードは戻さない。
@@ -72,42 +72,77 @@ image は `scripts/build-image.sh` で、このブランチの取り込み後の
 | `tests/docker/ops-stop.test.ts` | 1 | 合格 (約7秒) | 実 agent stage の途中で `controller stop`。labeled resource が 0、run は blocked、publish なし、tick は拒否、resume は labeled resource が残る間は拒否、cleanup 後に成功。最後に実データ一式の権限と秘密を監査 |
 | `tests/docker/ops-revoke.test.ts` | 2 | 合格 (約11秒) | runner token が publish 前に期限切れ: push せず、別の credential へ切り替えない。remote が拒否: fall back しない |
 | `tests/docker/ops-verify-images.test.ts` | 5 | 合格 (約2秒) | ローカルでビルドした image を image ID で pin: 合格。架空の digest (runner / proxy): 拒否。`name@sha256:` で repository digest がない: 拒否。dispatch は架空 digest で controller の作業 (`tick`、`protect`) より前に拒否 |
+| `tests/docker/ops-stop-two-process.test.ts` | 2 | 合格 (約9秒) | 2つのプロセス。子は本番の `tick` (`runCli`、tick lock、dispatch gate) で slow-claude を動かし lock を持つ。親が `stop` を実行する。(1) 子の run は push されず、PR も開かず、理由つきで blocked、labeled resource 0。親の stop は lock を取った後に marker を読み直して出力する。(2) stage 起動前に停止 marker があれば publish stage は起動しない (fake-claude、in-process の StagedDockerRunner) |
 
-全件実行 (`npm run test:docker`):
+全件実行 (`npm run test:docker`) の前回までの記録 (並列実行の時代):
 
 | 実行 | 結果 |
 |---|---|
 | 1回目 | 14 ファイル中 13 合格。`boundary-recovery.test.ts` の「host controller crash mid-run」が失敗 (agent container が180秒で起動せず)。テスト数 85 合格 / 1 失敗 / 1 skipped / 1 todo |
-| 2回目 | 14 ファイル中 12 合格。`boundary-recovery.test.ts` の同じテストが再び失敗。`limits.test.ts` は起動時に `all predefined address pools have been fully subnetted` で失敗 (Docker のネットワーク pool 枯渇。この時点で labeled network は 0) |
-| 2件の単独再実行 | `limits.test.ts` と `boundary-recovery.test.ts` の計 11 テストは合格 (2回とも) |
+| 2回目 | 14 ファイル中 12 合格。`boundary-recovery.test.ts` の同じテストが再び失敗。`limits.test.ts` は起動時に `all predefined address pools have been fully subnetted` で失敗 |
 
-labeled resource の残数: 全件実行の後、コンテナ・volume・network・image のいずれも
-`dev.aidd-autopilot.run-id` の label が付いたものは 0。vitest の残存プロセスも 0。
+### 4.1 根本原因: 試験ファイルの並列実行による Docker address pool の枯渇
 
-今回の結論: 全件を1回で完走した実行は得られていない。`boundary-recovery` の host crash テストは、
-全件実行の中で2回とも失敗し、単独では2回とも合格している。原因は未特定。このテストが使う
-`crash-child` は `StagedDockerRunner` を直接呼ぶ経路で、このブランチの変更 (controller の stop /
-resume / verify-images / prune、RunRecord の proxy 項目) は通らない。ただし、全件実行中の負荷か
-Docker の状態が関係している可能性は残る。
+前回の失敗は、同じ Docker daemon を複数の試験ファイルが同時に使ったことが原因だった。
+`npm run test:docker` の中で、vitest のワーカーが同時に 11 個、labeled network が同時に 12 個存在した
+(サンプラーの記録、`$HOME/.cache/aidd-test-tmp/run2.samples`)。Docker の既定 address pool は 32 個で、
+そのうち 31 個が埋まった。残りの 19 個は他の project の network で、本件では触っていない。pool が尽きると、
+network の作成に失敗し、起動待ちの stage が 180 秒で時間切れになる。
+
+`vitest.workspace.ts` の docker project にある `fileParallelism: false` は、vitest 2 では project
+単位では効いていなかった (前回の観測による)。このため、試験ファイルは並列に走っていた。
+
+対策: `test:docker` の script に `--no-file-parallelism` を付けて、試験ファイルを1つずつ直列に走らせる。
+タイムアウトは延ばしていない。README の試験の節に、ホストの要件 (同時に使う network 数の余裕、
+`default-address-pools` の確保) を書いた。
+
+### 4.2 対策後の全件実行 (2回)
+
+対策 (`--no-file-parallelism`) の後、`npm run test:docker` を2回続けて実行した。どちらも全件を完走した。
+
+| 実行 | ファイル | テスト | 結果 | 同時の labeled network 最大 | 同時の labeled container 最大 | 実行後の labeled 残数 |
+|---|---|---|---|---|---|---|
+| 1回目 | 15 合格 / 15 | 88 合格、1 skipped、1 todo (計 90) | exit 0 (約177秒) | 2 | 7 | network 0 / container 0 / volume 0 |
+| 2回目 | 15 合格 / 15 | 88 合格、1 skipped、1 todo (計 90) | exit 0 (約175秒) | 2 | 8 | network 0 / container 0 / volume 0 |
+
+同時の network が 2 を超えないことは、試験ファイルが1つずつ走ったことを示す。2 の内訳は、
+`boundary-isolation.test.ts` の中の A と B の2つの run が同時に動くためで、ファイルの並列ではない。
+前回の最大は 12 だった。
+skip の1件 (`boundary-injection`、`network`) と todo の1件は、これまでどおり既知のもの。
+
+vitest のワーカーの数は、サンプラーの計測で最大 3 (`vitest` を含むプロセス数)。
+試験の終了後、vitest のプロセスと、サンプラー (`sample.sh`) は残っていない。
+
+### 4.3 前回の失敗の扱い
+
+`boundary-recovery.test.ts` の host crash テストと `limits.test.ts` の失敗は、上の pool 枯渇で説明できる
+(前回は単独実行で合格していた)。両方とも、対策後の2回の全件実行で合格した。
 
 ## 5. 件数
 
 | 種別 | 結果 |
 |---|---|
 | typecheck | 合格 (エラーなし) |
-| unit (`npm test`) | 37 ファイル、516 テスト合格 |
+| typecheck (`npm run typecheck`) | 合格 (エラーなし) |
+| unit (`npm test`) | 38 ファイル、525 テスト合格 |
 | e2e (`npm run test:e2e`) | 2 ファイル、7 テスト合格 |
-| docker (単独の運用試験) | ops-stop 1、ops-revoke 2、ops-verify-images 5 (すべて合格) |
-| docker (全件) | 上の表のとおり。全件を完走した実行はなし |
+| docker (単独の運用試験) | ops-stop 1、ops-stop-two-process 2、ops-revoke 2、ops-verify-images 5 (すべて合格) |
+| docker (全件、直列) | 2回とも 15 ファイル合格、88 合格 / 1 skipped / 1 todo |
 
 ## 6. 未確認
 
-- 並行する controller プロセスの試験は、ロック単体 (`withTickLock` の同時実行) と stop / resume の
-  ロック待ちの単体試験までで、実 Docker 上での並行実行は未確認。
+- 並行する controller プロセスの試験は、2プロセス (tick を持つ子と stop する親) の実 Docker 試験を含む。
+  ただし、複数の tick が同時に dispatch する並行の実 Docker 試験はない。
 - 実 GitHub token の失効 (#230) は未確認。試験は架空の token と、期限切れ・拒否の模擬だけ。
 - 実モデル token のローテーションは未確認。モデル token は起動時に1回だけ渡されるという前提の確認だけ。
-- `boundary-recovery.test.ts` の host crash テストの失敗原因は未特定 (4 節)。
-- `limits.test.ts` の pool 枯渇の原因は未特定。Docker のネットワーク数の掃除は、labeled のものだけに限る方針で行い、
-  ラベルのない network には触っていない。
-- stop の「ロック待ち」(tick が長く保持するとき) の実 Docker での挙動は、単体試験だけで実 Docker では未確認。
-- prune の実 Docker 上での試験はなし (単体試験のみ)。
+- 原因の確認は、サンプラーの計測と、並列を止めた後の2回の全件実行による。vitest 2 の workspace 設定が
+  project 単位で効かないことは、公式の仕様を確かめておらず、観測からの推定。
+- Docker の既定 address pool の枯渇は、ホスト全体の状態に依存する。他の project の network を整理する方針は
+  ホストの管理者の判断で、本件では触っていない。
+- stop の「ロック待ち」は、tick が lock を長く保持する場合を2プロセスの実 Docker 試験で確認した
+  (stop は container を消して lock を待ち、tick の finalize 後に lock を取る)。
+  stop と publish が競合する窓 (marker の確認と publish container の起動の間) は残る。その場合、publish 済みの
+  branch が remote に残ることがあり、stop の出力 `runs[].branch` で確かめて削除する runbook にしている。
+- 停止中に publish が始まった場合の実 remote の掃除は、試験していない。
+- prune の実 Docker 上での試験はなし (単体試験のみ。全 execution の削除と、途中失敗後の再実行は単体試験で確認)。
+- L2 (image pin の正規化) は単体試験のみ。実 Docker の image での試験はなし。
