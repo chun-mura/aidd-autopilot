@@ -7,6 +7,7 @@ export {
   type CommandRunner,
 } from "./command-runner.js";
 export { RunEgress, type RunEgressOptions, type StartedProxy, type ProxyLimits } from "./egress-proxy.js";
+export { parseDockerSize, type DockerSize } from "./docker-size.js";
 export {
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,

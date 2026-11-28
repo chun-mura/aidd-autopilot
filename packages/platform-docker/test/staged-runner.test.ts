@@ -481,9 +481,10 @@ describe("StagedDockerRunner bundle and volume sizing", () => {
     expect(ingest).toEqual(expect.arrayContaining(["--max-file-bytes", String(64 * 1024 * 1024)]));
   });
 
-  it("refuses an output volume that cannot hold the bundle cap plus the artifact cap", async () => {
-    await expect(fixture({ limits: { outputSize: "256m", maxBundleBytes: 512 * 1024 * 1024 } }))
-      .rejects.toThrow("output_size");
+  it("constructs with an output volume too small for the caps, so status and reconcile stay available", async () => {
+    // Composition runs for every command. The size relation is a dispatch gate (assertProductionReleaseConfig),
+    // not a constructor check, so an existing explicit output_size does not stop recovery.
+    await expect(fixture({ limits: { outputSize: "256m", maxBundleBytes: 512 * 1024 * 1024 } })).resolves.toBeDefined();
   });
 });
 
