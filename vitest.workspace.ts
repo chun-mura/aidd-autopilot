@@ -19,4 +19,14 @@ export default defineWorkspace([
       include: ["tests/e2e/**/*.test.ts"],
     },
   },
+  {
+    // Real-Docker boundary tests. Excluded from `npm test` and run by
+    // `npm run test:docker`, which sets AIDD_DOCKER_TESTS=1.
+    test: {
+      name: "docker",
+      include: ["tests/docker/**/*.test.ts"],
+      testTimeout: 120_000,
+      hookTimeout: 600_000,
+    },
+  },
 ]);
