@@ -20,6 +20,7 @@ export {
   RUN_STAGES,
   STAGE_LABEL,
   countLabeledRunResources,
+  removeRunContainers,
   resourceRunId,
   runDocker,
   runResourceNames,
@@ -31,6 +32,7 @@ export {
 } from "./run-resources.js";
 export {
   COORDINATOR_UID,
+  EmergencyStopError,
   RunnerVanishedError,
   StagedDockerRunner,
   WORKFLOW_UID,
