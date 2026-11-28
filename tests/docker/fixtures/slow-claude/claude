@@ -1,0 +1,6 @@
+#!/bin/sh
+# Test double for the claude CLI that never finishes. It reads its prompt, then waits, so a test can
+# stop the run while the agent stage is still running. It never contacts a model.
+set -eu
+cat > /dev/null
+sleep 600
