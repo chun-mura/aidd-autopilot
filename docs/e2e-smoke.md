@@ -9,7 +9,7 @@ fixture リポジトリを使い、3経路 (done / needs-info / blocked) を実�
 2. PR target branch `main` に pull request 必須の active ruleset、または
    `required_pull_request_reviews` を含む classic branch protection を設定する。ruleset の bypass actor
    は空にする。classic protection は管理者にも適用し、PR bypass allowance は空にする
-3. `config.json` の `repositories` と `repository_workspaces` に fixture リポジトリを追加する。
+3. `config.json` の `repositories`・`repository_workspaces`・`repository_model_data_policies` に fixture リポジトリを追加する。
    controller の fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、
    Administration Read+Write を付与し、repository admin または `edit repository rules` カスタムロールを
    持つユーザーが発行する。ruleset への write access がない場合は詳細の `bypass_actors` が返らないため、
@@ -52,7 +52,7 @@ squid.conf が実際に CONNECT を許可/拒否するかは未検証。`scripts
    `curl -x http://aidd-autopilot-proxy:3128 https://example.com` を叩き、
    squid が 403 (Forbidden) を返すこと (許可外ドメインが遮断される確認)
 3. `docker logs aidd-autopilot-proxy` に許可/拒否のアクセスログが出ていること
-4. `config.json` に `"egress_allowlist": ["example.com"]` を追加して
+4. `config.json` に `"egress_allowlist": {"publish": ["example.com"]}` を追加して
    `bin/aidd-autopilot controller tick` を再実行し、同じ `curl` が通ること
    (プロキシが新しい allowlist で再作成されることの確認)
 
