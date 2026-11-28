@@ -39,3 +39,8 @@ export {
   type PublishOptions,
   type PublishResult,
 } from "./publish.js";
+export {
+  EnvelopeError,
+  readStdinEnvelope,
+  type EnvelopeOptions,
+} from "./stdin-envelope.js";
