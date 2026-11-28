@@ -158,6 +158,30 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 削除済みである。移行判断と未実施の private smoke に伴う残存リスクは
 `docs/verification/2026-07-31-modular-core-cutover.md` に記録している。
 
+## プラグインの pin を上げる
+
+runner image に入る aidd と superpowers は、固定 commit を `image/vendor/` に vendoring している。
+Dockerfile の marketplace pull は使わない。pin は `image/vendor/LOCK.json` が持つ。
+
+```bash
+scripts/update-vendor.sh <name> <40桁の commit SHA>   # name は aidd または superpowers
+scripts/build-image.sh                                # LOCK.json と vendor の検査を通し、image を再ビルド
+```
+
+- 指定できるのは完全な commit SHA だけ。tag、branch、短い SHA は拒否する。repository は LOCK.json の
+  URL を使い、引数では変えられない
+- 更新スクリプトは clone した commit を raw blob のまま書き出し、Git tree を `build-image.sh` と同じ方法で
+  計算する。commit object (`image/vendor/provenance/<name>.commit`) と LOCK.json (commit / git_tree / version)
+  を、tree が一致した後にだけ差し替える。どこかが一致しなければ前の状態に戻して終了コード1
+- 上げる前に確認すること:
+  - 新しい版の `.claude-plugin/plugin.json` の `dependencies`。依存する superpowers の版が上がったら、
+    superpowers も同じ手順で上げる
+  - `packages/workflow-aidd/assets/prompts/*.md` が参照する `aidd:<name>` (skill / agent) と
+    `superpowers:<name>` が、新しい vendor tree に存在すること。
+    `grep -rn "aidd:\|superpowers:" packages/workflow-aidd/assets` で一覧できる
+  - 実 Docker の境界試験 (`npm run test:docker`) を、再ビルドした image で通すこと
+- `image/vendor` と LOCK.json を手で編集しない。手で直すと `build-image.sh` が不一致で止まる
+
 ## テスト
 
 - 通常の試験 (モック、実 git、ローカル): `npm test`、`npm run typecheck`、`npm run test:e2e`
