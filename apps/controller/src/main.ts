@@ -203,7 +203,13 @@ export function composeController(config: ControllerConfig, shadowMode = false):
   );
   const artifacts = new FileRunArtifacts(artifactRoot);
   const egressProxy = new EgressProxy({
-    domains: [...DEFAULT_EGRESS_DOMAINS, ...config.egressAllowlist],
+    // Stage-scoped proxies are wired by the runner workstream; until then every stage shares one proxy.
+    domains: [
+      ...DEFAULT_EGRESS_DOMAINS,
+      ...config.egressAllowlist.deps,
+      ...config.egressAllowlist.agent,
+      ...config.egressAllowlist.publish,
+    ],
     image: config.proxyImage,
     runtime: config.containerRuntime,
   });

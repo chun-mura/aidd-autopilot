@@ -16,6 +16,13 @@ export interface WorkflowRef {
   version: string;
 }
 
+/** Approval that allows a repository's content to be sent to the model API. Copied into each run. */
+export interface ModelDataPolicy {
+  classification: string;
+  approved_by: string;
+  approved_on: string;
+}
+
 export interface RunRecord {
   run_id: string;
   state: RunState;

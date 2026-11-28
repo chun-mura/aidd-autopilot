@@ -27,10 +27,12 @@ async function configFile(overrides: Record<string, unknown> = {}): Promise<stri
     runner_model_token: "model-token",
     runner_model_auth_mode: "oauth",
     runner_image: "registry.example/aidd-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    runner_github_token_expires_at: "2099-01-01T00:00:00Z",
     repository_workspaces: { "owner/repo": "/work/repo" },
+    repository_model_data_policies: { "owner/repo": modelDataPolicy() },
     data_directory: "/private/controller",
     egress: "allowlist",
-    egress_allowlist: ["api.github.com"],
+    egress_allowlist: { publish: ["api.github.com"] },
     proxy_image: `registry.example/aidd-proxy@sha256:${"f".repeat(64)}`,
     container_runtime: process.execPath,
     ...overrides,
@@ -83,9 +85,96 @@ describe("controller configuration", () => {
     await expect(loadConfig(await configFile({
       repositories: ["owner/repo", "other/repo"],
       repository_workspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
+      repository_model_data_policies: { "owner/repo": modelDataPolicy(), "other/repo": modelDataPolicy() },
     }))).resolves.toMatchObject({
       repositoryWorkspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
     });
+  });
+
+  it("requires a runner token expiry in RFC3339 form", async () => {
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: undefined }))).rejects.toThrow("runner_github_token_expires_at");
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "tomorrow" }))).rejects.toThrow("runner_github_token_expires_at");
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "2099-01-01" }))).rejects.toThrow("runner_github_token_expires_at");
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "2099-01-01T00:00:00+09:00" }))).resolves.toMatchObject({
+      runnerGithubTokenExpiresAt: "2099-01-01T00:00:00+09:00",
+    });
+  });
+
+  it("requires a model data policy for every repository and rejects malformed policies", async () => {
+    await expect(loadConfig(await configFile({ repository_model_data_policies: undefined }))).rejects.toThrow("repository_model_data_policies");
+    await expect(loadConfig(await configFile({
+      repositories: ["owner/repo", "other/repo"],
+      repository_workspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
+    }))).rejects.toThrow("repository_model_data_policies");
+    await expect(loadConfig(await configFile({
+      repository_model_data_policies: { "owner/repo": { ...modelDataPolicy(), approved_on: "2026-02-30" } },
+    }))).rejects.toThrow("approved_on");
+    await expect(loadConfig(await configFile({
+      repository_model_data_policies: { "owner/repo": { classification: "internal", approved_on: "2026-11-01" } },
+    }))).rejects.toThrow("approved_by");
+    await expect(loadConfig(await configFile({
+      repository_model_data_policies: { "owner/repo": { ...modelDataPolicy(), extra: true } },
+    }))).rejects.toThrow("extra");
+  });
+
+  it("rejects unknown top-level configuration keys", async () => {
+    await expect(loadConfig(await configFile({ egres: "allowlist" }))).rejects.toThrow("unknown configuration key: egres");
+  });
+
+  it("accepts stage-scoped egress allowlists and rejects other shapes", async () => {
+    await expect(loadConfig(await configFile({ egress_allowlist: ["api.github.com"] }))).rejects.toThrow("egress_allowlist");
+    await expect(loadConfig(await configFile({ egress_allowlist: { build: ["example.com"] } }))).rejects.toThrow("egress_allowlist");
+    await expect(loadConfig(await configFile({ egress_allowlist: { deps: ["not a domain"] } }))).rejects.toThrow("egress_allowlist");
+    await expect(loadConfig(await configFile({ egress_allowlist: { deps: ["registry.example.test"], agent: [], publish: ["git.example.test"] } })))
+      .resolves.toMatchObject({
+        egressAllowlist: { deps: ["registry.example.test"], agent: [], publish: ["git.example.test"] },
+      });
+    await expect(loadConfig(await configFile({ egress_allowlist: undefined }))).resolves.toMatchObject({
+      egressAllowlist: { deps: [], agent: [], publish: [] },
+    });
+  });
+
+  it("exposes container, workspace, and ingest bounds with defaults", async () => {
+    await expect(loadConfig(await configFile())).resolves.toMatchObject({
+      containerCpus: 2,
+      workspaceSize: "2g",
+      tmpSize: "512m",
+      outputSize: "256m",
+      maxArtifactBytes: 64 * 1024 * 1024,
+      maxArtifactFiles: 2000,
+      ingestTimeoutSeconds: 120,
+    });
+    await expect(loadConfig(await configFile({
+      container_cpus: 0.5,
+      workspace_size: "4g",
+      tmp_size: "1024m",
+      output_size: "128m",
+      max_artifact_bytes: 1024,
+      max_artifact_files: 10,
+      ingest_timeout_seconds: 30,
+    }))).resolves.toMatchObject({
+      containerCpus: 0.5,
+      workspaceSize: "4g",
+      tmpSize: "1024m",
+      outputSize: "128m",
+      maxArtifactBytes: 1024,
+      maxArtifactFiles: 10,
+      ingestTimeoutSeconds: 30,
+    });
+  });
+
+  it.each([
+    ["container_cpus", 0],
+    ["container_cpus", "2"],
+    ["workspace_size", "2gb"],
+    ["workspace_size", 2048],
+    ["tmp_size", ""],
+    ["output_size", "0m"],
+    ["max_artifact_bytes", 1.5],
+    ["max_artifact_files", 0],
+    ["ingest_timeout_seconds", -1],
+  ])("rejects an invalid %s", async (field, value) => {
+    await expect(loadConfig(await configFile({ [field]: value }))).rejects.toThrow(field);
   });
 
   it("requires an explicit runner model authentication mode", async () => {
@@ -553,22 +642,35 @@ class RecordingIssueSource implements IssueSource {
   async markDone(): Promise<void> { this.mutations.push("done"); }
 }
 
+function modelDataPolicy() {
+  return { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
+}
+
 function controllerConfigAt(dataDirectory: string): ControllerConfig {
   return {
     repositories: ["owner/repo"],
     controllerGithubToken: "controller-token",
     runnerGithubToken: "runner-token",
+    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
     runnerModelToken: "model-token",
     runnerModelAuthMode: "oauth",
     runnerImage: `sha256:${"a".repeat(64)}`,
     repositoryWorkspaces: { "owner/repo": join(dataDirectory, "source") },
+    repositoryModelDataPolicies: { "owner/repo": modelDataPolicy() },
     dataDirectory,
     egress: "allowlist",
-    egressAllowlist: [],
+    egressAllowlist: { deps: [], agent: [], publish: [] },
     proxyImage: `proxy@sha256:${"b".repeat(64)}`,
     containerRuntime: process.execPath,
+    containerCpus: 2,
     containerMemory: "1g",
     containerPidsLimit: 64,
+    workspaceSize: "2g",
+    tmpSize: "512m",
+    outputSize: "256m",
+    maxArtifactBytes: 64 * 1024 * 1024,
+    maxArtifactFiles: 2000,
+    ingestTimeoutSeconds: 120,
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
   };
 }

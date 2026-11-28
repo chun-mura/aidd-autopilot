@@ -1,22 +1,38 @@
 import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import type { ModelDataPolicy } from "@aidd-autopilot/core";
+
+export interface EgressAllowlist {
+  deps: string[];
+  agent: string[];
+  publish: string[];
+}
 
 export interface ControllerConfig {
   repositories: string[];
   controllerGithubToken: string;
   runnerGithubToken: string;
+  runnerGithubTokenExpiresAt: string;
   runnerModelToken: string;
   runnerModelAuthMode: "oauth" | "api_key";
   runnerImage: string;
   repositoryWorkspaces: Record<string, string>;
+  repositoryModelDataPolicies: Record<string, ModelDataPolicy>;
   dataDirectory: string;
   egress: "allowlist" | "open";
-  egressAllowlist: string[];
+  egressAllowlist: EgressAllowlist;
   proxyImage: string;
   containerRuntime: string;
+  containerCpus: number;
   containerMemory: string;
   containerPidsLimit: number;
+  workspaceSize: string;
+  tmpSize: string;
+  outputSize: string;
+  maxArtifactBytes: number;
+  maxArtifactFiles: number;
+  ingestTimeoutSeconds: number;
   limits: {
     max_usd: number;
     max_wall_clock_seconds: number;
@@ -26,6 +42,38 @@ export interface ControllerConfig {
 
 const DIGEST_PINNED_IMAGE = /^(?:sha256:[0-9a-f]{64}|[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_.-]+)?@sha256:[0-9a-f]{64})$/;
 const DOMAIN = /^(?:\*\.)?(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const DOCKER_SIZE = /^[1-9][0-9]*[bkmg]?$/i;
+const EGRESS_STAGES = ["deps", "agent", "publish"] as const;
+const KNOWN_KEYS: ReadonlySet<string> = new Set([
+  "repositories",
+  "repository_workspaces",
+  "repository_model_data_policies",
+  "controller_github_token",
+  "runner_github_token",
+  "runner_github_token_expires_at",
+  "runner_model_token",
+  "runner_model_auth_mode",
+  "runner_image",
+  "data_directory",
+  "proxy_image",
+  "container_runtime",
+  "container_cpus",
+  "container_memory",
+  "container_pids_limit",
+  "workspace_size",
+  "tmp_size",
+  "output_size",
+  "max_artifact_bytes",
+  "max_artifact_files",
+  "ingest_timeout_seconds",
+  "egress",
+  "allow_open_egress",
+  "egress_allowlist",
+  "max_usd_per_task",
+  "max_wall_clock_seconds",
+  "max_attempts",
+]);
 
 export async function loadConfig(path: string): Promise<ControllerConfig> {
   let value: unknown;
@@ -47,12 +95,17 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     throw new Error("Controller config must be valid JSON", { cause: error });
   }
   if (!isRecord(value)) throw new Error("Controller config must be an object");
+  for (const key of Object.keys(value)) {
+    if (!KNOWN_KEYS.has(key)) throw new Error(`unknown configuration key: ${key}`);
+  }
 
   const repositories = stringArray(value.repositories, "repositories");
   if (repositories.length === 0 || !repositories.every(isRepository)) throw new Error("At least one valid repository is required");
   const repositoryWorkspaces = workspaceMappings(value.repository_workspaces, repositories);
+  const repositoryModelDataPolicies = modelDataPolicies(value.repository_model_data_policies, repositories);
   const controllerGithubToken = credential(value.controller_github_token, "controller GitHub credential");
   const runnerGithubToken = credential(value.runner_github_token, "runner GitHub credential");
+  const runnerGithubTokenExpiresAt = rfc3339(value.runner_github_token_expires_at, "runner_github_token_expires_at");
   const runnerModelToken = credential(value.runner_model_token, "runner model credential");
   const runnerModelAuthMode = value.runner_model_auth_mode;
   if (runnerModelAuthMode !== "oauth" && runnerModelAuthMode !== "api_key") {
@@ -72,24 +125,32 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   if (egress === "open" && value.allow_open_egress !== true) {
     throw new Error("egress=open requires allow_open_egress: true");
   }
-  const egressAllowlist = value.egress_allowlist === undefined ? [] : stringArray(value.egress_allowlist, "egress_allowlist");
-  if (!egressAllowlist.every((domain) => DOMAIN.test(domain))) throw new Error("egress_allowlist contains an invalid domain");
+  const egressAllowlist = egressAllowlistStages(value.egress_allowlist);
 
   return {
     repositories,
     controllerGithubToken,
     runnerGithubToken,
+    runnerGithubTokenExpiresAt,
     runnerModelToken,
     runnerModelAuthMode,
     runnerImage,
     repositoryWorkspaces,
+    repositoryModelDataPolicies,
     dataDirectory,
     egress,
     egressAllowlist,
     proxyImage,
     containerRuntime,
-    containerMemory: memoryLimit(value.container_memory),
+    containerCpus: optionalPositiveNumber(value.container_cpus, 2, "container_cpus"),
+    containerMemory: dockerSize(value.container_memory, "4g", "container_memory"),
     containerPidsLimit: optionalPositiveInteger(value.container_pids_limit, 512, "container_pids_limit"),
+    workspaceSize: dockerSize(value.workspace_size, "2g", "workspace_size"),
+    tmpSize: dockerSize(value.tmp_size, "512m", "tmp_size"),
+    outputSize: dockerSize(value.output_size, "256m", "output_size"),
+    maxArtifactBytes: optionalPositiveInteger(value.max_artifact_bytes, 64 * 1024 * 1024, "max_artifact_bytes"),
+    maxArtifactFiles: optionalPositiveInteger(value.max_artifact_files, 2000, "max_artifact_files"),
+    ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
     limits: {
       max_usd: optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task"),
       max_wall_clock_seconds: optionalPositiveInteger(value.max_wall_clock_seconds, 7200, "max_wall_clock_seconds"),
@@ -98,12 +159,31 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   };
 }
 
-export function assertProductionReleaseConfig(config: ControllerConfig): void {
+export function assertProductionReleaseConfig(config: ControllerConfig, now: Date = new Date()): void {
   if (config.egress !== "allowlist") throw new Error("Production dispatch requires egress allowlist mode");
   if (!DIGEST_PINNED_IMAGE.test(config.runnerImage) || !DIGEST_PINNED_IMAGE.test(config.proxyImage)) {
     throw new Error("Production dispatch requires immutable runner and proxy image digests");
   }
   if (!isAbsolute(config.containerRuntime)) throw new Error("Production dispatch requires an absolute container runtime");
+  const expiresAt = Date.parse(config.runnerGithubTokenExpiresAt);
+  const requiredUntil = now.getTime() + config.limits.max_wall_clock_seconds * 1000 + 60 * 60 * 1000;
+  if (!(expiresAt > requiredUntil)) {
+    throw new Error("Production dispatch refused: runner_github_token_expires_at is expired or expires before one run can finish");
+  }
+  for (const repository of config.repositories) {
+    if (config.repositoryModelDataPolicies[repository] === undefined) {
+      throw new Error(`Production dispatch refused: no model_data_policy for ${repository}`);
+    }
+  }
+}
+
+/** Checks at dispatch time, not only at config load, that the runtime binary still exists and is executable. */
+export async function assertContainerRuntimeAvailable(path: string): Promise<void> {
+  try {
+    await access(path, constants.X_OK);
+  } catch (error: unknown) {
+    throw new Error(`Production dispatch refused: container_runtime is missing or not executable: ${path}`, { cause: error });
+  }
 }
 
 async function executablePath(value: unknown, name: string): Promise<string> {
@@ -129,6 +209,13 @@ function string(value: unknown, name: string): string {
 
 function credential(value: unknown, name: string): string {
   if (typeof value !== "string" || value.length === 0) throw new Error(`${name} is required`);
+  return value;
+}
+
+function rfc3339(value: unknown, name: string): string {
+  if (typeof value !== "string" || !RFC3339.test(value) || Number.isNaN(Date.parse(value))) {
+    throw new Error(`${name} is required and must be an RFC3339 timestamp`);
+  }
   return value;
 }
 
@@ -160,25 +247,77 @@ function workspaceMappings(value: unknown, repositories: readonly string[]): Rec
   return mappings;
 }
 
+function modelDataPolicies(value: unknown, repositories: readonly string[]): Record<string, ModelDataPolicy> {
+  if (!isRecord(value)) throw new Error("repository_model_data_policies must provide a model data policy for every repository");
+  const configured = Object.keys(value).sort();
+  const expected = [...repositories].sort();
+  if (configured.length !== expected.length || configured.some((repository, index) => repository !== expected[index])) {
+    throw new Error("repository_model_data_policies must provide exactly one model data policy for every repository");
+  }
+  return Object.fromEntries(repositories.map((repository) => [
+    repository,
+    modelDataPolicy(value[repository], `repository_model_data_policies.${repository}`),
+  ]));
+}
+
+function modelDataPolicy(value: unknown, name: string): ModelDataPolicy {
+  if (!isRecord(value)) throw new Error(`${name} must be an object`);
+  for (const key of Object.keys(value)) {
+    if (!["classification", "approved_by", "approved_on"].includes(key)) throw new Error(`${name} has unknown key: ${key}`);
+  }
+  const approvedOn = string(value.approved_on, `${name}.approved_on`);
+  if (!isCalendarDate(approvedOn)) throw new Error(`${name}.approved_on must be a YYYY-MM-DD calendar date`);
+  return {
+    classification: string(value.classification, `${name}.classification`),
+    approved_by: string(value.approved_by, `${name}.approved_by`),
+    approved_on: approvedOn,
+  };
+}
+
+function isCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function egressAllowlistStages(value: unknown): EgressAllowlist {
+  if (value === undefined) return { deps: [], agent: [], publish: [] };
+  if (!isRecord(value)) throw new Error("egress_allowlist must be an object with optional deps, agent, and publish domain arrays");
+  for (const key of Object.keys(value)) {
+    if (!(EGRESS_STAGES as readonly string[]).includes(key)) throw new Error(`egress_allowlist has unknown stage: ${key}`);
+  }
+  const stages = {} as EgressAllowlist;
+  for (const stage of EGRESS_STAGES) {
+    const domains = value[stage] ?? [];
+    if (!Array.isArray(domains) || !domains.every((domain) => typeof domain === "string" && DOMAIN.test(domain))) {
+      throw new Error(`egress_allowlist.${stage} contains an invalid domain`);
+    }
+    stages[stage] = [...new Set(domains as string[])];
+  }
+  return stages;
+}
+
 function absolutePath(value: unknown, name: string): string {
   const path = string(value, name);
   if (!isAbsolute(path)) throw new Error(`${name} must be absolute`);
   return path;
 }
 
-function optionalString(value: unknown, fallback: string): string {
-  return value === undefined ? fallback : string(value, "configuration value");
-}
-
-function memoryLimit(value: unknown): string {
-  const limit = optionalString(value, "4g");
-  if (!/^[1-9][0-9]*(?:[bkmg])?$/i.test(limit)) throw new Error("container_memory must be a positive Docker memory limit");
-  return limit;
+function dockerSize(value: unknown, fallback: string, name: string): string {
+  const size = value === undefined ? fallback : string(value, name);
+  if (!DOCKER_SIZE.test(size)) throw new Error(`${name} must be a positive Docker size such as 512m or 2g`);
+  return size;
 }
 
 function optionalNonNegativeNumber(value: unknown, fallback: number, name: string): number {
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error(`${name} must be a non-negative number`);
+  return value;
+}
+
+function optionalPositiveNumber(value: unknown, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) throw new Error(`${name} must be a positive number`);
   return value;
 }
 
