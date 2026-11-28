@@ -765,6 +765,26 @@ describe("Controller emergency stop", () => {
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
   });
 
+  it("reports only the stop reason when the in-flight collect fails because the stop removed its containers", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    ports.runner.collect = async () => {
+      await held;
+      throw new Error("Runner container vanished during the agent stage");
+    };
+    const controller = new Controller(ports);
+    const ticking = controller.tick().catch(() => undefined);
+    await vi.waitFor(() => expect(ports.store.records.get("run-1")?.state).toBe("collecting"));
+
+    await controller.stopRun("run-1", "Emergency stop: race");
+    release();
+    await ticking;
+
+    expect(ports.issue.blocked.map((entry) => entry.message)).toEqual(["Emergency stop: race"]);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+  });
+
   it("blocks a run waiting for retry without launching it again", async () => {
     const ports = makePorts(retryableModelFailure("model overloaded"));
     await new Controller(ports).tick();

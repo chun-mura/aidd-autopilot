@@ -92,8 +92,12 @@ export class Controller {
       if (loaded.runner_cleanup_completed === false) await this.cleanupRunner(loaded);
       return;
     }
-    const cleaned = loaded.runner_cleanup_completed === true ? loaded : await this.cleanupRunner(loaded);
-    await this.blockWithNotice(cleaned, reason);
+    // The intent is durable before any container is touched. The in-flight collect fails once its
+    // containers are removed, and that failure must find the stop's notice here, not block the run
+    // with its own message first.
+    const intent: RunRecord = { ...loaded, pending_notice: { kind: "blocked", message: reason, origin: "emergency_stop" } };
+    await this.dependencies.store.save(intent);
+    await this.deliverBlock(intent);
   }
 
   async retry(runId: string): Promise<void> {
@@ -244,6 +248,11 @@ export class Controller {
       await this.dependencies.store.save(counted);
       throw error;
     }
+    // An emergency stop owns the block of this run, so the failure it caused is recorded but not reported.
+    if (current.pending_notice?.origin === "emergency_stop") {
+      await this.dependencies.store.save(counted);
+      throw error;
+    }
     if (isPermanentFailure(error)) {
       await this.blockWithNotice(counted, errorMessage("Run cannot continue", error));
       return;
@@ -296,7 +305,7 @@ export class Controller {
       }
       // An emergency stop may have ended this run while collect was waiting. Its result must not publish.
       const latest = await this.dependencies.store.load(request.run_id);
-      if (latest !== undefined && isTerminalState(latest.state)) return;
+      if (latest !== undefined && (isTerminalState(latest.state) || latest.pending_notice?.origin === "emergency_stop")) return;
       let untrusted: unknown;
       try {
         untrusted = await this.dependencies.artifacts.readResult(request.run_id);
@@ -429,6 +438,11 @@ export class Controller {
     const notice = record.pending_notice;
     const request = record.request;
     if (notice === undefined || request === undefined) throw new Error(`No pending notice for run ${record.run_id}`);
+    // An emergency stop removes the runner before GitHub hears about the block. A failed cleanup throws
+    // here, so no block is sent and the notice stays pending for the next attempt.
+    if (notice.origin === "emergency_stop" && record.runner_cleanup_completed !== true) {
+      record = await this.cleanupRunner(record);
+    }
     let notificationError: string | undefined;
     try {
       await this.dependencies.issue.markBlocked(request.task, notice.message, record.run_id);
