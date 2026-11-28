@@ -8,6 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends squid \
 COPY image/proxy/generate-squid-conf.sh image/proxy/entrypoint.sh /opt/aidd-autopilot/
 RUN chmod +x /opt/aidd-autopilot/generate-squid-conf.sh /opt/aidd-autopilot/entrypoint.sh
 
-# squid starts as root to bind and read its config, then drops to the
-# distro's proxy user by itself (cache_effective_user default).
+# Start squid as the distro's unprivileged proxy user. The egress container
+# runs with --cap-drop ALL, so squid cannot start as root and drop privileges
+# (its setgid call fails with EPERM and the process exits 139).
+USER proxy
 ENTRYPOINT ["/opt/aidd-autopilot/entrypoint.sh"]
