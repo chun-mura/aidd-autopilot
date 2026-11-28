@@ -2,7 +2,7 @@ import type { Readable } from "node:stream";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { EnvelopeError, readStdinEnvelope } from "./stdin-envelope.js";
-import { PublishError, publishBranch } from "./publish.js";
+import { PublishError, publishBranch, type PublishOptions } from "./publish.js";
 
 /**
  * Exit codes: 0 published, 1 refused or push failed, 2 usage or credential input error, 3 internal error.
@@ -14,11 +14,12 @@ const USAGE = "Usage: aidd-publish --bundle <file> --branch <aidd/...> --expecte
   + "--remote <https://github.com/owner/repo.git>\n"
   + "  stdin: one JSON line {\"schema\":\"aidd-runner-secrets/v1\",\"token\":...,\"expires_at\":...}\n";
 
-type PublishFlag = "bundle" | "branch" | "expectedTip" | "remote" | "testingLocalRemote";
+type PublishFlag = "bundle" | "branch" | "expectedTip" | "remote" | "testingLocalRemote" | "testingRemote";
 
 /**
- * `--testing-local-remote` is only ever passed by the orchestrator's test option. Production
- * configuration cannot set it, and the remote must still be an absolute local path.
+ * `--testing-local-remote` and `--testing-remote` are only ever passed by the orchestrator's test
+ * options. Production configuration cannot set them. A local remote must still be an absolute path,
+ * and a testing remote must still be the exact URL the test names.
  */
 const FLAGS: Record<string, PublishFlag> = {
   "--bundle": "bundle",
@@ -26,8 +27,9 @@ const FLAGS: Record<string, PublishFlag> = {
   "--expected-tip": "expectedTip",
   "--remote": "remote",
   "--testing-local-remote": "testingLocalRemote",
+  "--testing-remote": "testingRemote",
 };
-const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["testingLocalRemote"]);
+const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["testingLocalRemote", "testingRemote"]);
 
 /** Credential input limits. The line carries one short token and one timestamp. */
 const ENVELOPE_MAX_BYTES = 8 * 1024;
@@ -58,6 +60,7 @@ export async function runPublishCli(argv: readonly string[], stdin: Readable): P
     return internalError();
   }
 
+  const testing = testingOptions(flags);
   try {
     const published = await publishBranch({
       bundlePath: flags.bundle,
@@ -65,18 +68,26 @@ export async function runPublishCli(argv: readonly string[], stdin: Readable): P
       expectedTip: flags.expectedTip,
       remote: flags.remote,
       credential,
-      ...(flags.testingLocalRemote === undefined ? {} : { testing: { allowLocalRemote: true as const } }),
+      ...(testing === undefined ? {} : { testing }),
     });
     process.stdout.write(`${JSON.stringify({ status: "published", branch: published.branch, tip: published.tip })}\n`);
     return PUBLISH_EXIT.published;
   } catch (error: unknown) {
     if (error instanceof PublishError) {
-      process.stdout.write(`${JSON.stringify({ status: "refused", code: error.code })}\n`);
+      // The HTTP status is the only remote detail printed: no response body, no git message.
+      const httpStatus = error.httpStatus === undefined ? {} : { http_status: error.httpStatus };
+      process.stdout.write(`${JSON.stringify({ status: "refused", code: error.code, ...httpStatus })}\n`);
       process.stderr.write(`${error.message}\n`);
       return error.code === "invalid-input" ? PUBLISH_EXIT.usage : PUBLISH_EXIT.refused;
     }
     return internalError();
   }
+}
+
+function testingOptions(flags: Partial<Record<PublishFlag, string>>): PublishOptions["testing"] | undefined {
+  if (flags.testingRemote !== undefined) return { allowRemote: flags.testingRemote };
+  if (flags.testingLocalRemote !== undefined) return { allowLocalRemote: true as const };
+  return undefined;
 }
 
 function internalError(): number {

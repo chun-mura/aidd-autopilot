@@ -40,6 +40,8 @@ interface FakeBehavior {
   volumeCreateFails?: boolean;
   holderStartFails?: boolean;
   proxyStartFails?: boolean;
+  publishExitCode?: number;
+  publishStdout?: string;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -107,6 +109,7 @@ class FakeDocker implements CommandRunner {
         await this.onIngest(invocation);
         return result(this.behavior.ingestVerdict === "reject" ? 1 : 0, "");
       }
+      if (stage === "publish") return result(this.behavior.publishExitCode ?? 0, this.behavior.publishStdout ?? "");
       return result(0, "");
     }
     return result(0, "");
@@ -161,7 +164,7 @@ async function writeIngestReject(directory: string): Promise<void> {
   })}\n`);
 }
 
-async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits> } = {}) {
+async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
   temporaryDirectories.push(root);
   const artifactRoot = join(root, "artifacts");
@@ -226,6 +229,7 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     environment: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
     now: () => new Date("2026-11-28T00:00:00.000Z"),
     ...(options.shadowMode === true ? { shadowMode: true } : {}),
+    ...(options.testing === undefined ? {} : { testing: options.testing }),
   };
   const launcher = new StagedDockerRunner(options_);
   return { launcher, docker, requestPath, artifactDirectory, prepared, request, root };
@@ -508,6 +512,26 @@ describe("StagedDockerRunner failures before and after the agent stage", () => {
     const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
 
     expect(isPermanentFailure(error)).toBe(true);
+  });
+
+  it("names the publish refusal code and HTTP status in a permanent failure, and passes the test remote to the stage", async () => {
+    const remote = "https://example.com/aidd-test/repo.git";
+    const { launcher, docker, requestPath } = await fixture({
+      behavior: {
+        publishExitCode: 1,
+        publishStdout: `${JSON.stringify({ status: "refused", code: "push-failed", http_status: 404 })}\n`,
+      },
+      testing: { publishRemote: remote },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+    expect((error as Error).message).toContain("code=push-failed http_status=404");
+    const publish = docker.stageRuns("publish")[0]!.arguments;
+    expect(publish).toEqual(expect.arrayContaining(["--remote", remote, "--testing-remote", remote]));
+    expect(publish).not.toContain("--testing-local-remote");
   });
 
   it("keeps the container runtime missing a permanent failure even before the agent starts", async () => {

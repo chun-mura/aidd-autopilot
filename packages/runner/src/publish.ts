@@ -21,7 +21,8 @@ export type PublishErrorCode =
   | "timeout";
 
 export class PublishError extends Error {
-  constructor(readonly code: PublishErrorCode, message: string) {
+  /** The HTTP status the remote answered with, when the push reached it. Never the response body. */
+  constructor(readonly code: PublishErrorCode, message: string, readonly httpStatus?: number) {
     super(message);
     this.name = "PublishError";
   }
@@ -133,7 +134,9 @@ async function git(
     if (error instanceof GitCommandError && error.kind === "timeout") {
       throw new PublishError("timeout", "Git operation timed out");
     }
-    if (error instanceof GitCommandError) throw new PublishError(failureCode, failureMessage(failureCode));
+    if (error instanceof GitCommandError) {
+      throw new PublishError(failureCode, failureMessage(failureCode), error.httpStatus);
+    }
     throw error;
   }
 }

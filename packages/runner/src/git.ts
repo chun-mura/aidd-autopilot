@@ -10,7 +10,8 @@ import { execFile } from "node:child_process";
 export type GitFailureKind = "timeout" | "failed";
 
 export class GitCommandError extends Error {
-  constructor(readonly kind: GitFailureKind, readonly subcommand: string) {
+  /** The HTTP status a remote returned, when git reported one. Only the status is kept from stderr. */
+  constructor(readonly kind: GitFailureKind, readonly subcommand: string, readonly httpStatus?: number) {
     super(kind === "timeout" ? `git ${subcommand} timed out` : `git ${subcommand} failed`);
     this.name = "GitCommandError";
   }
@@ -60,7 +61,7 @@ export function runGit(arguments_: readonly string[], options: GitOptions): Prom
         maxBuffer: MAX_OUTPUT_BYTES,
         encoding: "utf8",
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (error === null) {
           resolve({ stdout, exitCode: 0 });
           return;
@@ -73,7 +74,7 @@ export function runGit(arguments_: readonly string[], options: GitOptions): Prom
           resolve({ stdout, exitCode: error.code });
           return;
         }
-        reject(new GitCommandError("failed", subcommand));
+        reject(new GitCommandError("failed", subcommand, httpStatusOf(stderr)));
       },
     );
     if (options.input !== undefined) {
@@ -82,6 +83,18 @@ export function runGit(arguments_: readonly string[], options: GitOptions): Prom
       child.stdin?.end(options.input);
     }
   });
+}
+
+/**
+ * git's wording for an HTTP(S) answer. Most statuses print as "The requested URL returned error: NNN".
+ * During smart-HTTP discovery a 404 prints as "repository '...' not found" instead, so that wording is
+ * read as 404 as well. Other stderr text is not kept.
+ */
+function httpStatusOf(stderr: string | undefined): number | undefined {
+  const text = stderr ?? "";
+  const numeric = /The requested URL returned error: (\d{3})/u.exec(text);
+  if (numeric?.[1] !== undefined) return Number(numeric[1]);
+  return /^fatal: repository '[^']*' not found/mu.test(text) ? 404 : undefined;
 }
 
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;

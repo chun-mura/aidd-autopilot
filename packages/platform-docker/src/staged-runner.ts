@@ -147,10 +147,11 @@ export interface StagedRunnerOptions {
   now?: () => Date;
   stageTimeoutsMs?: Partial<Record<"seed" | "deps" | "publish", number>>;
   /**
-   * Tests only, never set from configuration. Publishes to an absolute path on the host (a local
-   * bare repository) instead of GitHub. The publish stage receives the path as a bind mount.
+   * Tests only, never set from configuration. `localPublishRemote` publishes to an absolute path on
+   * the host (a local bare repository) through a bind mount. `publishRemote` publishes to one exact
+   * URL, such as an HTTPS host the test allowlists, so the real proxy path is exercised.
    */
-  testing?: { localPublishRemote: string };
+  testing?: { localPublishRemote: string } | { publishRemote: string };
 }
 
 export interface StageLimits {
@@ -475,7 +476,14 @@ export class StagedDockerRunner implements RunnerLauncher {
 
   private publishSpec(context: RunContext, proxyUrl: string, publishDirectory: string, tip: string): StageSpec {
     const testing = this.options.testing;
-    const remote = testing === undefined ? `https://github.com/${context.repository}.git` : CONTAINER_TESTING_REMOTE;
+    const localRemote = testing !== undefined && "localPublishRemote" in testing ? testing.localPublishRemote : undefined;
+    const testRemote = testing !== undefined && "publishRemote" in testing ? testing.publishRemote : undefined;
+    const remote = testing === undefined
+      ? `https://github.com/${context.repository}.git`
+      : testRemote ?? CONTAINER_TESTING_REMOTE;
+    const testingArguments = testRemote !== undefined
+      ? ["--testing-remote", testRemote]
+      : localRemote !== undefined ? ["--testing-local-remote", CONTAINER_TESTING_REMOTE] : [];
     return {
       stage: "publish",
       network: context.names.network,
@@ -487,7 +495,7 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--branch", context.branch,
         "--expected-tip", tip,
         "--remote", remote,
-        ...(testing === undefined ? [] : ["--testing-local-remote", CONTAINER_TESTING_REMOTE]),
+        ...testingArguments,
       ],
       environment: {
         ...proxyEnvironment(proxyUrl),
@@ -496,7 +504,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       },
       mounts: [
         bindMount(publishDirectory, CONTAINER_PUBLISH, true),
-        ...(testing === undefined ? [] : [bindMount(testing.localPublishRemote, CONTAINER_TESTING_REMOTE, false)]),
+        ...(localRemote === undefined ? [] : [bindMount(localRemote, CONTAINER_TESTING_REMOTE, false)]),
       ],
       volumesFrom: [],
       tmpfs: [
@@ -520,7 +528,10 @@ export class StagedDockerRunner implements RunnerLauncher {
       context,
       this.publishSpec(context, proxy, publishDirectory, tip),
     ));
-    if (result.exitCode !== 0) throw new PermanentRunnerError(`Publish stage failed with exit ${result.exitCode}`);
+    if (result.exitCode !== 0) {
+      const outcome = result.outcome === "" ? "" : ` (${result.outcome})`;
+      throw new PermanentRunnerError(`Publish stage failed with exit ${result.exitCode}${outcome}`);
+    }
   }
 
   private async verifyQuarantine(context: RunContext, verifiedDirectory: string): Promise<RunResult> {
@@ -583,7 +594,10 @@ export class StagedDockerRunner implements RunnerLauncher {
    * Runs one stage container to completion. Its stderr tail is returned only for stages that
    * never receive a secret; the secret-bearing stages report exit codes and nothing else.
    */
-  private async runStage(context: RunContext, spec: StageSpec): Promise<{ exitCode: number; timedOut: boolean; stderrTail: string }> {
+  private async runStage(
+    context: RunContext,
+    spec: StageSpec,
+  ): Promise<{ exitCode: number; timedOut: boolean; stderrTail: string; outcome: string }> {
     const name = context.names.stageContainer(spec.stage);
     const memory = this.options.limits.memory;
     const argv = [
@@ -635,7 +649,9 @@ export class StagedDockerRunner implements RunnerLauncher {
     const limits = await this.captureAndRemove(name, spec.stage, exited.exitCode, timedOut);
     context.stages[spec.stage] = limits;
     const stderrTail = spec.stdin === undefined ? sanitizeTail(exited.stderr) : "";
-    return { exitCode: exited.exitCode, timedOut, stderrTail };
+    // Only the publish stage's stdout is read, and only its refusal code and HTTP status are kept.
+    const outcome = spec.stage === "publish" ? publishOutcome(exited.stdout) : "";
+    return { exitCode: exited.exitCode, timedOut, stderrTail, outcome };
   }
 
   /** Reads the effective HostConfig before removal. Config.Env is never read or stored. */
@@ -916,6 +932,25 @@ async function readIngestReport(quarantine: string): Promise<IngestReport | unde
   const reasons = Array.isArray(value.reasons) ? value.reasons.filter((reason): reason is string => typeof reason === "string") : [];
   const reason = reasons.length > 0 ? sanitizeReason(reasons[0]!) : undefined;
   return { verdict: value.verdict, ...(tip === undefined ? {} : { tip }), ...(reason === undefined ? {} : { reason }) };
+}
+
+/** `code=<refusal code> http_status=<n>` from the publish stage's one-line JSON, or "" when it has none. */
+function publishOutcome(stdout: string): string {
+  const line = stdout.trim().split("\n").at(-1) ?? "";
+  try {
+    const value = JSON.parse(line) as Record<string, unknown>;
+    const parts: string[] = [];
+    if (value.status === "refused" && typeof value.code === "string" && /^[a-z-]{1,40}$/.test(value.code)) {
+      parts.push(`code=${value.code}`);
+    }
+    const status = value.http_status;
+    if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) {
+      parts.push(`http_status=${status}`);
+    }
+    return parts.join(" ");
+  } catch {
+    return "";
+  }
 }
 
 /** The last line of a non-secret stage's stderr, trimmed to a safe length for an error message. */
