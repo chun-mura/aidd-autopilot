@@ -1,0 +1,1 @@
+{"result":{"schema_version":1,"run_id":"run-1","status":"succeeded","finished_at":"2026-08-01T00:00:00.000Z","artifacts":{"branch":"aidd/issue-1","pr_title":"Clear S","pr_body":"Validation: pass","total_cost":"1.25"}},"expected_issue_state":"succeeded","expected_run_state":"succeeded"}

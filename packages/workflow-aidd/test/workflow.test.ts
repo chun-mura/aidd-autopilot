@@ -1,0 +1,345 @@
+import { describe, expect, it } from "vitest";
+import {
+  aiddWorkflow,
+  type ModelExecution,
+  type ModelExecutor,
+  type WorkspaceVerifier,
+  type WorkflowRequest,
+} from "../src/index.js";
+
+class ScriptedExecutor implements ModelExecutor {
+  readonly phases: string[] = [];
+
+  constructor(private readonly responses: Record<string, ModelExecution>) {}
+
+  async execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number }): Promise<ModelExecution> {
+    this.phases.push(input.phase);
+    const response = this.responses[input.phase];
+    if (response === undefined) throw new Error(`Unexpected phase: ${input.phase}`);
+    return response;
+  }
+}
+
+describe("aiddWorkflow", () => {
+  it("stops at needs_info without entering implementation", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: true, questions: ["確認事項"], size: "S", summary: "x" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.status).toBe("needs_info");
+    expect(result.artifacts.questions).toBe('["確認事項"]');
+    expect(executor.phases).toEqual(["triage"]);
+  });
+
+  it("skips design for S and returns branch and PR metadata after review", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({
+        findings: [{ finding_id: "r1", status: "fixed", evidence: ["npm test"], rationale: "修正済み" }],
+        pr: { title: "変更する (#7)", body: "PR本文" },
+      }),
+    });
+    const events: unknown[] = [];
+    const workspace = new ScriptedWorkspace();
+
+    const result = await aiddWorkflow(request(executor, workspace), async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({
+      status: "succeeded",
+      artifacts: {
+        branch: "aidd/issue-7",
+        pr_title: "変更する (#7)",
+        pr_body: "PR本文",
+      },
+    });
+    expect(executor.phases).toEqual(["triage", "implement", "verify-1", "review"]);
+    expect(workspace.published).toEqual([{ cwd: "/work/repository", branch: "aidd/issue-7", repository: "owner/repository" }]);
+    expect(events).toHaveLength(8);
+  });
+
+  it("produces a comparable prediction without requiring a pushed branch in shadow mode", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }, 0.1),
+      implement: json({ summary: "実装しました" }, 0.4),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }, 0.2),
+      review: json({ findings: [], pr: { title: "変更する (#7)", body: "PR本文" } }, 0.3),
+    });
+    const workspace = new ScriptedWorkspace({ remoteBranchPushed: false });
+    const shadowRequest = {
+      ...request(executor, workspace),
+      shadow: true,
+    };
+
+    const result = await aiddWorkflow(shadowRequest, async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "succeeded",
+      artifacts: { total_cost: "1", validation_summary: "tests passed", pr_body: "PR本文" },
+    });
+    expect(workspace.published).toEqual([]);
+  });
+
+  it("stops before the next phase when cumulative model cost exceeds the task budget", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }, 0.6),
+    });
+    const events: Array<{ type: string }> = [];
+    const budgetRequest = { ...request(executor), limits: { max_usd: 0.5, max_wall_clock_seconds: 60, max_attempts: 1 } };
+
+    const result = await aiddWorkflow(budgetRequest, async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "budget_exceeded", total_cost: "0.6" } });
+    expect(executor.phases).toEqual(["triage"]);
+    expect(events.map(({ type }) => type)).toContain("budget_exceeded");
+  });
+
+  it("limits design reviews to three and fix sessions to two", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      "design-generate": json({ doc_path: "docs/design/change.md" }),
+      "design-review-1": json({ critical: true, findings: ["first"] }),
+      "design-fix-1": json({ fixed: true }),
+      "design-review-2": json({ critical: true, findings: ["second"] }),
+      "design-fix-2": json({ fixed: true }),
+      "design-review-3": json({ critical: true, findings: ["third"] }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.status).toBe("blocked");
+    expect(result.artifacts.failure_code).toBe("design_rejected");
+    expect(executor.phases).toEqual([
+      "triage", "design-generate", "design-review-1", "design-fix-1",
+      "design-review-2", "design-fix-2", "design-review-3",
+    ]);
+  });
+
+  it("limits verification to three attempts", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "fail", details: "first", checks: ["npm test"] }),
+      "verify-2": json({ status: "fail", details: "second", checks: ["npm test"] }),
+      "verify-3": json({ status: "fail", details: "third", checks: ["npm test"] }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.status).toBe("blocked");
+    expect(result.artifacts.failure_code).toBe("verification_failed");
+    expect(executor.phases).toEqual(["triage", "implement", "verify-1", "verify-2", "verify-3"]);
+  });
+
+  it("blocks a review artifact that repeats a finding disposition", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({
+        findings: [
+          { finding_id: "r1", status: "fixed", evidence: ["npm test"] },
+          { finding_id: "r1", status: "rejected", rationale: "duplicate" },
+        ],
+        pr: { title: "変更する (#7)", body: "PR本文" },
+      }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_review_artifact" } });
+  });
+
+  it("blocks ambiguous triage with no actionable question", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: true, questions: [], size: "S", summary: "x" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
+  });
+
+  it("blocks ambiguous triage with a whitespace-only question", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: true, questions: ["   "], size: "S", summary: "x" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
+  });
+
+  it("blocks a passing verification artifact with no executed check", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: [] }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_verify_1_artifact" } });
+  });
+
+  it("blocks a passing verification artifact with a whitespace-only check", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["   "] }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_verify_1_artifact" } });
+  });
+
+  it("does not enter design review when the workspace cannot verify the generated design document", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      "design-generate": json({ doc_path: "docs/design/change.md" }),
+    });
+    const workspace = new ScriptedWorkspace({ designDocumentVerified: false });
+
+    const result = await aiddWorkflow(request(executor, workspace), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "design_document_unverified" } });
+    expect(executor.phases).toEqual(["triage", "design-generate"]);
+  });
+
+  it("does not succeed unless the requested branch is clean and pushed", async () => {
+    const executor = successfulSExecutor();
+    const workspace = new ScriptedWorkspace({ clean: false, remoteBranchPushed: false });
+
+    const result = await aiddWorkflow(request(executor, workspace), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "workspace_not_ready" } });
+  });
+
+  it("returns a retryable external result when the explicit branch push fails", async () => {
+    const workspace = new ScriptedWorkspace({ publishError: new Error("GitHub unavailable") });
+
+    const result = await aiddWorkflow(request(successfulSExecutor(), workspace), async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      artifacts: {
+        failure_code: "branch_push_failed",
+        failure_kind: "retryable_external",
+        total_cost: "0",
+      },
+    });
+  });
+
+  it("returns a retryable external result when post-push remote verification is unavailable", async () => {
+    const workspace = new ScriptedWorkspace({ postPublishInspectError: new Error("GitHub unavailable") });
+
+    const result = await aiddWorkflow(request(successfulSExecutor(), workspace), async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      artifacts: { failure_code: "workspace_inspection_failed", failure_kind: "retryable_external", total_cost: "0" },
+    });
+  });
+
+  it("uses the model-neutral failure kind from an alternative executor", async () => {
+    const executor: ModelExecutor = {
+      async execute() {
+        return { kind: "failure", failure: { kind: "authentication", message: "expired" } };
+      },
+    };
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "model_authentication_failed" } });
+  });
+
+  it("returns the shared retryable result contract for model rate limits", async () => {
+    const executor: ModelExecutor = {
+      async execute() { return { kind: "failure", failure: { kind: "rate_limit", message: "slow down" }, costUsd: 0 }; },
+    };
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({
+      status: "failed",
+      artifacts: { failure_code: "model_rate_limit_failed", failure_kind: "retryable_model" },
+    });
+  });
+
+  it("does not enter design review for an unsafe design document path", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      "design-generate": json({ doc_path: "../outside.md" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_design_document_path" } });
+    expect(executor.phases).toEqual(["triage", "design-generate"]);
+  });
+});
+
+class ScriptedWorkspace implements WorkspaceVerifier {
+  readonly published: Array<{ cwd: string; branch: string; repository: string }> = [];
+  constructor(private readonly state: { branch?: string; clean?: boolean; remoteBranchPushed?: boolean; designDocumentVerified?: boolean; publishError?: Error; postPublishInspectError?: Error } = {}) {}
+
+  async inspect(input: { cwd: string; branch: string }) {
+    if (this.state.postPublishInspectError !== undefined && this.published.length > 0) throw this.state.postPublishInspectError;
+    return {
+      branch: this.state.branch ?? input.branch,
+      clean: this.state.clean ?? true,
+      remoteBranchPushed: this.state.remoteBranchPushed ?? true,
+    };
+  }
+
+  async inspectLocal(input: { cwd: string; branch: string }) {
+    return {
+      branch: this.state.branch ?? input.branch,
+      clean: this.state.clean ?? true,
+    };
+  }
+
+  async verifyDesignDocument(): Promise<boolean> {
+    return this.state.designDocumentVerified ?? true;
+  }
+
+  async publishBranch(input: { cwd: string; branch: string; repository: string }): Promise<void> {
+    if (this.state.publishError !== undefined) throw this.state.publishError;
+    this.published.push(input);
+  }
+}
+
+function request(executor: ModelExecutor, workspace: WorkspaceVerifier = new ScriptedWorkspace()): WorkflowRequest {
+  return {
+    schema_version: 1,
+    run_id: "run-1",
+    task: { provider: "github", repository: "owner/repository", issue_number: 7 },
+    issue_context: { title: "Task", body: "Body", comments: [] },
+    workflow: { id: "aidd", version: "1" },
+    limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
+    workspace: { branch: "aidd/issue-7", working_dir: "/work/repository" },
+    executor,
+    workspaceVerifier: workspace,
+    now: () => new Date("2026-08-01T00:00:00.000Z"),
+  };
+}
+
+function successfulSExecutor(): ScriptedExecutor {
+  return new ScriptedExecutor({
+    triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+    implement: json({ summary: "実装しました" }),
+    "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+    review: json({
+      findings: [{ finding_id: "r1", status: "fixed", evidence: ["npm test"] }],
+      pr: { title: "変更する (#7)", body: "PR本文" },
+    }),
+  });
+}
+
+function json(value: unknown, costUsd = 0): ModelExecution {
+  return { kind: "success", output: JSON.stringify(value), costUsd };
+}

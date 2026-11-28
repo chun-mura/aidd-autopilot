@@ -1,0 +1,92 @@
+import type { FromSchema } from "json-schema-to-ts";
+
+const nonEmptyString = { type: "string", minLength: 1 } as const;
+
+export const runRequestSchema = {
+  $id: "https://aidd.dev/autopilot/run-request-1.json",
+  type: "object",
+  additionalProperties: false,
+  required: ["schema_version", "run_id", "task", "issue_context", "workflow", "limits", "workspace"],
+  properties: {
+    schema_version: { const: 1 },
+    run_id: nonEmptyString,
+    task: {
+      type: "object", additionalProperties: false,
+      required: ["provider", "repository", "issue_number"],
+      properties: {
+        provider: nonEmptyString, repository: nonEmptyString,
+        issue_number: { type: "integer", minimum: 1 }, display_name: nonEmptyString,
+      },
+    },
+    issue_context: {
+      type: "object", additionalProperties: false,
+      required: ["title", "body", "comments"],
+      properties: {
+        title: { type: "string" }, body: { type: "string" },
+        comments: {
+          type: "array",
+          items: {
+            type: "object", additionalProperties: false,
+            required: ["author", "body"],
+            properties: { author: nonEmptyString, body: { type: "string" } },
+          },
+        },
+      },
+    },
+    workflow: {
+      type: "object", additionalProperties: false,
+      required: ["id", "version"],
+      properties: { id: nonEmptyString, version: nonEmptyString },
+    },
+    limits: {
+      type: "object", additionalProperties: false,
+      required: ["max_usd", "max_wall_clock_seconds", "max_attempts"],
+      properties: {
+        max_usd: { type: "number", minimum: 0 },
+        max_wall_clock_seconds: { type: "integer", minimum: 1 },
+        max_attempts: { type: "integer", minimum: 1 },
+      },
+    },
+    workspace: {
+      type: "object", additionalProperties: false,
+      required: ["branch", "artifact_dir"],
+      properties: { working_dir: nonEmptyString, branch: nonEmptyString, artifact_dir: nonEmptyString },
+    },
+  },
+} as const;
+
+export const runResultSchema = {
+  $id: "https://aidd.dev/autopilot/run-result-1.json",
+  type: "object", additionalProperties: false,
+  required: ["schema_version", "run_id", "status", "finished_at", "artifacts"],
+  properties: {
+    schema_version: { const: 1 }, run_id: nonEmptyString,
+    status: { enum: ["succeeded", "needs_info", "blocked", "failed"] },
+    finished_at: { type: "string", format: "date-time" },
+    artifacts: { type: "object", additionalProperties: { type: "string" } },
+    manifest: {
+      type: "object", additionalProperties: false,
+      required: ["file", "sha256"],
+      properties: {
+        file: { type: "string", pattern: "^manifest\\.[0-9a-f]{64}\\.json$" },
+        sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+      },
+    },
+  },
+} as const;
+
+export const runEventSchema = {
+  $id: "https://aidd.dev/autopilot/run-event-1.json",
+  type: "object", additionalProperties: false,
+  required: ["schema_version", "run_id", "type", "occurred_at"],
+  properties: {
+    schema_version: { const: 1 }, run_id: nonEmptyString,
+    type: { enum: ["phase_started", "phase_completed", "retry", "budget_exceeded", "external_failure"] },
+    occurred_at: { type: "string", format: "date-time" },
+    phase: nonEmptyString, details: { type: "object", additionalProperties: true },
+  },
+} as const;
+
+export type RunRequest = FromSchema<typeof runRequestSchema>;
+export type RunResult = FromSchema<typeof runResultSchema>;
+export type RunEvent = FromSchema<typeof runEventSchema>;

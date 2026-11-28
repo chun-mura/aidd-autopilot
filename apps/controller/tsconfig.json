@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "outDir": "dist",
+    "baseUrl": "../..",
+    "paths": {
+      "@aidd-autopilot/adapter-github": ["packages/adapter-github/src/github-issue-source.ts"],
+      "@aidd-autopilot/contracts": ["packages/contracts/src/index.ts"],
+      "@aidd-autopilot/core": ["packages/core/src/index.ts"],
+      "@aidd-autopilot/platform-docker": ["packages/platform-docker/src/docker-launcher.ts"],
+      "@aidd-autopilot/platform-docker/egress-proxy": ["packages/platform-docker/src/egress-proxy.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

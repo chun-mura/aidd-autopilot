@@ -1,0 +1,19 @@
+{
+  "name": "@aidd-autopilot/runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "bin": {
+    "aidd-autopilot-runner": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "../../node_modules/esbuild/bin/esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.js"
+  },
+  "dependencies": {
+    "@aidd-autopilot/contracts": "0.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.21.5"
+  }
+}
