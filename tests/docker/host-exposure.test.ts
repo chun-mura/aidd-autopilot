@@ -233,8 +233,8 @@ describe.skipIf(!DOCKER_ENABLED)("host exposure and credential handling (AC-PRIV
       artifactRoot: join(root, "artifacts"),
       egress: { deps: ["registry.npmjs.org"], agent: ["api.anthropic.com"], publish: ["github.com"] },
       limits: {
-        cpus: 1, memory: "1g", pidsLimit: 256, workspaceSize: "256m", tmpSize: "64m", outputSize: "64m",
-        maxArtifactBytes: 16 * 1024 * 1024, maxArtifactFiles: 100, ingestTimeoutSeconds: 60,
+        cpus: 1, memory: "1g", pidsLimit: 256, workspaceSize: "256m", tmpSize: "64m", outputSize: "768m",
+        maxArtifactBytes: 16 * 1024 * 1024, maxBundleBytes: 512 * 1024 * 1024, maxArtifactFiles: 100, ingestTimeoutSeconds: 60,
       },
       modelToken: MODEL_SECRET,
       modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",

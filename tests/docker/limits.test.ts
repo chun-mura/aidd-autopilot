@@ -1,6 +1,7 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { RUN_ID_LABEL } from "../../packages/platform-docker/src/run-resources.js";
 import {
+  createRunNetwork,
   dockerOk,
   docker,
   DOCKER_ENABLED,
@@ -20,6 +21,11 @@ describe.skipIf(!DOCKER_ENABLED)("resource limits on real Docker (AC-PRIV-003)",
   const runId = testRunId("limits");
   const measurements: Record<string, number | string> = {};
 
+  // Probes attach to the run's internal network, as a stage does. Without it Docker refuses to start them.
+  beforeAll(async () => {
+    await createRunNetwork(runId);
+  });
+
   afterAll(async () => {
     await expectNothingLeft(runId);
     // Measured values are printed so the verification document can quote them.
@@ -31,7 +37,7 @@ describe.skipIf(!DOCKER_ENABLED)("resource limits on real Docker (AC-PRIV-003)",
       "dd if=/dev/zero of=/w/fill bs=1M count=32 2>/tmp/dd.err; echo exit=$?",
       "cat /tmp/dd.err",
       "stat -c %s /w/fill",
-    ].join("\n"), { extra: ["--tmpfs", "/w:rw,size=8m,mode=0755"] });
+    ].join("\n"), { extra: ["--tmpfs", "/w:rw,size=8m,mode=1777"] });
     expect(result.stdout).toMatch(/exit=1/);
     expect(result.stdout).toMatch(/No space left on device/);
     const written = Number(result.stdout.trim().split("\n").pop());
@@ -64,7 +70,8 @@ describe.skipIf(!DOCKER_ENABLED)("resource limits on real Docker (AC-PRIV-003)",
       "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--tmpfs", "/tmp:rw,size=8m,mode=1777",
       "--entrypoint", "sh", RUNNER_IMAGE,
-      "-c", "i=0; while [ $i -lt 200 ]; do sleep 30 & i=$((i+1)); done 2>/tmp/forks.err; wait; echo forked=$i; cat /tmp/forks.err",
+      // stderr stays on the container's stderr, where the refused fork is reported.
+      "-c", "i=0; while [ $i -lt 200 ]; do sleep 30 & i=$((i+1)); done; echo forked=$i",
     ]);
     expect(run.stdout + run.stderr).toMatch(/Cannot fork|Resource temporarily unavailable|fork: retry/);
     await dockerOk(["rm", "-f", name]);
@@ -75,7 +82,8 @@ describe.skipIf(!DOCKER_ENABLED)("resource limits on real Docker (AC-PRIV-003)",
   it("rejects a write to the root filesystem with EROFS", async () => {
     const result = await probe(runId, "echo x > /etc/aidd-w5-probe; echo exit=$?");
     expect(result.stdout + result.stderr).toMatch(/Read-only file system/);
-    expect(result.stdout).toMatch(/exit=1/);
+    // dash reports a failed redirection as exit 2, so any non-zero status is the denial.
+    expect(result.stdout).toMatch(/exit=[1-9]\d*/);
   });
 
   it("does not let the agent change cgroup limits from inside", async () => {

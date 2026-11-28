@@ -11,6 +11,7 @@ import {
 import {
   DOCKER_ENABLED,
   docker,
+  dockerOk,
   expectNothingLeft,
   RUNNER_IMAGE,
   testRunId,
@@ -46,7 +47,11 @@ describe.skipIf(!DOCKER_ENABLED)("ingest inside its own container (AC-PRIV-004)"
     await chmod(produced.outputDirectory, 0o777);
   }
 
-  async function ingest(produced: ProducedRun, extra: string[] = []): Promise<IngestRun> {
+  async function ingest(
+    produced: ProducedRun,
+    extra: string[] = [],
+    inputArguments: string[] = ["--mount", `type=bind,source=${produced.inputDirectory},target=/run/aidd-output,readonly`],
+  ): Promise<IngestRun> {
     await makeReadable(produced);
     const result = await docker([
       "run", "--rm",
@@ -55,7 +60,7 @@ describe.skipIf(!DOCKER_ENABLED)("ingest inside its own container (AC-PRIV-004)"
       "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--user", "10000:10000",
       "--tmpfs", "/scratch:rw,size=64m,mode=0700,uid=10000,gid=10000",
-      "--mount", `type=bind,source=${produced.inputDirectory},target=/run/aidd-output,readonly`,
+      ...inputArguments,
       "--mount", `type=bind,source=${produced.outputDirectory},target=/quarantine`,
       "--entrypoint", "node", RUNNER_IMAGE,
       "/opt/aidd-autopilot/ingest.js",
@@ -113,15 +118,32 @@ describe.skipIf(!DOCKER_ENABLED)("ingest inside its own container (AC-PRIV-004)"
 
   it("rejects a character device in the output", async () => {
     const produced = await produceRun({ roots: ROOTS });
-    // Created inside a container with MKNOD, because the host user cannot create devices.
+    // A device node cannot be made on the host bind mount (the file share refuses it). The output is copied
+    // into a tmpfs volume, held by an idle container and shared through --volumes-from as the staged runner
+    // does, because separate --mount attachments of a tmpfs volume do not share one tmpfs.
+    const label = `dev.aidd-autopilot.run-id=${RUN_ID}`;
+    const volume = `${RUN_ID}-device-output`;
+    const holder = `${RUN_ID}-device-holder`;
+    await dockerOk([
+      "volume", "create", "--label", label, "--driver", "local",
+      "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=size=16m,uid=10000,gid=10000,mode=0700",
+      volume,
+    ]);
+    await dockerOk([
+      "run", "-d", "--name", holder, "--label", label, "--network", "none", "--user", "10000:10000",
+      "--mount", `type=volume,source=${volume},target=/run/aidd-output`,
+      "--entrypoint", "sleep", RUNNER_IMAGE, "infinity",
+    ]);
     const made = await docker([
-      "run", "--rm", "--label", `dev.aidd-autopilot.run-id=${RUN_ID}`, "--network", "none",
-      "--cap-add", "MKNOD", "--user", "0:0",
-      "--mount", `type=bind,source=${produced.inputDirectory},target=/out`,
-      "--entrypoint", "mknod", RUNNER_IMAGE, "/out/dev-null-like", "c", "1", "3",
+      "run", "--rm", "--label", label, "--network", "none", "--cap-add", "MKNOD", "--user", "0:0",
+      "--volumes-from", holder,
+      "--mount", `type=bind,source=${produced.inputDirectory},target=/src,readonly`,
+      "--entrypoint", "sh", RUNNER_IMAGE,
+      "-c", "cp -a /src/. /run/aidd-output/ && mknod /run/aidd-output/dev-null-like c 1 3 && chown -R 10000:10000 /run/aidd-output",
     ]);
     expect(made.exitCode, made.stderr).toBe(0);
-    expectRejected(await ingest(produced), "special-file:dev-null-like");
+    const run = await ingest(produced, [], ["--volumes-from", `${holder}:ro`]);
+    expectRejected(run, "special-file:dev-null-like");
   });
 
   it("rejects more files than the file-count limit (5000 tiny files)", async () => {
@@ -131,10 +153,16 @@ describe.skipIf(!DOCKER_ENABLED)("ingest inside its own container (AC-PRIV-004)"
     expectRejected(await ingest(produced), "too-many-files");
   }, 300_000);
 
-  it("rejects a file over the per-file size limit", async () => {
+  it("rejects a bundle over the bundle size limit", async () => {
+    // The bundle has its own cap (--max-bundle-bytes), so the per-file limit does not apply to it.
     const produced = await produceRun({ roots: ROOTS });
     const size = (await stat(produced.bundlePath)).size;
-    expectRejected(await ingest(produced, ["--max-file-bytes", String(Math.floor(size / 2))]), "too-large:branch.bundle");
+    expectRejected(await ingest(produced, ["--max-bundle-bytes", String(Math.floor(size / 2))]), "too-large:branch.bundle");
+  });
+
+  it("rejects a non-bundle file over the per-file size limit", async () => {
+    const produced = await produceRun({ roots: ROOTS });
+    expectRejected(await ingest(produced, ["--max-file-bytes", "32"]), "too-large:result.json");
   });
 
   it("rejects a small bundle that expands past the total limit, with a bounded run", async () => {

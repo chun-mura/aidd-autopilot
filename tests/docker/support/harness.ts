@@ -86,7 +86,8 @@ export async function createRunVolume(runId: string, volume: string, sizeMiB: nu
     "--driver", "local",
     "--opt", "type=tmpfs",
     "--opt", "device=tmpfs",
-    "--opt", `o=size=${sizeMiB}m,mode=0755`,
+    // Owned by the workflow uid, as the staged runner creates the workspace volume.
+    "--opt", `o=size=${sizeMiB}m,uid=10001,gid=10001,mode=0755`,
     name,
   ]);
   return name;
