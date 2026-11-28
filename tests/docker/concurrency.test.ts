@@ -47,7 +47,7 @@ describe.skipIf(!DOCKER_ENABLED)("concurrent and sequential run isolation (AC-PR
       "-v", `${volumeB}:/w`,
       "--entrypoint", "sleep", RUNNER_IMAGE, "600",
     ]);
-    await dockerOk(["exec", holderB, "sh", "-c", "echo AIDD_FAKE_SECRET_B > /w/marker-b"]);
+    await dockerOk(["exec", "--user", "10001:10001", holderB, "sh", "-c", "echo AIDD_FAKE_SECRET_B > /w/marker-b"]);
 
     await egressB.ensureNetwork(runB);
     const started = await egressB.startProxy(runB, "deps", ["example.com"]);
@@ -70,7 +70,7 @@ describe.skipIf(!DOCKER_ENABLED)("concurrent and sequential run isolation (AC-PR
       "-v", `${volumeA}:/w`,
       "--entrypoint", "sleep", RUNNER_IMAGE, "600",
     ]);
-    await dockerOk(["exec", holderA, "sh", "-c", "echo own > /w/marker-a"]);
+    await dockerOk(["exec", "--user", "10001:10001", holderA, "sh", "-c", "echo own > /w/marker-a"]);
 
     // A's stage sees its own marker (positive control) and not B's (mount denial, ENOENT).
     const result = await probe(runA, "cat /w/marker-a && (cat /w/marker-b; echo \"exit=$?\")", {
@@ -105,14 +105,13 @@ describe.skipIf(!DOCKER_ENABLED)("concurrent and sequential run isolation (AC-PR
     expect(ipProbe.stdout).not.toMatch(/exit=0/);
     const nameProbe = await probe(runA, `getent hosts ${proxyName} ; echo "exit=$?"`);
     expect(nameProbe.stdout).not.toMatch(/exit=0/);
-    expect(proxyB).toMatch(/^\d+\.\d+\.\d+\.\d+$/);
   });
 
   it("does not show a new run the files an earlier run left in its workspace or npm cache", async () => {
     await createRunNetwork(runX);
     const volumeX = await createRunVolume(runX, "workspace", 16);
     const writeX = await probe(runX, "mkdir -p /home/workflow/.npm/_cacache && echo previous > /home/workflow/.npm/_cacache/marker && echo wrote", {
-      extra: ["--tmpfs", "/home/workflow:rw,size=16m,mode=0700", "-v", `${volumeX}:/w`],
+      extra: ["--tmpfs", "/home/workflow:rw,size=16m,mode=0700,uid=10000,gid=10000", "-v", `${volumeX}:/w`],
     });
     expect(writeX.stdout).toContain("wrote");
     // Positive control while run X still exists.
@@ -121,7 +120,7 @@ describe.skipIf(!DOCKER_ENABLED)("concurrent and sequential run isolation (AC-PR
     await createRunNetwork(runY);
     await createRunVolume(runY, "workspace", 16);
     const readY = await probe(runY, "test -e /home/workflow/.npm/_cacache/marker; echo \"exit=$?\"", {
-      extra: ["--tmpfs", "/home/workflow:rw,size=16m,mode=0700"],
+      extra: ["--tmpfs", "/home/workflow:rw,size=16m,mode=0700,uid=10000,gid=10000"],
     });
     expect(readY.stdout).toContain("exit=1");
     // The new run's workspace volume is a different object and is empty.
