@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { loadConfig, type ControllerConfig } from "../src/config.js";
-import { controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
+import { readPreparedBase } from "@aidd-autopilot/platform-docker";
+import { controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -773,32 +774,27 @@ describe("filesystem and repository boundaries", () => {
     await expect(verifyWorkspaceRepository(repository, "other/repo")).resolves.toBeUndefined();
   });
 
-  it("creates and removes a self-contained checkout for each run", async () => {
+  it("prepares a fixed base bundle of the default branch without writing into the source tree", async () => {
+    const remote = await mkdtemp(join(tmpdir(), "aidd-controller-remote-"));
     const repository = await mkdtemp(join(tmpdir(), "aidd-controller-source-"));
     const worktreeRoot = await mkdtemp(join(tmpdir(), "aidd-controller-worktrees-"));
-    temporaryDirectories.push(repository, worktreeRoot);
+    temporaryDirectories.push(remote, repository, worktreeRoot);
+    await run("git", ["init", "-b", "main", remote]);
+    await run("git", ["-C", remote, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "base"]);
+    const baseSha = (await execText("git", ["-C", remote, "rev-parse", "HEAD"])).trim();
     await run("git", ["init", "-b", "main", repository]);
-    await run("git", ["-C", repository, "config", "user.email", "test@example.test"]);
-    await run("git", ["-C", repository, "config", "user.name", "Test"]);
-    await writeFile(join(repository, "README.md"), "base\n");
-    await run("git", ["-C", repository, "add", "README.md"]);
-    await run("git", ["-C", repository, "commit", "-m", "base"]);
-    await run("git", ["-C", repository, "remote", "add", "origin", "git@github.com:owner/repo.git"]);
-    await run("git", ["-C", repository, "update-ref", "refs/remotes/origin/main", "HEAD"]);
-    await run("git", ["-C", repository, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
-    const manager = new GitWorkspaceManager({ "owner/repo": repository }, worktreeRoot);
+    const sourceBefore = await execText("git", ["-C", repository, "status", "--porcelain", "--ignored"]);
+    const target = join(worktreeRoot, "run-1");
 
-    const first = await manager.prepare({ repository: "owner/repo", runId: "run-1", branch: "aidd/owner-repo-1-run-1" });
-    const second = await manager.prepare({ repository: "owner/repo", runId: "run-2", branch: "aidd/owner-repo-1-run-2" });
+    const prepared = await prepareBaseBundle({ repositoryDirectory: repository, remote, repository: "owner/repo", target });
 
-    expect(first).not.toBe(second);
-    await expect(stat(join(first, "README.md"))).resolves.toBeDefined();
-    expect((await stat(join(first, ".git"))).isDirectory()).toBe(true);
-    await manager.cleanup("run-1");
-    await expect(stat(first)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(stat(second)).resolves.toBeDefined();
-    const retried = await manager.prepare({ repository: "owner/repo", runId: "run-1", branch: "aidd/owner-repo-1-run-1" });
-    await expect(stat(join(retried, "README.md"))).resolves.toBeDefined();
+    expect(prepared).toEqual({ directory: target, baseSha });
+    const record = JSON.parse(await readFile(join(target, "base.json"), "utf8")) as Record<string, unknown>;
+    expect(record).toMatchObject({ schema_version: 1, repository: "owner/repo", base_sha: baseSha });
+    await expect(readPreparedBase(target, "owner/repo")).resolves.toMatchObject({ base_sha: baseSha });
+    expect((await stat(join(target, "input", "base.bundle"))).mode & 0o777).toBe(0o400);
+    expect(await execText("git", ["-C", repository, "status", "--porcelain", "--ignored"])).toBe(sourceBefore);
+    await expect(stat(join(target, "base.git"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 
@@ -809,6 +805,10 @@ async function until(condition: () => boolean): Promise<void> {
 
 function run(command: string, arguments_: string[]): Promise<void> {
   return new Promise((resolve, reject) => execFile(command, arguments_, (error) => error === null ? resolve() : reject(error)));
+}
+
+function execText(command: string, arguments_: string[]): Promise<string> {
+  return new Promise((resolve, reject) => execFile(command, arguments_, (error, stdout) => error === null ? resolve(stdout) : reject(error)));
 }
 
 class RecordingIssueSource implements IssueSource {
