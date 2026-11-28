@@ -22,6 +22,7 @@ import {
   removeDirectory,
   scratchDirectory,
   stageContainers,
+  expectOwnerOnlyTree,
   type DrillRepository,
 } from "./support/ops.js";
 
@@ -47,7 +48,7 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
     artifactRoot = join(dataDirectory, "artifacts");
     stateDirectory = join(dataDirectory, "production", "runs");
     await ensureControllerDataDirectory(dataDirectory);
-    await mkdir(artifactRoot, { recursive: true });
+    await mkdir(artifactRoot, { recursive: true, mode: 0o700 });
   }, 900_000);
 
   afterAll(async () => {
@@ -148,6 +149,9 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
     }), resumeErrors.join("")).toBe(0);
     expect(await readEmergencyStop(dataDirectory)).toBeUndefined();
     expect(await countLabeled(runId)).toEqual(ZERO);
+
+    // Audit the real run's data directory: owner-only modes, and no fake secret written to disk.
+    expect(await expectOwnerOnlyTree(dataDirectory, ["controller-token", "runner-token", "model-token"])).toBeGreaterThan(3);
   }, 900_000);
 });
 

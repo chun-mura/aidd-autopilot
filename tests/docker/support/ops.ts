@@ -144,3 +144,36 @@ export async function stageContainers(runId: string, stage: string): Promise<str
 export async function removeDirectory(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
+
+/**
+ * Audit of a real run's data directory: every directory is owner-only (0700), every file is owner-only
+ * (0600, or 0400 for the committed result and manifest), and no fake secret appears in any file.
+ */
+export async function expectOwnerOnlyTree(root: string, secrets: string[]): Promise<number> {
+  const { lstat, readFile, readdir, stat } = await import("node:fs/promises");
+  const { expect } = await import("vitest");
+  const { join } = await import("node:path");
+  let checked = 0;
+  const visit = async (directory: string): Promise<void> => {
+    for (const name of await readdir(directory)) {
+      const path = join(directory, name);
+      const metadata = await lstat(path);
+      const mode = metadata.mode & 0o777;
+      if (metadata.isDirectory()) {
+        expect(mode, path).toBe(0o700);
+        checked += 1;
+        await visit(path);
+      } else if (metadata.isFile()) {
+        expect([0o600, 0o400], path).toContain(mode);
+        checked += 1;
+        const text = await readFile(path, "utf8").catch(() => "");
+        for (const secret of secrets) expect(text, path).not.toContain(secret);
+      } else {
+        throw new Error(`unexpected non-regular entry in the data directory: ${path}`);
+      }
+    }
+  };
+  expect((await stat(root)).isDirectory()).toBe(true);
+  await visit(root);
+  return checked;
+}
