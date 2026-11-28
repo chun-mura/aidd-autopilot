@@ -100,6 +100,11 @@ describe.skipIf(!enabled)("staged run on real Docker", () => {
     // Docker reports capabilities in its CAP_ form, so the names are compared after normalizing.
     const agentHostConfig = limits.stages.agent?.host_config ?? {};
     expect(agentHostConfig.ReadonlyRootfs).toBe(true);
+    expect(agentHostConfig.Memory).toBe(1024 * 1024 * 1024);
+    expect(agentHostConfig.PidsLimit).toBe(256);
+    // limits.json records HostConfig only; no stage record carries an Env key.
+    for (const stage of Object.values(limits.stages)) expect(stage.host_config).not.toHaveProperty("Env");
+    expect(JSON.stringify(limits)).not.toMatch(/"Env"/);
     expect(((agentHostConfig.CapAdd ?? []) as string[]).map((name) => name.replace(/^CAP_/, "")).sort()).toEqual(["SETGID", "SETUID"]);
     expect(JSON.stringify(limits)).not.toContain(MODEL_SECRET);
 
