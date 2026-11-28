@@ -44,7 +44,7 @@ describe("emergency stop marker", () => {
     const first = await writeEmergencyStop(directory, "suspected token leak", new Date("2026-11-28T01:00:00.000Z"));
     const second = await writeEmergencyStop(directory, "different reason", new Date("2026-11-28T02:00:00.000Z"));
 
-    expect(first).toEqual({ reason: "suspected token leak", stopped_at: "2026-11-28T01:00:00.000Z" });
+    expect(first).toEqual({ id: expect.any(String), reason: "suspected token leak", stopped_at: "2026-11-28T01:00:00.000Z" });
     expect(second).toEqual(first);
     expect(await readEmergencyStop(directory)).toEqual(first);
     expect((await stat(join(directory, "emergency-stop.json"))).mode & 0o777).toBe(0o600);
@@ -139,6 +139,23 @@ describe("resumeController", () => {
       countLabeledResources: async () => 2,
     })).rejects.toThrow("2 labeled run resource");
     expect(await readEmergencyStop(directory)).toBeDefined();
+  });
+
+  it("does not delete a marker that a new stop wrote while resume was checking", async () => {
+    const directory = await dataDirectory();
+    await writeEmergencyStop(directory, "first", new Date("2026-11-28T01:00:00.000Z"));
+
+    await expect(resumeController({
+      dataDirectory: directory,
+      records: [record("done")],
+      countLabeledResources: async () => {
+        // The stop that resume validated is replaced by a new one before resume removes it.
+        await clearEmergencyStop(directory);
+        await writeEmergencyStop(directory, "second", new Date("2026-11-28T02:00:00.000Z"));
+        return 0;
+      },
+    })).rejects.toThrow("changed during resume");
+    expect(await readEmergencyStop(directory)).toMatchObject({ reason: "second" });
   });
 
   it("does nothing when no stop is active", async () => {

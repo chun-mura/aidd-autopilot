@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
@@ -66,11 +66,20 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
     }));
   }
   const calls: string[] = [];
+  // Like the real controller, stopping a run leaves it terminal and cleaned on disk.
+  const finish = async (runId: string) => {
+    const path = join(stateDirectory, `${runId}.json`);
+    const record = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+    await writeFile(path, JSON.stringify({ ...record, state: "blocked", runner_cleanup_completed: true }));
+  };
   const controller = {
     reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
     retry: async (runId: string) => { calls.push(`retry:${runId}`); },
     tick: async () => { calls.push("tick"); },
-    stopRun: async (runId: string, reason: string) => { calls.push(`stop:${runId}:${reason}`); },
+    stopRun: async (runId: string, reason: string) => {
+      calls.push(`stop:${runId}:${reason}`);
+      await finish(runId);
+    },
   };
   const compose = () => ({
     controller: controller as never,
@@ -108,8 +117,14 @@ describe("controller stop", () => {
     const result = await cli(["stop", "--reason", "token leak"], f);
 
     expect(result.exitCode).toBe(0);
-    expect(await readEmergencyStop(f.directory)).toEqual({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
+    expect(await readEmergencyStop(f.directory)).toMatchObject({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
     expect(f.calls).toEqual(["stop:live:Emergency stop: token leak"]);
+    // The marker printed is the one read under the tick lock, the same one the file holds.
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      marker_read_under_lock: true,
+      emergency_stop: await readEmergencyStop(f.directory),
+      pending_runs: [],
+    });
   });
 
   it("requires a non-empty reason", async () => {
@@ -138,7 +153,7 @@ describe("controller stop", () => {
     }
   });
 
-  it("gives up with a clear message when the tick lock stays held, and stops no run", async () => {
+  it("returns after the wait with the run listed as pending when the tick lock stays held, and stops no run itself", async () => {
     const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
     let unblock: (() => void) | undefined;
     const blocked = new Promise<void>((resolve) => { unblock = resolve; });
@@ -149,10 +164,11 @@ describe("controller stop", () => {
       const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 60, lockPollMs: 10 });
 
       expect(result.exitCode).toBe(1);
-      expect(result.stderr).toContain("controller stop gave up after 60 ms");
+      expect(result.stderr).toContain("runs are still pending: live");
       expect(result.stderr).toContain("tick lock");
+      expect(JSON.parse(result.stdout)).toMatchObject({ marker_read_under_lock: false, pending_runs: ["live"] });
       expect(f.calls).toEqual([]);
-      expect(await readEmergencyStop(f.directory)).toEqual({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
+      expect(await readEmergencyStop(f.directory)).toMatchObject({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
     } finally {
       unblock?.();
       await held;
@@ -177,7 +193,7 @@ describe("controller stop", () => {
     const result = await cli(["stop", "--reason", "second attempt"], f);
 
     expect(result.exitCode).toBe(0);
-    expect(await readEmergencyStop(f.directory)).toEqual({ reason: "first attempt", stopped_at: "2026-11-28T09:00:00.000Z" });
+    expect(await readEmergencyStop(f.directory)).toMatchObject({ reason: "first attempt", stopped_at: "2026-11-28T09:00:00.000Z" });
     expect(f.calls).toEqual(["stop:live:Emergency stop: first attempt"]);
   });
 });
