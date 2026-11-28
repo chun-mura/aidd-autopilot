@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -295,7 +295,9 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     await ensureControllerDataDirectory(config.dataDirectory);
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
     if (command === "status") {
-      stdout.write(`${JSON.stringify(await readStatuses(system.stateDirectory))}\n`);
+      const scan = await readStatuses(system.stateDirectory);
+      stdout.write(`${JSON.stringify(scan.records)}\n`);
+      for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else {
       const runFailures: string[] = [];
       try {
@@ -326,7 +328,9 @@ async function gatedTick(
   runFailures: string[],
 ): Promise<void> {
   // Recovery runs before the gates so terminal cleanup proceeds even while dispatch is refused.
-  runFailures.push(...(await reconcileExistingRuns(system.controller, await readStatuses(system.stateDirectory))).map(describeRunFailure));
+  const beforeGates = await readStatuses(system.stateDirectory);
+  runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
+  runFailures.push(...(await reconcileExistingRuns(system.controller, beforeGates.records)).map(describeRunFailure));
   assertProductionReleaseConfig(config, now());
   await assertContainerRuntimeAvailable(config.containerRuntime);
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
@@ -334,7 +338,9 @@ async function gatedTick(
     repository,
     GITHUB_PULL_REQUEST_BASE_BRANCH,
   )));
-  runFailures.push(...(await resumeRetryWaitRuns(system.controller, await readStatuses(system.stateDirectory))).map(describeRunFailure));
+  const beforeDispatch = await readStatuses(system.stateDirectory);
+  runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));
+  runFailures.push(...(await resumeRetryWaitRuns(system.controller, beforeDispatch.records)).map(describeRunFailure));
   await system.controller.tick();
 }
 
@@ -344,7 +350,7 @@ function describeRunFailure({ run_id, error }: RunFailure): string {
 
 async function persistShadowPrediction(system: ControllerSystem): Promise<ShadowProjection | undefined> {
   if (system.shadow === undefined) return undefined;
-  const latest = (await readStatuses(system.stateDirectory)).at(-1);
+  const latest = (await readStatuses(system.stateDirectory)).records.at(-1);
   if (latest?.request === undefined) return undefined;
   const predicted = system.shadow.predictedTerminalResult();
   const terminalStatus = latest.result === undefined
@@ -495,13 +501,78 @@ export async function withTickLock(
   return result.acquired;
 }
 
-async function readStatuses(directory: string): Promise<RunRecord[]> {
+export interface StatusScan {
+  records: RunRecord[];
+  /** Records that could not be read or validated. Each one was moved aside and is never reconciled or published. */
+  unreadable: RunFailure[];
+}
+
+/**
+ * Reads every RunRecord independently. A corrupt or partial record is moved to a `*.unreadable`
+ * sibling (owner-only, bytes kept for a human) and reported as a RunFailure, so one bad file cannot
+ * stop reconciliation, retry, or dispatch for the other runs.
+ */
+export async function readStatuses(directory: string): Promise<StatusScan> {
+  let names: string[];
   try {
-    const records = await Promise.all((await readdir(directory)).filter((name) => name.endsWith(".json")).map(async (name) => JSON.parse(await readFile(join(directory, name), "utf8")) as RunRecord));
-    return records.sort((first, second) => first.state_changed_at.localeCompare(second.state_changed_at));
+    names = await readdir(directory);
   } catch (error: unknown) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return [];
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return { records: [], unreadable: [] };
     throw error;
+  }
+  const records: RunRecord[] = [];
+  const unreadable: RunFailure[] = [];
+  for (const name of names.filter((candidate) => candidate.endsWith(".json")).sort()) {
+    const path = join(directory, name);
+    const runId = name.slice(0, -".json".length);
+    let text: string;
+    try {
+      text = await readFile(path, "utf8");
+    } catch (error: unknown) {
+      unreadable.push({ run_id: runId, error });
+      continue;
+    }
+    const parsed = parseRunRecord(text);
+    if (parsed.ok) {
+      records.push(parsed.record);
+      continue;
+    }
+    const quarantined = await quarantineRecord(directory, name);
+    unreadable.push({ run_id: runId, error: new Error(`unreadable run record (${parsed.reason}); moved to ${quarantined}`) });
+  }
+  return { records: records.sort((first, second) => first.state_changed_at.localeCompare(second.state_changed_at)), unreadable };
+}
+
+function parseRunRecord(text: string): { ok: true; record: RunRecord } | { ok: false; reason: string } {
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    return { ok: false, reason: "not valid JSON" };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false, reason: "not a JSON object" };
+  const { run_id, state, state_changed_at } = value as Record<string, unknown>;
+  if (typeof run_id !== "string" || typeof state !== "string" || typeof state_changed_at !== "string") {
+    return { ok: false, reason: "missing run_id, state, or state_changed_at" };
+  }
+  return { ok: true, record: value as RunRecord };
+}
+
+async function quarantineRecord(directory: string, name: string): Promise<string> {
+  const source = join(directory, name);
+  let target = join(directory, `${name}.unreadable`);
+  if (await pathExists(target)) target = join(directory, `${name}.${randomUUID().slice(0, 8)}.unreadable`);
+  await rename(source, target);
+  await chmod(target, 0o600);
+  return target;
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
   }
 }
 

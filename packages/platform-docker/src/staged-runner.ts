@@ -212,6 +212,8 @@ export class StagedDockerRunner implements RunnerLauncher {
   private readonly egress: RunEgress;
   private readonly now: () => Date;
   private readonly runs = new Map<string, ActiveRun>();
+  /** Run ids whose launch is in progress. Claimed before the first await that follows the check. */
+  private readonly launching = new Set<string>();
   private readonly secrets: string[];
 
   constructor(private readonly options: StagedRunnerOptions) {
@@ -232,7 +234,21 @@ export class StagedDockerRunner implements RunnerLauncher {
 
   async launch(requestPath: string): Promise<LaunchedRun> {
     const request = await this.readRequest(requestPath);
-    if (this.runs.has(request.run_id)) throw new Error(`Runner is already active: ${request.run_id}`);
+    // The check and the claim have no await between them. Two launches of one run id that both
+    // passed an earlier check would otherwise each start a pipeline, and the second's teardown
+    // would remove the first run's containers by label.
+    if (this.runs.has(request.run_id) || this.launching.has(request.run_id)) {
+      throw new Error(`Runner is already active: ${request.run_id}`);
+    }
+    this.launching.add(request.run_id);
+    try {
+      return await this.start(request);
+    } finally {
+      this.launching.delete(request.run_id);
+    }
+  }
+
+  private async start(request: RunRequest): Promise<LaunchedRun> {
     const workingDirectory = resolve(request.workspace.working_dir ?? "");
     const prepared = await readPreparedBase(workingDirectory, request.task.repository);
     await writeContainerRequest(workingDirectory, request);

@@ -449,6 +449,89 @@ describe("production command gate", () => {
     expect(stderr.text()).toContain(gateFailure);
   });
 
+  it("quarantines a truncated RunRecord and still reconciles, dispatches, and reports status", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-corrupt-record-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    const truncated = "{\"run_id\":\"run-corrupt\",\"state\":\"runn";
+    await writeFile(join(stateDirectory, "run-corrupt.json"), truncated, { mode: 0o600 });
+    await writeFile(join(stateDirectory, "run-healthy.json"), JSON.stringify({
+      run_id: "run-healthy",
+      state: "running",
+      state_changed_at: "2026-08-01T00:00:01.000Z",
+      runner_cleanup_completed: false,
+    }));
+    const calls: string[] = [];
+    const stderr = captureStream();
+    const compose = () => ({
+      controller: {
+        reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
+        retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+        tick: async () => { calls.push("tick"); },
+      } as never,
+      pullRequestPolicy: {
+        assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
+      },
+      stateDirectory,
+    });
+
+    const exitCode = await runCli(["tick"], { load: async () => config, compose, stderr: stderr.stream, stdout: captureStream().stream });
+
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual(["reconcile:run-healthy", "protect:owner/repo:main", "tick"]);
+    expect(stderr.text()).toContain("run-corrupt");
+    await expect(stat(join(stateDirectory, "run-corrupt.json"))).rejects.toThrow();
+    const quarantined = join(stateDirectory, "run-corrupt.json.unreadable");
+    expect(await readFile(quarantined, "utf8")).toBe(truncated);
+    expect((await stat(quarantined)).mode & 0o777).toBe(0o600);
+
+    const status = captureStream();
+    const statusExitCode = await runCli(["status"], { load: async () => config, stdout: status.stream, stderr: captureStream().stream });
+    expect(statusExitCode).toBe(0);
+    expect(JSON.parse(status.text()).map((record: { run_id: string }) => record.run_id)).toEqual(["run-healthy"]);
+  });
+
+  it("refuses a RunRecord that lacks state_changed_at instead of crashing the ordering", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-untimed-record-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await writeFile(join(stateDirectory, "run-untimed.json"), JSON.stringify({ run_id: "run-untimed", state: "running" }));
+    await writeFile(join(stateDirectory, "run-healthy.json"), JSON.stringify({
+      run_id: "run-healthy",
+      state: "running",
+      state_changed_at: "2026-08-01T00:00:01.000Z",
+      runner_cleanup_completed: false,
+    }));
+    const calls: string[] = [];
+    const stderr = captureStream();
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => config,
+      compose: () => ({
+        controller: {
+          reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
+          retry: async () => undefined,
+          tick: async () => { calls.push("tick"); },
+        } as never,
+        pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
+        stateDirectory,
+      }),
+      stderr: stderr.stream,
+      stdout: captureStream().stream,
+    });
+
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual(["reconcile:run-healthy", "tick"]);
+    expect(stderr.text()).toContain("run-untimed");
+    expect(await readFile(join(stateDirectory, "run-untimed.json.unreadable"), "utf8")).toBe(JSON.stringify({ run_id: "run-untimed", state: "running" }));
+  });
+
   it("refuses dispatch when the runner token cannot outlive one run plus the margin", async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-token-gate-")));
     temporaryDirectories.push(directory);
