@@ -1,0 +1,478 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
+import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
+
+/**
+ * Host-free verification of one run's output directory (the "ingest" stage).
+ * It runs with no network. It never executes or unpacks anything from the
+ * workflow except as git objects in a fresh bare repository, and it copies only
+ * verified files to the output directory.
+ */
+
+export const INGEST_REPORT_FILE = "ingest-report.json";
+export const RESULT_FILE = "result.json";
+export const EVENTS_FILE = "events.ndjson";
+export const BUNDLE_FILE = "branch.bundle";
+
+export interface IngestLimits {
+  /** Sum of raw file bytes, and also of uncompressed object bytes reachable from the bundle. */
+  maxTotalBytes: number;
+  maxFiles: number;
+  maxFileBytes: number;
+  maxJsonDepth: number;
+  maxJsonBytes: number;
+  wallClockMs: number;
+  /** Glob-like patterns: `dir/**` (prefix) or an exact path. Matched case-insensitively. */
+  autoExecPaths: readonly string[];
+}
+
+export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
+  ".github/workflows/**",
+  ".github/actions/**",
+  ".gitmodules",
+  ".envrc",
+  ".vscode/**",
+  ".devcontainer/**",
+  ".husky/**",
+];
+
+export const DEFAULT_INGEST_LIMITS: IngestLimits = {
+  maxTotalBytes: 64 * 1024 * 1024,
+  maxFiles: 64,
+  maxFileBytes: 32 * 1024 * 1024,
+  maxJsonDepth: 32,
+  maxJsonBytes: 1024 * 1024,
+  wallClockMs: 120_000,
+  autoExecPaths: DEFAULT_AUTO_EXEC_PATHS,
+};
+
+export interface IngestOptions {
+  /** Read-only directory produced by the agent stage. */
+  inputDirectory: string;
+  /** Created if missing. Receives only verified files and the report. */
+  outputDirectory: string;
+  base: string;
+  branch: string;
+  limits?: Partial<IngestLimits>;
+  /** Parent for the scratch repository. Production points this at tmpfs. */
+  scratchDirectory?: string;
+}
+
+export interface IngestReport {
+  schema_version: 1;
+  verdict: "accept" | "reject";
+  reasons: string[];
+  base: string;
+  branch: string;
+  status: RunResult["status"] | null;
+  tip: string | null;
+  counts: { files: number; total_bytes: number; commits: number };
+  limits: IngestLimits;
+}
+
+/** Caller error (bad options). No report is written. */
+export class IngestUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IngestUsageError";
+  }
+}
+
+class Rejection {
+  constructor(readonly reason: string) {}
+}
+
+class BudgetExceeded {}
+
+class Budget {
+  readonly #deadline: number;
+
+  constructor(wallClockMs: number) {
+    this.#deadline = Date.now() + wallClockMs;
+  }
+
+  remainingMs(): number {
+    const remaining = this.#deadline - Date.now();
+    if (remaining <= 0) throw new BudgetExceeded();
+    return remaining;
+  }
+
+  expired(): boolean {
+    return Date.now() >= this.#deadline;
+  }
+}
+
+export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
+  if (!isObjectId(options.base)) throw new IngestUsageError("base must be a full commit id");
+  if (!isAllowedBranch(options.branch)) throw new IngestUsageError("branch must be an aidd/ branch");
+  const limits: IngestLimits = { ...DEFAULT_INGEST_LIMITS, ...options.limits };
+  validateLimits(limits);
+
+  const reasons: string[] = [];
+  let status: RunResult["status"] | null = null;
+  let tip: string | null = null;
+  let counts = { files: 0, total_bytes: 0, commits: 0 };
+  let contents = new Map<string, Buffer>();
+  const budget = new Budget(limits.wallClockMs);
+  const scratch = await mkdtemp(join(options.scratchDirectory ?? tmpdir(), "aidd-ingest-"));
+  try {
+    try {
+      const verified = await verify(options, limits, budget, scratch, reasons);
+      status = verified.status;
+      tip = verified.tip;
+      counts = { ...verified.counts, commits: verified.commits };
+      contents = verified.contents;
+      if (budget.expired()) reasons.push("timeout");
+    } catch (error: unknown) {
+      if (error instanceof Rejection) reasons.push(error.reason);
+      else if (error instanceof BudgetExceeded) reasons.push("timeout");
+      else throw error;
+    }
+
+    const report: IngestReport = {
+      schema_version: 1,
+      verdict: reasons.length === 0 ? "accept" : "reject",
+      reasons: unique(reasons),
+      base: options.base,
+      branch: options.branch,
+      status,
+      tip,
+      counts,
+      limits,
+    };
+    await mkdir(options.outputDirectory, { recursive: true, mode: 0o700 });
+    if (report.verdict === "accept") {
+      for (const [name, bytes] of contents) await writeExclusive(join(options.outputDirectory, name), bytes);
+    }
+    await writeExclusive(join(options.outputDirectory, INGEST_REPORT_FILE), Buffer.from(`${JSON.stringify(report, null, 2)}\n`));
+    return report;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+interface Verified {
+  status: RunResult["status"];
+  tip: string | null;
+  commits: number;
+  counts: { files: number; total_bytes: number };
+  contents: Map<string, Buffer>;
+}
+
+async function verify(
+  options: IngestOptions,
+  limits: IngestLimits,
+  budget: Budget,
+  scratch: string,
+  reasons: string[],
+): Promise<Verified> {
+  const contents = await readInput(options.inputDirectory, limits, budget, reasons);
+  if (reasons.length > 0) throw new Rejection(reasons[0]!);
+
+  // result.json is the commit marker; everything else must be referenced by its manifest.
+  const resultBytes = contents.get(RESULT_FILE);
+  if (resultBytes === undefined) throw new Rejection(`missing-file:${RESULT_FILE}`);
+  checkJsonBytes(RESULT_FILE, resultBytes, limits);
+  const result = parseJson(RESULT_FILE, resultBytes);
+  const validated = validateRunResult(result);
+  if (!validated.ok) throw new Rejection("invalid-result");
+  const runResult = validated.value;
+  const reference = runResult.manifest;
+  if (reference === undefined) throw new Rejection("invalid-result");
+  if (runResult.artifacts.branch !== undefined && runResult.artifacts.branch !== options.branch) {
+    throw new Rejection("branch-mismatch");
+  }
+
+  const manifestBytes = contents.get(reference.file);
+  if (manifestBytes === undefined) throw new Rejection(`missing-file:${reference.file}`);
+  if (sha256(manifestBytes) !== reference.sha256) throw new Rejection(`digest-mismatch:${reference.file}`);
+  checkJsonBytes(reference.file, manifestBytes, limits);
+  const artifacts = parseManifest(reference.file, manifestBytes);
+
+  const allowed = new Set([RESULT_FILE, reference.file, ...Object.keys(artifacts)]);
+  for (const name of Object.keys(artifacts)) {
+    checkName(name);
+    const bytes = contents.get(name);
+    if (bytes === undefined) reasons.push(`missing-file:${name}`);
+    else if (sha256(bytes) !== artifacts[name]) reasons.push(`digest-mismatch:${name}`);
+  }
+  for (const name of contents.keys()) {
+    if (!allowed.has(name)) reasons.push(`unexpected-file:${name}`);
+  }
+  for (const required of [EVENTS_FILE]) {
+    if (!contents.has(required)) reasons.push(`missing-file:${required}`);
+    else if (artifacts[required] === undefined) reasons.push(`missing-manifest-entry:${required}`);
+  }
+  if (runResult.status === "succeeded" && (!contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] === undefined)) {
+    reasons.push("bundle-missing");
+  }
+  const eventsBytes = contents.get(EVENTS_FILE);
+  if (eventsBytes !== undefined) validateEvents(eventsBytes, limits, reasons);
+  if (reasons.length > 0) throw new Rejection(reasons[0]!);
+
+  const counts = {
+    files: contents.size,
+    total_bytes: [...contents.values()].reduce((sum, bytes) => sum + bytes.length, 0),
+  };
+  const bundleBytes = contents.get(BUNDLE_FILE);
+  if (bundleBytes === undefined) {
+    return { status: runResult.status, tip: null, commits: 0, counts, contents };
+  }
+  const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons);
+  if (reasons.length > 0) throw new Rejection(reasons[0]!);
+  return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents };
+}
+
+async function readInput(
+  directory: string,
+  limits: IngestLimits,
+  budget: Budget,
+  reasons: string[],
+): Promise<Map<string, Buffer>> {
+  const rootStat = await lstat(directory);
+  if (!rootStat.isDirectory()) throw new Rejection("not-directory");
+  const names = await readdir(directory);
+  if (names.length > limits.maxFiles) throw new Rejection("too-many-files");
+
+  const sizes = new Map<string, number>();
+  for (const name of names) {
+    budget.remainingMs();
+    const nameReason = nameProblem(name);
+    if (nameReason !== undefined) {
+      reasons.push(nameReason);
+      continue;
+    }
+    const stats = await lstat(join(directory, name));
+    if (stats.isSymbolicLink()) reasons.push(`symlink:${name}`);
+    else if (stats.isDirectory()) reasons.push(`unexpected-directory:${name}`);
+    else if (!stats.isFile()) reasons.push(`special-file:${name}`);
+    else if (stats.nlink > 1) reasons.push(`hardlink:${name}`);
+    else if (stats.size > limits.maxFileBytes) reasons.push(`too-large:${name}`);
+    else sizes.set(name, stats.size);
+  }
+  if (reasons.length > 0) return new Map();
+  const total = [...sizes.values()].reduce((sum, size) => sum + size, 0);
+  if (total > limits.maxTotalBytes) throw new Rejection("total-too-large");
+
+  const contents = new Map<string, Buffer>();
+  for (const name of sizes.keys()) {
+    budget.remainingMs();
+    contents.set(name, await readRegularFile(join(directory, name), name, limits.maxFileBytes, reasons));
+  }
+  return contents;
+}
+
+async function readRegularFile(path: string, name: string, maxBytes: number, reasons: string[]): Promise<Buffer> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.nlink > 1) {
+      reasons.push(`unstable-file:${name}`);
+      return Buffer.alloc(0);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(64 * 1024);
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        reasons.push(`too-large:${name}`);
+        return Buffer.alloc(0);
+      }
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    await handle.close();
+  }
+}
+
+function nameProblem(name: string): string | undefined {
+  if (/[\x00-\x1f\x7f]/.test(name)) return "invalid-name";
+  if (name.length === 0 || name.startsWith("/") || name.includes("\\") || name.split("/").includes("..")
+    || name.includes("/") || name === "." || name === "..") return "path-escape";
+  return undefined;
+}
+
+function checkName(name: string): void {
+  const problem = nameProblem(name);
+  if (problem !== undefined) throw new Rejection(problem);
+}
+
+function checkJsonBytes(name: string, bytes: Buffer, limits: IngestLimits): void {
+  if (bytes.length > limits.maxJsonBytes) throw new Rejection(`too-large:${name}`);
+  if (!jsonDepthWithin(bytes.toString("utf8"), limits.maxJsonDepth)) throw new Rejection(`json-too-deep:${name}`);
+}
+
+function parseJson(name: string, bytes: Buffer): unknown {
+  try {
+    return JSON.parse(bytes.toString("utf8")) as unknown;
+  } catch {
+    throw new Rejection(`invalid-json:${name}`);
+  }
+}
+
+function parseManifest(name: string, bytes: Buffer): Record<string, string> {
+  const value = parseJson(name, bytes);
+  if (!isRecord(value) || value.schema_version !== 1 || !isRecord(value.artifacts)
+    || Object.keys(value).some((key) => key !== "schema_version" && key !== "artifacts")
+    || !Object.values(value.artifacts).every((digest) => typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest))) {
+    throw new Rejection(`invalid-manifest:${name}`);
+  }
+  return value.artifacts as Record<string, string>;
+}
+
+function validateEvents(bytes: Buffer, limits: IngestLimits, reasons: string[]): void {
+  const lines = bytes.toString("utf8").split("\n").filter((line) => line.length > 0);
+  for (const line of lines) {
+    if (!jsonDepthWithin(line, limits.maxJsonDepth)) {
+      reasons.push(`json-too-deep:${EVENTS_FILE}`);
+      return;
+    }
+    let event: unknown;
+    try {
+      event = JSON.parse(line) as unknown;
+    } catch {
+      reasons.push(`invalid-json:${EVENTS_FILE}`);
+      return;
+    }
+    if (!validateRunEvent(event).ok) {
+      reasons.push(`invalid-event:${EVENTS_FILE}`);
+      return;
+    }
+  }
+}
+
+interface BundleVerification {
+  tip: string;
+  commits: number;
+}
+
+async function verifyBundle(
+  bytes: Buffer,
+  options: IngestOptions,
+  limits: IngestLimits,
+  budget: Budget,
+  scratch: string,
+  reasons: string[],
+): Promise<BundleVerification> {
+  // Re-write the bytes we digested into the scratch area, so the verified copy is the copied copy.
+  const bundlePath = join(scratch, BUNDLE_FILE);
+  await writeExclusive(bundlePath, bytes);
+  const repository = join(scratch, "repository.git");
+  await mkdir(repository, { mode: 0o700 });
+  const ref = `refs/heads/${options.branch}`;
+  const git = (arguments_: string[], allowed: number[] = [0]) => gitStep(arguments_, repository, budget, allowed);
+
+  await git(["init", "--quiet", "--bare", "."]);
+  await git(["bundle", "verify", bundlePath]);
+  const heads = (await git(["bundle", "list-heads", bundlePath])).stdout
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => line.split(" ")[1] ?? "");
+  if (heads.some((name) => name !== ref)) reasons.push("bundle-extra-ref");
+  if (!heads.includes(ref)) throw new Rejection("bundle-invalid");
+  await git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
+
+  const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
+  const baseExists = await git(["cat-file", "-e", `${options.base}^{commit}`], [0, 1, 128]);
+  if (baseExists.exitCode !== 0) throw new Rejection("not-descendant");
+  if (tip === options.base) throw new Rejection("zero-commits");
+  const commits = Number((await git(["rev-list", "--count", `${options.base}..${tip}`])).stdout.trim());
+  if (!Number.isInteger(commits) || commits < 1) throw new Rejection("zero-commits");
+  const ancestor = await git(["merge-base", "--is-ancestor", options.base, tip], [0, 1]);
+  if (ancestor.exitCode !== 0) throw new Rejection("not-descendant");
+
+  // Expanded size: object headers give the uncompressed size without inflating the blobs.
+  const objectSizes = (await git(["cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"])).stdout
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map(Number);
+  if (objectSizes.reduce((sum, size) => sum + size, 0) > limits.maxTotalBytes) {
+    throw new Rejection("total-too-large");
+  }
+
+  const changed = (await git(["diff-tree", "-r", "--name-only", "--no-renames", "-z", options.base, tip])).stdout
+    .split("\0")
+    .filter((path) => path.length > 0);
+  for (const path of changed) {
+    if (matchesAnyPattern(path, limits.autoExecPaths)) reasons.push(`auto-exec-path:${path}`);
+  }
+  return { tip, commits };
+}
+
+/** Runs git on the untrusted bundle. A timeout ends the whole run; any other failure rejects the bundle. */
+async function gitStep(arguments_: string[], cwd: string, budget: Budget, allowed: number[]) {
+  try {
+    return await runGit(arguments_, { cwd, timeoutMs: budget.remainingMs(), allowedExitCodes: allowed });
+  } catch (error: unknown) {
+    if (error instanceof GitCommandError && error.kind === "timeout") throw new BudgetExceeded();
+    if (error instanceof GitCommandError) throw new Rejection("bundle-invalid");
+    throw error;
+  }
+}
+
+export function matchesAnyPattern(path: string, patterns: readonly string[]): boolean {
+  const lowered = path.toLowerCase();
+  return patterns.some((pattern) => {
+    const normalized = pattern.toLowerCase();
+    if (normalized.endsWith("/**")) return lowered.startsWith(normalized.slice(0, -2));
+    return lowered === normalized;
+  });
+}
+
+/** Rejects nesting deeper than `maxDepth` by scanning brackets outside strings, before any parse. */
+export function jsonDepthWithin(text: string, maxDepth: number): boolean {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === "\"") inString = false;
+      continue;
+    }
+    if (character === "\"") inString = true;
+    else if (character === "[" || character === "{") {
+      depth += 1;
+      if (depth > maxDepth) return false;
+    } else if (character === "]" || character === "}") depth -= 1;
+  }
+  return true;
+}
+
+async function writeExclusive(path: string, bytes: Buffer): Promise<void> {
+  const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    await handle.writeFile(bytes);
+  } finally {
+    await handle.close();
+  }
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function validateLimits(limits: IngestLimits): void {
+  for (const key of ["maxTotalBytes", "maxFiles", "maxFileBytes", "maxJsonDepth", "maxJsonBytes", "wallClockMs"] as const) {
+    const value = limits[key];
+    if (!Number.isSafeInteger(value) || value < 1) throw new IngestUsageError(`${key} must be a positive integer`);
+  }
+}
+
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

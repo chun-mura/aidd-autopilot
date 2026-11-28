@@ -41,7 +41,7 @@ export async function makeRepository(directory: string): Promise<{ base: string 
   return { base: git(directory, ["rev-parse", "HEAD"]) };
 }
 
-export async function commitFile(directory: string, path: string, contents: string, message: string): Promise<string> {
+export async function commitFile(directory: string, path: string, contents: string | Buffer, message: string): Promise<string> {
   await mkdir(join(directory, path, ".."), { recursive: true });
   await writeFile(join(directory, path), contents);
   git(directory, ["add", path]);
