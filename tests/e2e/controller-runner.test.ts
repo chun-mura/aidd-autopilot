@@ -68,6 +68,7 @@ class FixtureIssue implements IssueSource {
   private readonly task: TaskRef = { provider: "github", repository: "owner/repo", issue_number: 1 };
   visibleState(): string { return this.state; }
   async listQueued(): Promise<TaskRef[]> { return [this.task]; }
+  async listSizeConflicts(): Promise<TaskRef[]> { return []; }
   async listResumable(): Promise<TaskRef[]> { return []; }
   async questionRoundCount(): Promise<number> { return 0; }
   async fetchContext(): Promise<IssueContext> { return { title: "fixture", body: "fixture", comments: [] }; }

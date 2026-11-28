@@ -65,9 +65,10 @@ export interface ShadowProjection {
 export class ShadowIssueSource implements IssueSource {
   private predicted: PredictedTerminalResult = { state: undefined };
 
-  constructor(private readonly source: Pick<IssueSource, "listQueued" | "listResumable" | "questionRoundCount" | "fetchContext">) {}
+  constructor(private readonly source: Pick<IssueSource, "listQueued" | "listSizeConflicts" | "listResumable" | "questionRoundCount" | "fetchContext">) {}
 
   listQueued(): Promise<TaskRef[]> { return this.source.listQueued(); }
+  listSizeConflicts(): Promise<TaskRef[]> { return this.source.listSizeConflicts(); }
   listResumable(): Promise<TaskRef[]> { return this.source.listResumable(); }
   questionRoundCount(task: TaskRef): Promise<number> { return this.source.questionRoundCount(task); }
   fetchContext(task: TaskRef): Promise<IssueContext> { return this.source.fetchContext(task); }

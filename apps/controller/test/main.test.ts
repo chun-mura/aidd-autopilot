@@ -243,6 +243,43 @@ describe("shadow execution", () => {
     expect(shadow.predictedTerminalResult()).toEqual({ state: "succeeded", pr_body: "B" });
   });
 
+  it("predicts the size-conflict block of a tick without writing it to the real source", async () => {
+    class ConflictOnlyIssueSource extends RecordingIssueSource {
+      override async listQueued(): Promise<TaskRef[]> { return []; }
+      override async listSizeConflicts(): Promise<TaskRef[]> {
+        return [{ provider: "github", repository: "owner/repo", issue_number: 2 }];
+      }
+    }
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-shadow-conflict-")));
+    temporaryDirectories.push(directory);
+    const real = new ConflictOnlyIssueSource();
+    const shadow = new ShadowIssueSource(real);
+    const controller = new Controller({
+      issue: shadow,
+      runner: {
+        launch: async () => { throw new Error("no run is expected"); },
+        collect: async () => { throw new Error("no run is expected"); },
+        cleanup: async () => undefined,
+      },
+      store: new FileRunStore(join(directory, "runs")),
+      artifacts: new TestFileArtifacts(),
+      workflow: { id: "aidd", version: "1" },
+      runnerImageDigest: "sha256:shadow",
+      adapterVersions: { issue: "shadow-test", runner: "shadow-test" },
+      limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 },
+      workspace: () => ({ working_dir: join(directory, "workspace"), branch: "aidd/shadow", artifact_dir: directory }),
+      modelDataPolicy: () => modelDataPolicy(),
+    });
+
+    await controller.tick();
+
+    expect(real.mutations).toEqual([]);
+    expect(shadow.predictedTerminalResult()).toEqual({
+      state: "blocked",
+      message: "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.",
+    });
+  });
+
   it.each([
     ["a blocked launch", "launch" as const, 0],
     ["a thrown collection failure", "collect" as const, 1],
@@ -816,6 +853,7 @@ class RecordingIssueSource implements IssueSource {
   readonly mutations: string[] = [];
   private readonly task: TaskRef = { provider: "github", repository: "owner/repo", issue_number: 1 };
   async listQueued(): Promise<TaskRef[]> { return [this.task]; }
+  async listSizeConflicts(): Promise<TaskRef[]> { return []; }
   async listResumable(): Promise<TaskRef[]> { return []; }
   async questionRoundCount(): Promise<number> { return 0; }
   async fetchContext(): Promise<IssueContext> { return { title: "T", body: "B", comments: [] }; }

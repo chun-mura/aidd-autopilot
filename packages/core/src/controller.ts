@@ -7,6 +7,7 @@ import { transition } from "./state.js";
 
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 15 * 60_000;
+const SIZE_CONFLICT_MESSAGE = "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.";
 
 export interface ControllerDependencies {
   issue: IssueSource;
@@ -34,6 +35,7 @@ export class Controller {
   }
 
   async tick(): Promise<void> {
+    await this.blockSizeConflicts();
     const resumable = (await this.dependencies.issue.listResumable())[0];
     const task = resumable ?? (await this.dependencies.issue.listQueued())[0];
     if (task === undefined) return;
@@ -53,6 +55,25 @@ export class Controller {
       await this.dependencies.issue.markQueued(task);
     }
     await this.start(task, context, 0, true, policy);
+  }
+
+  /**
+   * Blocks queued Issues with conflicting size labels, so the next listing no longer returns them.
+   * The block goes through this controller's IssueSource, so a shadow source records it without
+   * writing. A refused block leaves the Issue queued for the next tick, and the others still run now.
+   */
+  private async blockSizeConflicts(): Promise<void> {
+    for (const conflict of await this.dependencies.issue.listSizeConflicts()) {
+      try {
+        await this.dependencies.issue.markBlocked(
+          conflict,
+          SIZE_CONFLICT_MESSAGE,
+          `size-conflict:${conflict.repository}:${conflict.issue_number}`,
+        );
+      } catch {
+        // Intentionally silent: the Issue stays queued and the next tick retries it.
+      }
+    }
   }
 
   async retry(runId: string): Promise<void> {
