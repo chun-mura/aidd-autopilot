@@ -467,6 +467,23 @@ describe("StagedDockerRunner", () => {
     expect((error as Error).message).toContain("remain after teardown");
   });
 
+  it("starts one pipeline when two launches of the same run race, and refuses the second before any docker call", async () => {
+    const { launcher, docker, requestPath } = await fixture();
+
+    const settled = await Promise.allSettled([launcher.launch(requestPath), launcher.launch(requestPath)]);
+    const fulfilled = settled.filter((entry): entry is PromiseFulfilledResult<{ run_id: string; base_sha?: string }> => entry.status === "fulfilled");
+    const rejected = settled.filter((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]!.reason)).toContain("already active");
+    const run = fulfilled[0]!.value;
+    await launcher.collect(run);
+    await launcher.cleanup(run);
+    // One agent container: the duplicate must not start a second pipeline or tear down the first.
+    expect(docker.stageRuns("agent")).toHaveLength(1);
+  });
+
   it("refuses to recover a run after a controller restart, so the run is blocked and cleaned up", async () => {
     const { launcher } = await fixture();
 
