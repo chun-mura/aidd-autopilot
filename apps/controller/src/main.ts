@@ -228,6 +228,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
       branch: `aidd/${task.repository.replaceAll("/", "-")}-issue-${task.issue_number}-${runId}`,
       artifact_dir: join(artifactRoot, runId),
     }),
+    modelDataPolicy: (repository) => config.repositoryModelDataPolicies[repository],
     createRunId: randomUUID,
   });
   return { controller, pullRequestPolicy: branchProtection, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };

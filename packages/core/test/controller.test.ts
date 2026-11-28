@@ -11,6 +11,7 @@ import {
   Controller,
   type IssueContext,
   type IssueSource,
+  type ModelDataPolicy,
   type PullRequestInput,
   type RunArtifacts,
   type RunRecord,
@@ -135,8 +136,11 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
     adapterVersions: { issue: "fake-1", runner: "fake-1" },
     limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 3 },
     workspace: (_task: TaskRef, _runId: string) => ({ branch: "aidd/issue-7", artifact_dir: "/artifacts/run-1" }),
+    modelDataPolicy: (_repository: string): ModelDataPolicy | undefined => policy,
   };
 }
+
+const policy: ModelDataPolicy = { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
 
 describe("Controller", () => {
   it("builds a task-specific workspace for the request", async () => {
@@ -155,6 +159,25 @@ describe("Controller", () => {
       artifact_dir: "/artifacts/run-1",
     });
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
+  });
+
+  it("copies the approved model data policy into the run record at dispatch", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+
+    await new Controller(ports).tick();
+
+    expect(ports.store.records.get("run-1")?.model_data_policy).toEqual(policy);
+  });
+
+  it("refuses to dispatch a repository without an approved model data policy", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    ports.modelDataPolicy = () => undefined;
+
+    await expect(new Controller(ports).tick()).rejects.toThrow("no model data policy for o/r");
+
+    expect(ports.issue.calls).toEqual([]);
+    expect(ports.runner.launches).toBe(0);
+    expect(ports.store.records.size).toBe(0);
   });
 
   it("creates a PR and then marks the issue done for a succeeded result", async () => {
