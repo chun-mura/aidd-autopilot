@@ -41,6 +41,14 @@ export interface RunRecord {
   runner_cleanup_completed?: boolean;
   /** Approval in force when this run was dispatched. Retries keep the original approval. */
   model_data_policy?: ModelDataPolicy;
+  /** A blocked notice GitHub has not accepted yet. The run is terminal only after delivery. */
+  pending_notice?: { kind: "blocked"; message: string };
+  /** Set when GitHub permanently rejected the blocked notice; the run is blocked without it. */
+  notification_error?: string;
+  /** Reconciliation failures so far; the run is blocked after the bound in failure.ts. */
+  transient_failures?: number;
+  /** Earliest time a retry_wait run may be relaunched (exponential backoff). */
+  next_attempt_at?: string;
 }
 
 export interface RunStore {
