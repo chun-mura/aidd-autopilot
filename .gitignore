@@ -1,3 +1,7 @@
 .DS_Store
 *.log
 .worktrees/
+node_modules/
+dist/
+coverage/
+/.cutover-data/

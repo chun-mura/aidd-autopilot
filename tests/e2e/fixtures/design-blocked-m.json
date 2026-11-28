@@ -1,0 +1,1 @@
+{"result":{"schema_version":1,"run_id":"run-1","status":"blocked","finished_at":"2026-08-01T00:00:00.000Z","artifacts":{"message":"Design review remained critical","validation_summary":"design blocked","total_cost":"2.50"}},"expected_issue_state":"blocked","expected_run_state":"blocked"}

@@ -1,0 +1,16 @@
+{
+  "name": "@aidd-autopilot/workflow-aidd",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "bin": {
+    "aidd-autopilot-workflow": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "../../node_modules/esbuild/bin/esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.js"
+  },
+  "dependencies": {
+    "@aidd-autopilot/contracts": "0.1.0"
+  }
+}
