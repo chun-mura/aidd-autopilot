@@ -5,5 +5,5 @@ export type ModelExecution =
   | { kind: "failure"; failure: { kind: ModelFailureKind; message: string }; costUsd?: number };
 
 export interface ModelExecutor {
-  execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number }): Promise<ModelExecution>;
+  execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }): Promise<ModelExecution>;
 }

@@ -1,0 +1,315 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdir, readdir, stat, symlink, link, writeFile, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { ingestRun, type IngestOptions, type IngestReport } from "../src/ingest.js";
+import { FIXTURE_BRANCH, produceRun, readReport, sha256, writeManifest, writeResult } from "./support/ingest-fixture.js";
+import { removeDirectories } from "./support/git-fixture.js";
+
+const roots: string[] = [];
+afterEach(() => removeDirectories(roots));
+
+const MiB = 1024 * 1024;
+
+function optionsFor(run: { inputDirectory: string; outputDirectory: string; base: string }, extra: Partial<IngestOptions> = {}): IngestOptions {
+  return {
+    inputDirectory: run.inputDirectory,
+    outputDirectory: run.outputDirectory,
+    base: run.base,
+    branch: FIXTURE_BRANCH,
+    ...extra,
+  };
+}
+
+async function expectReject(
+  run: { inputDirectory: string; outputDirectory: string; base: string },
+  extra: Partial<IngestOptions> = {},
+): Promise<IngestReport> {
+  const report = await ingestRun(optionsFor(run, extra));
+  expect(report.verdict).toBe("reject");
+  // A rejected run writes only the report.
+  expect(await readdir(run.outputDirectory)).toEqual(["ingest-report.json"]);
+  return report;
+}
+
+function reasonsOf(report: IngestReport): string[] {
+  return report.reasons;
+}
+
+describe("ingestRun", () => {
+  it("accepts a valid run, copies only verified files with 0600 mode, and writes an accept report", async () => {
+    const run = await produceRun({ roots });
+
+    const report = await ingestRun(optionsFor(run));
+
+    expect(report.verdict).toBe("accept");
+    expect(report.reasons).toEqual([]);
+    expect(report.tip).toBe(run.tip);
+    expect(report.counts.commits).toBe(1);
+    expect((await readdir(run.outputDirectory)).sort()).toEqual(
+      [
+        "branch.bundle",
+        "events.ndjson",
+        "ingest-report.json",
+        (await readdir(run.inputDirectory)).find((name) => name.startsWith("manifest.")),
+        "result.json",
+      ].sort(),
+    );
+    expect((await stat(join(run.outputDirectory, "branch.bundle"))).mode & 0o777).toBe(0o600);
+    expect(await readReport(run.outputDirectory)).toMatchObject({ verdict: "accept", tip: run.tip });
+  });
+
+  it("accepts a blocked run that has no bundle when the manifest omits it", async () => {
+    const run = await produceRun({ roots, status: "blocked", omitBundle: true });
+
+    const report = await ingestRun(optionsFor(run));
+
+    expect(report.verdict).toBe("accept");
+    expect(report.tip).toBeNull();
+  });
+
+  it("rejects a symlink entry", async () => {
+    const run = await produceRun({ roots });
+    await symlink(join(run.inputDirectory, "events.ndjson"), join(run.inputDirectory, "extra-link"));
+
+    expect(reasonsOf(await expectReject(run))).toContain("symlink:extra-link");
+  });
+
+  it("rejects a hard link (nlink > 1)", async () => {
+    const run = await produceRun({ roots });
+    await link(join(run.inputDirectory, "events.ndjson"), join(run.inputDirectory, "alias.ndjson"));
+
+    const reasons = reasonsOf(await expectReject(run));
+    expect(reasons).toContain("hardlink:alias.ndjson");
+    expect(reasons).toContain("hardlink:events.ndjson");
+  });
+
+  it("rejects a FIFO without opening it", async () => {
+    const run = await produceRun({ roots });
+    execFileSync("mkfifo", [join(run.inputDirectory, "pipe")]);
+
+    expect(reasonsOf(await expectReject(run))).toContain("special-file:pipe");
+  });
+
+  it("rejects a subdirectory in the output root", async () => {
+    const run = await produceRun({ roots });
+    await mkdir(join(run.inputDirectory, "nested"));
+
+    expect(reasonsOf(await expectReject(run))).toContain("unexpected-directory:nested");
+  });
+
+  it("rejects manifest names that escape the directory", async () => {
+    const run = await produceRun({ roots });
+    const manifest = await writeManifest(run.inputDirectory, { "events.ndjson": sha256(await readFile(join(run.inputDirectory, "events.ndjson"))), "../escape.txt": "0".repeat(64) });
+    await writeResult(run.inputDirectory, { file: manifest.file, sha256: manifest.sha256 }, "succeeded");
+
+    expect(reasonsOf(await expectReject(run))).toContain("path-escape");
+  });
+
+  it("rejects absolute and nested manifest names", async () => {
+    const run = await produceRun({ roots });
+    const manifest = await writeManifest(run.inputDirectory, { "events.ndjson": sha256(await readFile(join(run.inputDirectory, "events.ndjson"))), "/etc/passwd": "0".repeat(64), "a/b.txt": "0".repeat(64) });
+    await writeResult(run.inputDirectory, { file: manifest.file, sha256: manifest.sha256 }, "succeeded");
+
+    expect(reasonsOf(await expectReject(run))).toContain("path-escape");
+  });
+
+  it("rejects more files than the file-count limit before reading them", async () => {
+    const run = await produceRun({ roots });
+    for (let index = 0; index < 10_000; index += 1) {
+      await writeFile(join(run.inputDirectory, `tiny-${index}.txt`), "x");
+    }
+
+    const report = await expectReject(run, { limits: { maxFiles: 100 } });
+
+    expect(reasonsOf(report)).toEqual(["too-many-files"]);
+  }, 60_000);
+
+  it("rejects a single file over the per-file byte limit", async () => {
+    const run = await produceRun({ roots });
+    await writeFile(join(run.inputDirectory, "events.ndjson"), "x".repeat(2000));
+
+    expect(reasonsOf(await expectReject(run, { limits: { maxFileBytes: 1000 } }))).toContain("too-large:events.ndjson");
+  });
+
+  it("rejects when the total bytes exceed the limit", async () => {
+    const run = await produceRun({ roots });
+
+    expect(reasonsOf(await expectReject(run, { limits: { maxTotalBytes: 100 } }))).toContain("total-too-large");
+  });
+
+  it("rejects a result.json larger than the JSON byte limit", async () => {
+    const run = await produceRun({ roots });
+
+    expect(reasonsOf(await expectReject(run, { limits: { maxJsonBytes: 50 } }))).toContain("too-large:result.json");
+  });
+
+  it("rejects malformed result JSON", async () => {
+    const run = await produceRun({ roots });
+    await writeFile(join(run.inputDirectory, "result.json"), "{\"schema_version\":");
+
+    expect(reasonsOf(await expectReject(run))).toContain("invalid-json:result.json");
+  });
+
+  it("rejects JSON nested deeper than the depth limit", async () => {
+    const run = await produceRun({ roots });
+    await writeFile(join(run.inputDirectory, "result.json"), `${"[".repeat(200)}${"]".repeat(200)}`);
+
+    expect(reasonsOf(await expectReject(run, { limits: { maxJsonDepth: 32 } }))).toContain("json-too-deep:result.json");
+  });
+
+  it("rejects a result that fails the run result schema", async () => {
+    const run = await produceRun({ roots });
+    await writeFile(join(run.inputDirectory, "result.json"), JSON.stringify({ schema_version: 1, status: "succeeded" }));
+
+    expect(reasonsOf(await expectReject(run))).toContain("invalid-result");
+  });
+
+  it("rejects an event line that fails the run event schema", async () => {
+    const run = await produceRun({ roots, events: [JSON.stringify({ schema_version: 1, type: "made_up" })] });
+
+    expect(reasonsOf(await expectReject(run))).toContain("invalid-event:events.ndjson");
+  });
+
+  it("rejects an events file that is not JSON lines", async () => {
+    const run = await produceRun({ roots, events: ["not json"] });
+
+    expect(reasonsOf(await expectReject(run))).toContain("invalid-json:events.ndjson");
+  });
+
+  it("rejects a file whose bytes differ from the manifest digest", async () => {
+    const run = await produceRun({ roots });
+    await writeFile(join(run.inputDirectory, "events.ndjson"), "tampered\n");
+
+    expect(reasonsOf(await expectReject(run))).toContain("digest-mismatch:events.ndjson");
+  });
+
+  it("rejects an extra file that the manifest does not list", async () => {
+    const run = await produceRun({ roots });
+    await writeFile(join(run.inputDirectory, "extra.txt"), "smuggled\n");
+
+    expect(reasonsOf(await expectReject(run))).toContain("unexpected-file:extra.txt");
+  });
+
+  it("rejects a manifest whose digest does not match result.json's reference", async () => {
+    const run = await produceRun({ roots });
+    const current = JSON.parse(await readFile(join(run.inputDirectory, "result.json"), "utf8")) as { manifest: { file: string } };
+    await writeFile(join(run.inputDirectory, current.manifest.file), "{\"schema_version\":1,\"artifacts\":{}}\n");
+
+    expect(reasonsOf(await expectReject(run))).toContain(`digest-mismatch:${current.manifest.file}`);
+  });
+
+  it("rejects a succeeded run whose bundle is missing", async () => {
+    const run = await produceRun({ roots, omitBundle: true });
+
+    expect(reasonsOf(await expectReject(run))).toContain("bundle-missing");
+  });
+
+  it("rejects a bundle that is not a valid git bundle", async () => {
+    const run = await produceRun({ roots, corruptBundle: true });
+
+    expect(reasonsOf(await expectReject(run))).toContain("bundle-invalid");
+  });
+
+  it("rejects a bundle whose branch has zero commits after base", async () => {
+    const run = await produceRun({ roots, branchFiles: {} });
+
+    expect(reasonsOf(await expectReject(run))).toContain("zero-commits");
+  });
+
+  it("rejects a base that is not an ancestor of the bundle tip", async () => {
+    const run = await produceRun({ roots });
+
+    expect(reasonsOf(await expectReject(run, { base: "1".repeat(40) }))).toContain("not-descendant");
+  });
+
+  it("rejects a change to an auto-executed workflow file", async () => {
+    const run = await produceRun({ roots, branchFiles: { ".github/workflows/ci.yml": "on: push\n" } });
+
+    expect(reasonsOf(await expectReject(run))).toContain("auto-exec-path:.github/workflows/ci.yml");
+  });
+
+  it("rejects auto-executed paths case-insensitively and for every default pattern", async () => {
+    const run = await produceRun({
+      roots,
+      branchFiles: { ".GitHub/Actions/x.yml": "a\n", ".gitmodules": "[submodule]\n", ".envrc": "export A=1\n", ".vscode/tasks.json": "{}\n" },
+    });
+
+    const reasons = reasonsOf(await expectReject(run));
+    expect(reasons).toContain("auto-exec-path:.GitHub/Actions/x.yml");
+    expect(reasons).toContain("auto-exec-path:.gitmodules");
+    expect(reasons).toContain("auto-exec-path:.envrc");
+    expect(reasons).toContain("auto-exec-path:.vscode/tasks.json");
+  });
+
+  it("uses configured auto-executed patterns instead of the defaults when given", async () => {
+    const run = await produceRun({ roots, branchFiles: { ".github/workflows/ci.yml": "on: push\n" } });
+
+    const report = await ingestRun(optionsFor(run, { limits: { autoExecPaths: ["docs/**"] } }));
+
+    expect(report.verdict).toBe("accept");
+  });
+
+  it("rejects a bundle whose history expands beyond the total limit (compression bomb)", async () => {
+    const run = await produceRun({ roots, branchFiles: { "big.bin": Buffer.alloc(20 * MiB) } });
+    const bundleSize = (await stat(join(run.inputDirectory, "branch.bundle"))).size;
+    expect(bundleSize).toBeLessThan(100 * 1024);
+
+    const report = await expectReject(run, { limits: { maxTotalBytes: 8 * MiB } });
+
+    expect(reasonsOf(report)).toContain("total-too-large");
+  }, 120_000);
+
+  it("accepts a branch whose history below base is larger than the total limit (only base..tip counts)", async () => {
+    // The bundle carries the full history, so the 3 MiB already on main must not count against the branch.
+    const run = await produceRun({ roots, baseFiles: { "vendor/large.bin": Buffer.alloc(3 * MiB, 7) } });
+
+    const report = await ingestRun(optionsFor(run, { limits: { maxTotalBytes: 1 * MiB } }));
+
+    expect(report.verdict).toBe("accept");
+    expect(report.reasons).toEqual([]);
+  }, 120_000);
+
+  it("rejects a bundle over the bundle size cap even when every other limit is satisfied", async () => {
+    const run = await produceRun({ roots });
+
+    expect(reasonsOf(await expectReject(run, { limits: { maxBundleBytes: 64 } }))).toContain("too-large:branch.bundle");
+  });
+
+  it("applies the bundle size cap instead of the per-file limit to the bundle", async () => {
+    // A 4 KB random branch file gives a bundle larger than the per-file limit below and no larger than the bundle cap.
+    const run = await produceRun({ roots, branchFiles: { "data/random.bin": randomBytes(4000) } });
+    const bundleSize = (await stat(join(run.inputDirectory, "branch.bundle"))).size;
+    expect(bundleSize).toBeGreaterThan(1000);
+
+    const report = await ingestRun(optionsFor(run, { limits: { maxFileBytes: 1000, maxBundleBytes: 10 * MiB } }));
+
+    expect(report.verdict).toBe("accept");
+  });
+
+  it("does not count the bundle file against the total limit for the other files", async () => {
+    // Incompressible history below base makes the bundle file large, but base..tip expands to little.
+    const run = await produceRun({ roots, baseFiles: { "vendor/random.bin": randomBytes(8000) } });
+
+    const report = await ingestRun(optionsFor(run, { limits: { maxTotalBytes: 2000, maxBundleBytes: 10 * MiB } }));
+
+    expect(report.verdict).toBe("accept");
+  });
+
+  it("rejects a run that exceeds the wall-clock budget", async () => {
+    const run = await produceRun({ roots });
+
+    const report = await expectReject(run, { limits: { wallClockMs: 1 } });
+
+    expect(reasonsOf(report)).toContain("timeout");
+  });
+
+  it("rejects a result whose branch differs from the requested branch", async () => {
+    const run = await produceRun({ roots });
+    const report = await expectReject(run, { branch: "aidd/other" });
+
+    expect(reasonsOf(report)).toEqual(["branch-mismatch"]);
+  });
+});
+

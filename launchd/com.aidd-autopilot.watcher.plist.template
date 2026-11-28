@@ -9,6 +9,10 @@
     <string>__AP_ROOT__/apps/controller/dist/main.js</string>
     <string>tick</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__PATH__</string>
+  </dict>
   <key>StartInterval</key><integer>60</integer>
   <key>StandardOutPath</key><string>__AP_HOME__/watcher.out.log</string>
   <key>StandardErrorPath</key><string>__AP_HOME__/watcher.err.log</string>

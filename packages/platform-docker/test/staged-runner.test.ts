@@ -1,0 +1,582 @@
+import { createHash, randomBytes } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import { isPermanentFailure } from "@aidd-autopilot/core";
+import {
+  RunnerVanishedError,
+  RuntimeUnavailableError,
+  StagedDockerRunner,
+  type CommandInvocation,
+  type CommandResult,
+  type CommandRunner,
+  type StagedRunnerLimits,
+  type StagedRunnerOptions,
+} from "../src/index.js";
+
+const RUN_ID = "11111111-2222-4333-8444-555555555555";
+const TIP = "c".repeat(40);
+const BASE = "b".repeat(40);
+const MODEL_SECRET = `AIDD_FAKE_SECRET_${randomBytes(6).toString("hex")}`;
+const GITHUB_SECRET = `AIDD_FAKE_SECRET_${randomBytes(6).toString("hex")}`;
+const temporaryDirectories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+interface FakeBehavior {
+  agentExitCode?: number;
+  agentHangsUntilKilled?: boolean;
+  agentStderr?: string;
+  ingestVerdict?: "accept" | "reject";
+  omitBundle?: boolean;
+  missingRuntime?: boolean;
+  teardownLeftover?: boolean;
+  seedExitCode?: number;
+  seedStderr?: string;
+  depsExitCode?: number;
+  depsStderr?: string;
+  ingestExitCode?: number;
+  volumeCreateFails?: boolean;
+  holderStartFails?: boolean;
+  proxyStartFails?: boolean;
+  publishExitCode?: number;
+  publishStdout?: string;
+}
+
+/** Simulates the Docker CLI calls the staged runner makes, and records each one. */
+class FakeDocker implements CommandRunner {
+  readonly invocations: CommandInvocation[] = [];
+  private resolveHang: ((result: CommandResult) => void) | undefined;
+
+  constructor(
+    private readonly behavior: FakeBehavior,
+    private readonly onIngest: (invocation: CommandInvocation) => Promise<void>,
+    private readonly onAgent: () => Promise<void>,
+  ) {}
+
+  async run(invocation: CommandInvocation): Promise<CommandResult> {
+    this.invocations.push(invocation);
+    if (this.behavior.missingRuntime === true) throw new RuntimeUnavailableError(invocation.command);
+    const args = invocation.arguments;
+    if (args[0] === "network" && args[1] === "inspect") return result(1, "", "No such network");
+    if (args[0] === "network" && args[1] === "ls") return result(0, "");
+    if (args[0] === "volume" && args[1] === "create" && this.behavior.volumeCreateFails === true) return result(1, "", "volume create failed");
+    if (args[0] === "run" && this.behavior.holderStartFails === true && args.some((argument) => argument.endsWith("-holder"))) {
+      return result(1, "", "holder start failed");
+    }
+    if (args[0] === "run" && this.behavior.proxyStartFails === true && args.some((argument) => argument.endsWith("-proxy"))) {
+      return result(1, "", "proxy start failed");
+    }
+    if (args[0] === "volume" && args[1] === "ls") return result(0, "");
+    if (args[0] === "ps") {
+      return result(0, this.behavior.teardownLeftover === true && this.invocations.length > 0 ? "leftover-1\n" : "");
+    }
+    if (args[0] === "exec") return result(0, "");
+    if (args[0] === "kill") {
+      this.resolveHang?.(result(137, ""));
+      this.resolveHang = undefined;
+      return result(0, "");
+    }
+    if (args[0] === "inspect") {
+      const format = args[2] ?? "";
+      if (format === "{{json .HostConfig}}") {
+        return result(0, JSON.stringify({
+          Memory: 4294967296, MemorySwap: 4294967296, NanoCpus: 2000000000, PidsLimit: 512,
+          ReadonlyRootfs: true, CapDrop: ["ALL"], CapAdd: null, SecurityOpt: ["no-new-privileges"],
+          Tmpfs: { "/tmp": "rw" }, Ulimits: [{ Name: "nofile", Soft: 1024, Hard: 4096 }],
+          NetworkMode: "none", Init: true, Binds: null,
+        }));
+      }
+      if (format === "{{json .State}}") return result(0, JSON.stringify({ OOMKilled: false, ExitCode: 0 }));
+      return result(0, "");
+    }
+    if (args[0] === "rm" || args[0] === "volume" || args[0] === "network") return result(0, "");
+    if (args[0] === "run" && args.includes("-d")) return result(0, "proxy-container-id\n");
+    if (args[0] === "run") {
+      const stage = stageOf(args);
+      if (stage === "agent") {
+        await this.onAgent();
+        if (this.behavior.agentStderr !== undefined) return result(1, "", this.behavior.agentStderr);
+        if (this.behavior.agentHangsUntilKilled === true) {
+          return new Promise<CommandResult>((resolve) => { this.resolveHang = resolve; });
+        }
+        return result(this.behavior.agentExitCode ?? 0, "");
+      }
+      if (stage === "seed" && this.behavior.seedExitCode !== undefined) {
+        return result(this.behavior.seedExitCode, "", this.behavior.seedStderr ?? "seed failed");
+      }
+      if (stage === "deps" && this.behavior.depsExitCode !== undefined) {
+        return result(this.behavior.depsExitCode, "", this.behavior.depsStderr ?? "deps failed");
+      }
+      if (stage === "ingest") {
+        if (this.behavior.ingestExitCode !== undefined) return result(this.behavior.ingestExitCode, "", "ingest failed");
+        await this.onIngest(invocation);
+        return result(this.behavior.ingestVerdict === "reject" ? 1 : 0, "");
+      }
+      if (stage === "publish") return result(this.behavior.publishExitCode ?? 0, this.behavior.publishStdout ?? "");
+      return result(0, "");
+    }
+    return result(0, "");
+  }
+
+  stageRuns(stage: string): CommandInvocation[] {
+    return this.invocations.filter((invocation) =>
+      invocation.arguments[0] === "run" && !invocation.arguments.includes("-d") && stageOf(invocation.arguments) === stage);
+  }
+}
+
+function result(exitCode: number, stdout: string, stderr = ""): CommandResult {
+  return { exitCode, stdout, stderr };
+}
+
+function stageOf(args: readonly string[]): string | undefined {
+  const label = args.find((argument) => argument.startsWith("dev.aidd-autopilot.stage="));
+  return label?.split("=")[1];
+}
+
+function runResult(status: RunResult["status"], artifacts: Record<string, string>): RunResult {
+  return { schema_version: 1, run_id: RUN_ID, status, finished_at: "2026-11-28T00:00:00.000Z", artifacts };
+}
+
+/** Writes the quarantine the ingest stage would leave: a verified manifest, events, and optionally a bundle. */
+async function writeQuarantine(directory: string, status: RunResult["status"], artifacts: Record<string, string>, withBundle: boolean): Promise<void> {
+  const events = `${JSON.stringify({ schema_version: 1, run_id: RUN_ID, type: "phase_completed", occurred_at: "2026-11-28T00:00:00.000Z", phase: "workflow" })}\n`;
+  const files: Record<string, Buffer> = { "events.ndjson": Buffer.from(events) };
+  if (withBundle) files["branch.bundle"] = Buffer.from("bundle-bytes");
+  const manifest = `${JSON.stringify({
+    schema_version: 1,
+    artifacts: Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")])),
+  })}\n`;
+  const manifestSha = createHash("sha256").update(manifest).digest("hex");
+  const manifestFile = `manifest.${manifestSha}.json`;
+  const value = { ...runResult(status, artifacts), manifest: { file: manifestFile, sha256: manifestSha } };
+  await mkdir(directory, { recursive: true });
+  for (const [name, bytes] of Object.entries(files)) await writeFile(join(directory, name), bytes);
+  await writeFile(join(directory, manifestFile), manifest);
+  await writeFile(join(directory, "result.json"), `${JSON.stringify(value)}\n`);
+  await writeFile(join(directory, "ingest-report.json"), `${JSON.stringify({
+    schema_version: 1, verdict: "accept", reasons: [], base: BASE, branch: "aidd/issue-1", status, tip: TIP,
+    counts: { files: 3, total_bytes: 10, commits: 1 }, limits: {},
+  })}\n`);
+}
+
+async function writeIngestReject(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "ingest-report.json"), `${JSON.stringify({
+    schema_version: 1, verdict: "reject", reasons: ["missing-file:result.json"], base: BASE, branch: "aidd/issue-1",
+    status: null, tip: null, counts: { files: 0, total_bytes: 0, commits: 0 }, limits: {},
+  })}\n`);
+}
+
+async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"] } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
+  temporaryDirectories.push(root);
+  const artifactRoot = join(root, "artifacts");
+  const artifactDirectory = join(artifactRoot, RUN_ID);
+  const prepared = join(root, "prepared");
+  await mkdir(artifactDirectory, { recursive: true });
+  await mkdir(join(prepared, "input"), { recursive: true });
+  const bundle = Buffer.from("base-bundle-bytes");
+  await writeFile(join(prepared, "input", "base.bundle"), bundle);
+  await chmod(join(prepared, "input", "base.bundle"), 0o400);
+  await writeFile(join(prepared, "base.json"), `${JSON.stringify({
+    schema_version: 1,
+    repository: "owner/repo",
+    base_sha: BASE,
+    bundle_sha256: createHash("sha256").update(bundle).digest("hex"),
+  })}\n`);
+  const request: RunRequest = {
+    schema_version: 1,
+    run_id: RUN_ID,
+    task: { provider: "github", repository: "owner/repo", issue_number: 1 },
+    issue_context: { title: "t", body: "b", comments: [] },
+    workflow: { id: "aidd", version: "1" },
+    limits: { max_usd: 10, max_wall_clock_seconds: options.maxWallClockSeconds ?? 60, max_attempts: 1 },
+    workspace: { branch: "aidd/issue-1", artifact_dir: artifactDirectory, working_dir: prepared },
+  };
+  const requestPath = join(artifactDirectory, "request.json");
+  await writeFile(requestPath, `${JSON.stringify(request)}\n`);
+  const behavior = options.behavior ?? {};
+  const quarantine = join(prepared, "quarantine");
+  // The agent leaves a result only when it exits cleanly without being killed or stopped by stderr.
+  const agentProducedResult = (behavior.agentExitCode ?? 0) === 0
+    && behavior.agentHangsUntilKilled !== true
+    && behavior.agentStderr === undefined;
+  const docker = new FakeDocker(
+    behavior,
+    async () => {
+      if (behavior.ingestVerdict === "reject" || !agentProducedResult) {
+        await writeIngestReject(quarantine);
+        return;
+      }
+      await writeQuarantine(quarantine, "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true);
+    },
+    async () => undefined,
+  );
+  const options_: StagedRunnerOptions = {
+    image: `aidd-autopilot-runner@sha256:${"a".repeat(64)}`,
+    proxyImage: `aidd-autopilot-proxy@sha256:${"e".repeat(64)}`,
+    runtime: "/usr/local/bin/docker",
+    artifactRoot,
+    egress: { deps: ["registry.npmjs.org"], agent: ["api.anthropic.com"], publish: ["github.com"] },
+    limits: {
+      cpus: 2, memory: "4g", pidsLimit: 512, workspaceSize: "2g", tmpSize: "512m", outputSize: "768m",
+      maxArtifactBytes: 64 * 1024 * 1024, maxBundleBytes: 512 * 1024 * 1024, maxArtifactFiles: 2000, ingestTimeoutSeconds: 120,
+      graceSeconds: options.graceSeconds ?? 0,
+      ...options.limits,
+    },
+    modelToken: MODEL_SECRET,
+    modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
+    runnerGitHubToken: GITHUB_SECRET,
+    runnerGitHubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    commandRunner: docker,
+    environment: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    now: () => new Date("2026-11-28T00:00:00.000Z"),
+    ...(options.shadowMode === true ? { shadowMode: true } : {}),
+    ...(options.testing === undefined ? {} : { testing: options.testing }),
+  };
+  const launcher = new StagedDockerRunner(options_);
+  return { launcher, docker, requestPath, artifactDirectory, prepared, request, root };
+}
+
+describe("StagedDockerRunner", () => {
+  it("runs seed, deps, agent, ingest, and publish with the isolation flags for each stage", async () => {
+    const { launcher, docker, requestPath, artifactDirectory, prepared } = await fixture();
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run);
+
+    expect(run).toEqual({ run_id: RUN_ID, base_sha: BASE });
+    expect(collected).toMatchObject({ status: "succeeded", run_id: RUN_ID });
+    expect(docker.stageRuns("seed")).toHaveLength(1);
+
+    const seed = docker.stageRuns("seed")[0]!.arguments;
+    expect(seed).toEqual(expect.arrayContaining(["--network", "none", "--user", "10001:10001", "--read-only", "--cap-drop", "ALL"]));
+    expect(seed).not.toContain("-i");
+    expect(seed).not.toContain("SETUID");
+    expect(seed).toEqual(expect.arrayContaining([
+      "--mount", `type=bind,source=${join(prepared, "input")},target=/run/aidd-input,readonly`,
+    ]));
+    expect(seed).toEqual(expect.arrayContaining(["--entrypoint", "/bin/sh"]));
+    // Seed sees the workspace only, never the output volume.
+    expect(seed).toEqual(expect.arrayContaining(["--volumes-from", `aap-${RUN_ID}-workspace-holder`]));
+    expect(seed).not.toContain(`aap-${RUN_ID}-output-holder`);
+
+    const deps = docker.stageRuns("deps")[0]!.arguments;
+    expect(deps).not.toContain("none");
+    expect(deps).toEqual(expect.arrayContaining(["--user", "10001:10001", "-e", "HTTPS_PROXY=http://aap-" + RUN_ID + "-proxy:3128"]));
+
+    const agent = docker.stageRuns("agent")[0]!;
+    expect(agent.arguments).toEqual(expect.arrayContaining([
+      "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
+      "--security-opt", "no-new-privileges", "--memory", "4g", "--memory-swap", "4g",
+      "--pids-limit", "512", "--cpus", "2", "--ulimit", "nofile=1024:4096", "--init", "--read-only", "-i",
+    ]));
+    // The agent is attached to the run's internal network only, never to the default bridge.
+    expect(agent.arguments).toEqual(expect.arrayContaining(["--network", `aap-${RUN_ID}-net`]));
+    expect(agent.arguments).not.toEqual(expect.arrayContaining(["--network", "bridge"]));
+    expect(agent.input).toBe(`${JSON.stringify({ schema: "aidd-runner-secrets/v1", model_token: MODEL_SECRET })}\n`);
+
+    const ingest = docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingest).toEqual(expect.arrayContaining(["--network", "none", "--user", "0:0", "--entrypoint", "/usr/local/bin/node"]));
+    // Run volumes are shared through their holder containers, and ingest mounts the output read-only.
+    expect(ingest).toEqual(expect.arrayContaining(["--volumes-from", `aap-${RUN_ID}-output-holder:ro`]));
+    expect(ingest).not.toContain(`aap-${RUN_ID}-workspace-holder`);
+    expect(ingest).toEqual(expect.arrayContaining(["--max-file-bytes", String(64 * 1024 * 1024)]));
+
+    const publish = docker.stageRuns("publish")[0]!;
+    expect(publish.arguments).toEqual(expect.arrayContaining(["--user", "10000:10000", "--remote", "https://github.com/owner/repo.git", "--expected-tip", TIP]));
+    expect(publish.input).toBe(`${JSON.stringify({ schema: "aidd-runner-secrets/v1", token: GITHUB_SECRET, expires_at: "2099-01-01T00:00:00Z" })}\n`);
+
+    await expect(stat(join(artifactDirectory, "result.json"))).resolves.toBeDefined();
+    expect((await stat(join(artifactDirectory, "result.json"))).mode & 0o777).toBe(0o400);
+  });
+
+  it("passes the exact docker argument vector for the seed stage", async () => {
+    const { launcher, docker, requestPath, prepared } = await fixture();
+
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    expect(docker.stageRuns("seed")[0]!.arguments).toEqual([
+      "run",
+      "--name", `aap-${RUN_ID}-seed`,
+      "--label", `dev.aidd-autopilot.run-id=${RUN_ID}`,
+      "--label", "dev.aidd-autopilot.stage=seed",
+      "--init", "--read-only", "--cap-drop", "ALL",
+      "--security-opt", "no-new-privileges",
+      "--cpus", "2", "--memory", "4g", "--memory-swap", "4g",
+      "--pids-limit", "512", "--ulimit", "nofile=1024:4096",
+      "--network", "none",
+      "--user", "10001:10001",
+      "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=512m",
+      "--tmpfs", "/home/workflow:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700",
+      "--mount", `type=bind,source=${join(prepared, "input")},target=/run/aidd-input,readonly`,
+      "--volumes-from", `aap-${RUN_ID}-workspace-holder`,
+      "-e", "PATH=/usr/local/bin:/usr/bin:/bin",
+      "-e", "HOME=/home/workflow",
+      "--entrypoint", "/bin/sh",
+      `aidd-autopilot-runner@sha256:${"a".repeat(64)}`,
+      "-c", expect.stringContaining("git -c core.hooksPath=/dev/null fetch"),
+      "sh", "aidd/issue-1", BASE, "https://github.com/owner/repo.git",
+    ]);
+  });
+
+  it("keeps every secret value out of docker arguments and environment", async () => {
+    const { launcher, docker, requestPath } = await fixture();
+
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    for (const invocation of docker.invocations) {
+      const serializedArguments = JSON.stringify(invocation.arguments);
+      const serializedEnvironment = JSON.stringify(invocation.environment ?? {});
+      for (const secret of [MODEL_SECRET, GITHUB_SECRET]) {
+        expect(serializedArguments).not.toContain(secret);
+        expect(serializedEnvironment).not.toContain(secret);
+      }
+    }
+    const withInput = docker.invocations.filter((invocation) => invocation.input !== undefined).map((invocation) => stageOf(invocation.arguments));
+    expect(withInput).toEqual(["agent", "publish"]);
+    expect(docker.stageRuns("agent")[0]!.input).toContain(MODEL_SECRET);
+    expect(docker.stageRuns("agent")[0]!.input).not.toContain(GITHUB_SECRET);
+    expect(docker.stageRuns("publish")[0]!.input).toContain(GITHUB_SECRET);
+    expect(docker.stageRuns("publish")[0]!.input).not.toContain(MODEL_SECRET);
+  });
+
+  it("tears down the run after a failed agent stage and returns a blocked result without publishing", async () => {
+    const { launcher, docker, requestPath, artifactDirectory } = await fixture({ behavior: { agentExitCode: 3 } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run);
+
+    expect(collected).toMatchObject({ status: "blocked", artifacts: { failure_code: "runner_failed" } });
+    expect(docker.stageRuns("publish")).toEqual([]);
+    expect(docker.invocations.some((invocation) => invocation.arguments[0] === "ps")).toBe(true);
+    await expect(stat(join(artifactDirectory, "result.json"))).resolves.toBeDefined();
+    await launcher.cleanup(run);
+  });
+
+  it("kills the agent stage at the wall-clock deadline and records the timeout", async () => {
+    const { launcher, docker, requestPath, prepared } = await fixture({
+      behavior: { agentHangsUntilKilled: true },
+      maxWallClockSeconds: 1,
+      graceSeconds: 0,
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run);
+
+    expect(collected).toMatchObject({ status: "blocked", artifacts: { failure_code: "runner_timeout" } });
+    expect(docker.invocations.some((invocation) => invocation.arguments[0] === "kill")).toBe(true);
+    const limits = JSON.parse(await readFile(join(prepared, "limits.json"), "utf8")) as { stages: Record<string, { timed_out: boolean; exit_code: number }> };
+    expect(limits.stages.agent).toMatchObject({ timed_out: true, exit_code: 137 });
+  });
+
+  it("writes limits.json from the effective HostConfig with zero leftovers and no environment", async () => {
+    const { launcher, requestPath, prepared } = await fixture();
+
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    const text = await readFile(join(prepared, "limits.json"), "utf8");
+    const limits = JSON.parse(text) as {
+      stages: Record<string, { host_config: Record<string, unknown> }>;
+      teardown: { containers: number; volumes: number; networks: number };
+    };
+    expect(limits.teardown).toEqual({ containers: 0, volumes: 0, networks: 0 });
+    expect(limits.stages.agent?.host_config).toMatchObject({
+      Memory: 4294967296, NanoCpus: 2000000000, PidsLimit: 512, ReadonlyRootfs: true, CapDrop: ["ALL"],
+    });
+    expect(Object.keys(limits.stages.agent!.host_config).sort()).toEqual([
+      "CapAdd", "CapDrop", "Init", "Memory", "MemorySwap", "NanoCpus", "NetworkMode", "PidsLimit", "ReadonlyRootfs", "SecurityOpt", "Tmpfs", "Ulimits",
+    ]);
+    expect(text).not.toContain("Env");
+    expect(text).not.toContain(MODEL_SECRET);
+  });
+
+  it("fails permanently, and does not retry, when the container runtime is missing", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { missingRuntime: true } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(isPermanentFailure(error)).toBe(true);
+    expect((error as Error).message).toContain("Container runtime is not available");
+  });
+
+  it("classifies a vanished stage container as a permanent error", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { agentStderr: "Error: No such container: aap-run-agent" } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(RunnerVanishedError);
+    expect(isPermanentFailure(error)).toBe(true);
+  });
+
+  it("refuses a succeeded result whose verified quarantine has no branch bundle", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { omitBundle: true } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+    expect((error as Error).message).toContain("no verified branch bundle");
+  });
+
+  it("never publishes on a shadow run, even when the branch is accepted", async () => {
+    const { launcher, docker, requestPath } = await fixture({ shadowMode: true });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run);
+
+    expect(collected).toMatchObject({ status: "succeeded" });
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it("refuses to launch when the prepared bundle no longer matches its recorded digest", async () => {
+    const { launcher, requestPath, prepared } = await fixture();
+    await chmod(join(prepared, "input", "base.bundle"), 0o600);
+    await writeFile(join(prepared, "input", "base.bundle"), "tampered");
+
+    await expect(launcher.launch(requestPath)).rejects.toThrow("digest does not match");
+  });
+
+  it("refuses a request whose artifact directory does not belong to its run id", async () => {
+    const { launcher, requestPath, root } = await fixture();
+    const misplaced = join(root, "elsewhere", "request.json");
+    await mkdir(join(root, "elsewhere"), { recursive: true });
+    await writeFile(misplaced, await readFile(requestPath, "utf8"));
+
+    await expect(launcher.launch(misplaced)).rejects.toThrow("must be inside its artifact directory");
+  });
+
+  it("reports a permanent failure when teardown leaves resources behind", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { teardownLeftover: true } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+    expect((error as Error).message).toContain("remain after teardown");
+  });
+
+  it("refuses to recover a run after a controller restart, so the run is blocked and cleaned up", async () => {
+    const { launcher } = await fixture();
+
+    const error = await launcher.collect({ run_id: RUN_ID }).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+    expect((error as Error).message).toContain("not recoverable");
+  });
+});
+
+describe("StagedDockerRunner bundle and volume sizing", () => {
+  it("passes the bundle size cap to the ingest stage, separately from the per-file cap", async () => {
+    const { launcher, docker, requestPath } = await fixture({ limits: { maxBundleBytes: 300 * 1024 * 1024 } });
+
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    const ingest = docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingest).toEqual(expect.arrayContaining(["--max-bundle-bytes", String(300 * 1024 * 1024)]));
+    expect(ingest).toEqual(expect.arrayContaining(["--max-file-bytes", String(64 * 1024 * 1024)]));
+  });
+
+  it("constructs with an output volume too small for the caps, so status and reconcile stay available", async () => {
+    // Composition runs for every command. The size relation is a dispatch gate (assertProductionReleaseConfig),
+    // not a constructor check, so an existing explicit output_size does not stop recovery.
+    await expect(fixture({ limits: { outputSize: "256m", maxBundleBytes: 512 * 1024 * 1024 } })).resolves.toBeDefined();
+  });
+});
+
+describe("StagedDockerRunner failures before and after the agent stage", () => {
+  it.each([
+    ["the run volume cannot be created", { volumeCreateFails: true }],
+    ["a run holder cannot start", { holderStartFails: true }],
+    ["the egress proxy cannot start", { proxyStartFails: true }],
+    ["the seed stage exits non-zero", { seedExitCode: 1 }],
+  ])("returns a retryable failure, not a block, when %s before the agent starts", async (_, behavior) => {
+    const { launcher, docker, requestPath, artifactDirectory } = await fixture({ behavior });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as { status: string; artifacts: Record<string, string> };
+
+    expect(collected.status).toBe("failed");
+    expect(collected.artifacts).toMatchObject({ failure_kind: "retryable_external", total_cost: "0" });
+    expect(docker.stageRuns("agent")).toHaveLength(0);
+    await expect(stat(join(artifactDirectory, "result.json"))).resolves.toBeDefined();
+  });
+
+  it("keeps the underlying cause and its stderr tail in a retryable pre-agent failure", async () => {
+    const { launcher, requestPath } = await fixture({
+      behavior: { depsExitCode: 1, depsStderr: "npm ERR! 404 Not Found - GET https://registry.example.test/pkg-x" },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as { status: string; artifacts: Record<string, string> };
+
+    expect(collected.artifacts).toMatchObject({ failure_kind: "retryable_external" });
+    expect(collected.artifacts.message).toContain("Dependency stage failed with exit 1");
+    expect(collected.artifacts.message).toContain("npm ERR! 404 Not Found");
+  });
+
+  it.each([
+    ["the seed stage", { seedExitCode: 1, seedStderr: `fetch refused ${GITHUB_SECRET}` }, GITHUB_SECRET],
+    ["the deps stage", { depsExitCode: 1, depsStderr: `install echoed ${MODEL_SECRET}` }, MODEL_SECRET],
+  ])("never puts a credential into the retryable message when %s prints one", async (_, behavior, secret) => {
+    const { launcher, requestPath } = await fixture({ behavior });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as { artifacts: Record<string, string> };
+
+    expect(collected.artifacts.failure_kind).toBe("retryable_external");
+    expect(collected.artifacts.message).toContain("failed");
+    expect(collected.artifacts.message).not.toContain(secret);
+    expect(JSON.stringify(collected)).not.toContain(secret);
+  });
+
+  it("keeps a permanent failure when the ingest stage fails after the agent has run", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { ingestExitCode: 2 } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+  });
+
+  it("names the publish refusal code and HTTP status in a permanent failure, and passes the test remote to the stage", async () => {
+    const remote = "https://example.com/aidd-test/repo.git";
+    const { launcher, docker, requestPath } = await fixture({
+      behavior: {
+        publishExitCode: 1,
+        publishStdout: `${JSON.stringify({ status: "refused", code: "push-failed", http_status: 404 })}\n`,
+      },
+      testing: { publishRemote: remote },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+    expect((error as Error).message).toContain("code=push-failed http_status=404");
+    const publish = docker.stageRuns("publish")[0]!.arguments;
+    expect(publish).toEqual(expect.arrayContaining(["--remote", remote, "--testing-remote", remote]));
+    expect(publish).not.toContain("--testing-local-remote");
+  });
+
+  it("keeps the container runtime missing a permanent failure even before the agent starts", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { missingRuntime: true } });
+
+    const run = await launcher.launch(requestPath);
+    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+
+    expect(isPermanentFailure(error)).toBe(true);
+  });
+});

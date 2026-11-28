@@ -5,6 +5,7 @@ export interface TaskRef {
   repository: string;
   issue_number: number;
   display_name?: string;
+  size?: "S" | "M" | "L";
 }
 
 export interface IssueContext {
@@ -22,6 +23,8 @@ export interface PullRequestInput {
 
 export interface IssueSource {
   listQueued(): Promise<TaskRef[]>;
+  /** Queued Issues whose size labels conflict. They are never dispatched; the controller blocks them. Listing is read-only. */
+  listSizeConflicts(): Promise<TaskRef[]>;
   listResumable(): Promise<TaskRef[]>;
   questionRoundCount(task: TaskRef): Promise<number>;
   fetchContext(task: TaskRef): Promise<IssueContext>;
@@ -39,6 +42,8 @@ export interface PullRequestPolicySource {
 
 export interface LaunchedRun {
   run_id: string;
+  /** Base commit the run's workspace was prepared from. Recorded in the RunRecord. */
+  base_sha?: string;
 }
 
 export interface RunnerLauncher {

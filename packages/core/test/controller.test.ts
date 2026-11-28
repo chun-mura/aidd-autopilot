@@ -11,6 +11,7 @@ import {
   Controller,
   type IssueContext,
   type IssueSource,
+  type ModelDataPolicy,
   type PullRequestInput,
   type RunArtifacts,
   type RunRecord,
@@ -46,8 +47,10 @@ class MemoryArtifacts implements RunArtifacts {
     return `/artifacts/${request.run_id}/request.json`;
   }
 
-  async readResult(): Promise<unknown> {
-    return undefined;
+  constructor(public result: unknown) {}
+
+  async readResult(runId: string): Promise<unknown> {
+    return typeof this.result === "function" ? this.result({ run_id: runId }) : this.result;
   }
 
   async writeResult(_result: RunResult): Promise<void> {}
@@ -57,19 +60,32 @@ interface FakeIssueOptions {
   fetchContextError?: Error;
   markDoneFailures?: number;
   markBlockedFailures?: number;
+  markBlockedError?: Error;
+  publishError?: Error;
   resumable?: boolean;
   questionRounds?: number;
+  sizeConflicts?: TaskRef[];
+}
+
+function githubError(message: string, status: number): Error {
+  return Object.assign(new Error(message), { status });
 }
 
 class FakeIssueSource implements IssueSource {
   readonly calls: string[] = [];
   readonly questions: string[][] = [];
   readonly pullRequests: PullRequestInput[] = [];
+  /** Issues blocked through this port. Like GitHub, a blocked Issue leaves the aidd:run listing. */
+  readonly blocked: Array<{ task: TaskRef; message: string; idempotencyKey: string }> = [];
 
   constructor(private readonly options: FakeIssueOptions = {}) {}
 
   async listQueued(): Promise<TaskRef[]> {
     return this.options.resumable === true ? [] : [task];
+  }
+
+  async listSizeConflicts(): Promise<TaskRef[]> {
+    return (this.options.sizeConflicts ?? []).filter((conflict) => !this.blocked.some((entry) => entry.task.issue_number === conflict.issue_number));
   }
 
   async listResumable(): Promise<TaskRef[]> { return this.options.resumable === true ? [task] : []; }
@@ -92,16 +108,19 @@ class FakeIssueSource implements IssueSource {
     this.questions.push(questions);
   }
 
-  async markBlocked(_task: TaskRef, message: string): Promise<void> {
+  async markBlocked(blockedTask: TaskRef, message: string, idempotencyKey: string): Promise<void> {
     this.calls.push("markBlocked");
+    if (this.options.markBlockedError !== undefined) throw this.options.markBlockedError;
     if ((this.options.markBlockedFailures ?? 0) > 0) {
       this.options.markBlockedFailures = (this.options.markBlockedFailures ?? 0) - 1;
       throw new Error("GitHub timeout while marking blocked");
     }
+    this.blocked.push({ task: blockedTask, message, idempotencyKey });
   }
 
   async publishPullRequest(_task: TaskRef, input: PullRequestInput): Promise<string> {
     this.calls.push("publishPullRequest");
+    if (this.options.publishError !== undefined) throw this.options.publishError;
     this.pullRequests.push(input);
     return "https://example.test/o/r/pull/1";
   }
@@ -119,7 +138,7 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
   const issue = new FakeIssueSource(options.issue);
   const runner = new FakeRunnerLauncher(result, options.runner);
   const store = new MemoryRunStore();
-  const artifacts = new MemoryArtifacts();
+  const artifacts = new MemoryArtifacts(result);
   let runSequence = 0;
   return {
     issue,
@@ -133,8 +152,11 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
     adapterVersions: { issue: "fake-1", runner: "fake-1" },
     limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 3 },
     workspace: (_task: TaskRef, _runId: string) => ({ branch: "aidd/issue-7", artifact_dir: "/artifacts/run-1" }),
+    modelDataPolicy: (_repository: string): ModelDataPolicy | undefined => policy,
   };
 }
+
+const policy: ModelDataPolicy = { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
 
 describe("Controller", () => {
   it("builds a task-specific workspace for the request", async () => {
@@ -155,12 +177,81 @@ describe("Controller", () => {
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
   });
 
+  it("copies the approved model data policy into the run record at dispatch", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+
+    await new Controller(ports).tick();
+
+    expect(ports.store.records.get("run-1")?.model_data_policy).toEqual(policy);
+  });
+
+  it("refuses to dispatch a repository without an approved model data policy", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    ports.modelDataPolicy = () => undefined;
+
+    await expect(new Controller(ports).tick()).rejects.toThrow("no model data policy for o/r");
+
+    expect(ports.issue.calls).toEqual([]);
+    expect(ports.runner.launches).toBe(0);
+    expect(ports.store.records.size).toBe(0);
+  });
+
   it("creates a PR and then marks the issue done for a succeeded result", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
 
     await new Controller(ports).tick();
 
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
+  });
+
+  it("does not trust a collected success when authenticated artifacts are unavailable", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    ports.artifacts.result = undefined;
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+
+  it("blocks a run when authenticated artifact verification rejects the bundle", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+    ports.artifacts.result = () => { throw new Error("artifact manifest digest mismatch"); };
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+  });
+
+  it("blocks a conflicting-size Issue exactly once and still dispatches the other Issues", async () => {
+    const conflict: TaskRef = { provider: "github", repository: "o/r", issue_number: 8 };
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      issue: { sizeConflicts: [conflict] },
+    });
+    const controller = new Controller(ports);
+
+    await controller.tick();
+
+    expect(ports.issue.blocked).toEqual([
+      expect.objectContaining({ task: conflict, idempotencyKey: "size-conflict:o/r:8" }),
+    ]);
+    expect(ports.artifacts.requests.map((request) => request.task.issue_number)).toEqual([7]);
+    await expect(ports.issue.listSizeConflicts()).resolves.toEqual([]);
+  });
+
+  it("keeps a conflicting-size Issue queued when GitHub refuses the block, and dispatches the others", async () => {
+    const conflict: TaskRef = { provider: "github", repository: "o/r", issue_number: 8 };
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      issue: { sizeConflicts: [conflict], markBlockedFailures: 1 },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.artifacts.requests.map((request) => request.task.issue_number)).toEqual([7]);
+    expect(ports.issue.blocked).toEqual([]);
+    await expect(ports.issue.listSizeConflicts()).resolves.toEqual([conflict]);
   });
 
   it("requeues a needs-info task after a verified human reply", async () => {
@@ -243,7 +334,7 @@ describe("Controller", () => {
     });
   });
 
-  it("cleans up even when blocking an invalid runner result fails", async () => {
+  it("cleans up even when blocking an invalid runner result fails, and keeps the notice pending", async () => {
     const ports = makePorts({ schema_version: 1, run_id: "run-1", status: "succeeded" }, {
       issue: { markBlockedFailures: 1 },
     });
@@ -252,9 +343,90 @@ describe("Controller", () => {
 
     expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
     expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "collecting",
+      runner_cleanup_completed: true,
+      pending_notice: { kind: "blocked" },
+    });
+  });
+
+  it("keeps a blocked notice pending until GitHub accepts it, then finishes the run", async () => {
+    const ports = makePorts({ schema_version: 1, run_id: "run-1", status: "succeeded" }, {
+      issue: { markBlockedFailures: 1 },
+    });
+    const controller = new Controller(ports);
+    await expect(controller.tick()).rejects.toThrow("GitHub timeout while marking blocked");
+
+    await controller.reconcile("run-1");
+
+    expect(ports.issue.calls).toEqual(["markRunning", "markBlocked", "markBlocked"]);
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+    const record = ports.store.records.get("run-1");
+    expect(record).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+    expect(record?.pending_notice).toBeUndefined();
+  });
+
+  it("finishes a run as blocked with a recorded error when GitHub rejects the notice permanently", async () => {
+    const ports = makePorts({ schema_version: 1, run_id: "run-1", status: "succeeded" }, {
+      issue: { markBlockedError: githubError("Not Found", 404) },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.store.records.get("run-1")).toMatchObject({
       state: "blocked",
       runner_cleanup_completed: true,
+      notification_error: expect.stringContaining("Not Found"),
     });
+    expect(ports.store.records.get("run-1")?.pending_notice).toBeUndefined();
+  });
+
+  it("blocks a run whose PR creation GitHub rejects permanently and releases its runner", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      issue: { publishError: githubError("Validation Failed", 422) },
+    });
+
+    await expect(new Controller(ports).tick()).resolves.toBeUndefined();
+
+    expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markBlocked"]);
+    expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });
+  });
+
+  it("blocks a run after a bounded number of transient reconcile failures", async () => {
+    const ports = makePorts(undefined, { runner: { collectError: new Error("Docker daemon unavailable") } });
+    const controller = new Controller(ports);
+
+    await expect(controller.tick()).rejects.toThrow("Docker daemon unavailable");
+    for (let attempt = 2; attempt <= 4; attempt += 1) {
+      await expect(controller.reconcile("run-1")).rejects.toThrow("Docker daemon unavailable");
+    }
+    await controller.reconcile("run-1");
+
+    expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "blocked",
+      transient_failures: 5,
+      runner_cleanup_completed: true,
+    });
+  });
+
+  it("does not relaunch a retry before its persisted backoff has elapsed", async () => {
+    const ports = makePorts(retryableModelFailure("rate limited"));
+    const clock = { now: new Date("2026-07-31T00:00:00.000Z") };
+    const controller = new Controller({ ...ports, now: () => clock.now });
+    await controller.tick();
+
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "retry_wait",
+      next_attempt_at: "2026-07-31T00:00:30.000Z",
+    });
+    clock.now = new Date("2026-07-31T00:00:10.000Z");
+    await controller.retry("run-1");
+    expect(ports.runner.launches).toBe(1);
+
+    clock.now = new Date("2026-07-31T00:00:30.000Z");
+    await controller.retry("run-1");
+    expect(ports.runner.launches).toBe(2);
   });
 
   it("cleans up a launched runner when persisting the running state fails", async () => {
@@ -474,10 +646,23 @@ describe("Controller", () => {
     expect(ports.runner.launches).toBe(1);
   });
 
-  it("keeps the retry scheduled when persisting the atomic relaunch transition fails", async () => {
-    const ports = makePorts(retryableModelFailure("rate limited"));
+  it("names the last retryable cause in the notice when the retry limit is exhausted", async () => {
+    const ports = makePorts(retryableModelFailure("model API returned 529 overloaded"));
+    ports.limits.max_attempts = 1;
     const controller = new Controller(ports);
     await controller.tick();
+
+    await controller.retry("run-1");
+
+    expect(ports.issue.blocked.at(-1)?.message).toBe("Runner retry limit exhausted: model API returned 529 overloaded");
+  });
+
+  it("keeps the retry scheduled when persisting the atomic relaunch transition fails", async () => {
+    const ports = makePorts(retryableModelFailure("rate limited"));
+    const clock = { now: new Date("2026-07-31T00:00:00.000Z") };
+    const controller = new Controller({ ...ports, now: () => clock.now });
+    await controller.tick();
+    clock.now = new Date("2026-07-31T00:00:30.000Z");
     ports.store.failOnSaveCalls.add(ports.store.saveCalls + 1);
 
     await expect(controller.retry("run-1")).rejects.toThrow("state persistence failed");
@@ -507,7 +692,7 @@ describe("Controller", () => {
     const controller = new Controller(ports);
 
     await controller.tick();
-    currentTime = new Date("2026-07-31T00:00:20.000Z");
+    currentTime = new Date("2026-07-31T00:00:30.000Z");
     await controller.retry("execution-1");
 
     expect(ports.artifacts.requests.map(({ run_id }) => run_id)).toEqual(["execution-1", "execution-2"]);
@@ -524,7 +709,7 @@ describe("Controller", () => {
     });
     expect(ports.artifacts.requests[1]?.limits).toEqual({
       max_usd: 1,
-      max_wall_clock_seconds: 40,
+      max_wall_clock_seconds: 30,
       max_attempts: 3,
     });
   });

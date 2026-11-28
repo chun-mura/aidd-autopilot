@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { loadConfig, type ControllerConfig } from "../src/config.js";
-import { controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
+import { readPreparedBase } from "@aidd-autopilot/platform-docker";
+import { composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -27,10 +28,14 @@ async function configFile(overrides: Record<string, unknown> = {}): Promise<stri
     runner_model_token: "model-token",
     runner_model_auth_mode: "oauth",
     runner_image: "registry.example/aidd-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    runner_github_token_expires_at: "2099-01-01T00:00:00Z",
     repository_workspaces: { "owner/repo": "/work/repo" },
+    repository_model_data_policies: { "owner/repo": modelDataPolicy() },
     data_directory: "/private/controller",
     egress: "allowlist",
-    egress_allowlist: ["api.github.com"],
+    egress_allowlist: { publish: ["api.github.com"] },
+    proxy_image: `registry.example/aidd-proxy@sha256:${"f".repeat(64)}`,
+    container_runtime: process.execPath,
     ...overrides,
   })}\n`, { mode: 0o600 });
   await chmod(path, 0o600);
@@ -81,9 +86,102 @@ describe("controller configuration", () => {
     await expect(loadConfig(await configFile({
       repositories: ["owner/repo", "other/repo"],
       repository_workspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
+      repository_model_data_policies: { "owner/repo": modelDataPolicy(), "other/repo": modelDataPolicy() },
     }))).resolves.toMatchObject({
       repositoryWorkspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
     });
+  });
+
+  it("requires a runner token expiry in RFC3339 form", async () => {
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: undefined }))).rejects.toThrow("runner_github_token_expires_at");
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "tomorrow" }))).rejects.toThrow("runner_github_token_expires_at");
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "2099-01-01" }))).rejects.toThrow("runner_github_token_expires_at");
+    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "2099-01-01T00:00:00+09:00" }))).resolves.toMatchObject({
+      runnerGithubTokenExpiresAt: "2099-01-01T00:00:00+09:00",
+    });
+  });
+
+  it("requires a model data policy for every repository and rejects malformed policies", async () => {
+    await expect(loadConfig(await configFile({ repository_model_data_policies: undefined }))).rejects.toThrow("repository_model_data_policies");
+    await expect(loadConfig(await configFile({
+      repositories: ["owner/repo", "other/repo"],
+      repository_workspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
+    }))).rejects.toThrow("repository_model_data_policies");
+    await expect(loadConfig(await configFile({
+      repository_model_data_policies: { "owner/repo": { ...modelDataPolicy(), approved_on: "2026-02-30" } },
+    }))).rejects.toThrow("approved_on");
+    await expect(loadConfig(await configFile({
+      repository_model_data_policies: { "owner/repo": { classification: "internal", approved_on: "2026-11-01" } },
+    }))).rejects.toThrow("approved_by");
+    await expect(loadConfig(await configFile({
+      repository_model_data_policies: { "owner/repo": { ...modelDataPolicy(), extra: true } },
+    }))).rejects.toThrow("extra");
+  });
+
+  it("rejects unknown top-level configuration keys", async () => {
+    await expect(loadConfig(await configFile({ egres: "allowlist" }))).rejects.toThrow("unknown configuration key: egres");
+  });
+
+  it("accepts stage-scoped egress allowlists and rejects other shapes", async () => {
+    await expect(loadConfig(await configFile({ egress_allowlist: ["api.github.com"] }))).rejects.toThrow("egress_allowlist");
+    await expect(loadConfig(await configFile({ egress_allowlist: { build: ["example.com"] } }))).rejects.toThrow("egress_allowlist");
+    await expect(loadConfig(await configFile({ egress_allowlist: { deps: ["not a domain"] } }))).rejects.toThrow("egress_allowlist");
+    await expect(loadConfig(await configFile({ egress_allowlist: { deps: ["registry.example.test"], agent: [], publish: ["git.example.test"] } })))
+      .resolves.toMatchObject({
+        egressAllowlist: { deps: ["registry.example.test"], agent: [], publish: ["git.example.test"] },
+      });
+    await expect(loadConfig(await configFile({ egress_allowlist: undefined }))).resolves.toMatchObject({
+      egressAllowlist: { deps: [], agent: [], publish: [] },
+    });
+  });
+
+  it("exposes container, workspace, and ingest bounds with defaults", async () => {
+    await expect(loadConfig(await configFile())).resolves.toMatchObject({
+      containerCpus: 2,
+      workspaceSize: "2g",
+      tmpSize: "512m",
+      outputSize: "768m",
+      maxArtifactBytes: 64 * 1024 * 1024,
+      maxBundleBytes: 512 * 1024 * 1024,
+      maxArtifactFiles: 2000,
+      ingestTimeoutSeconds: 120,
+    });
+    await expect(loadConfig(await configFile({
+      container_cpus: 0.5,
+      workspace_size: "4g",
+      tmp_size: "1024m",
+      output_size: "128m",
+      max_artifact_bytes: 1024,
+      max_artifact_files: 10,
+      ingest_timeout_seconds: 30,
+    }))).resolves.toMatchObject({
+      containerCpus: 0.5,
+      workspaceSize: "4g",
+      tmpSize: "1024m",
+      outputSize: "128m",
+      maxArtifactBytes: 1024,
+      maxArtifactFiles: 10,
+      ingestTimeoutSeconds: 30,
+    });
+  });
+
+  it("accepts a byte suffix in Docker sizes and passes Docker a form it understands", async () => {
+    await expect(loadConfig(await configFile({ workspace_size: "4096b" }))).resolves.toMatchObject({ workspaceSize: "4096" });
+    await expect(loadConfig(await configFile({ container_memory: "2G" }))).resolves.toMatchObject({ containerMemory: "2G" });
+  });
+
+  it.each([
+    ["container_cpus", 0],
+    ["container_cpus", "2"],
+    ["workspace_size", "2gb"],
+    ["workspace_size", 2048],
+    ["tmp_size", ""],
+    ["output_size", "0m"],
+    ["max_artifact_bytes", 1.5],
+    ["max_artifact_files", 0],
+    ["ingest_timeout_seconds", -1],
+  ])("rejects an invalid %s", async (field, value) => {
+    await expect(loadConfig(await configFile({ [field]: value }))).rejects.toThrow(field);
   });
 
   it("requires an explicit runner model authentication mode", async () => {
@@ -93,6 +191,25 @@ describe("controller configuration", () => {
 
   it("rejects an unpinned runner image", async () => {
     await expect(loadConfig(await configFile({ runner_image: "aidd-runner:latest" }))).rejects.toThrow("digest");
+  });
+
+  it("rejects a mutable proxy image tag", async () => {
+    await expect(loadConfig(await configFile({ proxy_image: "aidd-proxy:latest" }))).rejects.toThrow("proxy_image");
+  });
+
+  it("requires and canonicalizes an absolute executable container runtime", async () => {
+    await expect(loadConfig(await configFile({ container_runtime: "docker" }))).rejects.toThrow("absolute");
+    const directory = await mkdtemp(join(tmpdir(), "aidd-runtime-"));
+    temporaryDirectories.push(directory);
+    const link = join(directory, "docker");
+    await symlink(process.execPath, link);
+
+    await expect(loadConfig(await configFile({ container_runtime: link }))).resolves.toMatchObject({
+      containerRuntime: await realpath(process.execPath),
+    });
+    const inert = join(directory, "not-executable");
+    await writeFile(inert, "no\n", { mode: 0o600 });
+    await expect(loadConfig(await configFile({ container_runtime: inert }))).rejects.toThrow("executable");
   });
 
   it("accepts the raw immutable Docker image ID emitted by the local build", async () => {
@@ -131,6 +248,43 @@ describe("shadow execution", () => {
     expect(shadow.predictedTerminalResult()).toEqual({ state: "succeeded", pr_body: "B" });
   });
 
+  it("predicts the size-conflict block of a tick without writing it to the real source", async () => {
+    class ConflictOnlyIssueSource extends RecordingIssueSource {
+      override async listQueued(): Promise<TaskRef[]> { return []; }
+      override async listSizeConflicts(): Promise<TaskRef[]> {
+        return [{ provider: "github", repository: "owner/repo", issue_number: 2 }];
+      }
+    }
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-shadow-conflict-")));
+    temporaryDirectories.push(directory);
+    const real = new ConflictOnlyIssueSource();
+    const shadow = new ShadowIssueSource(real);
+    const controller = new Controller({
+      issue: shadow,
+      runner: {
+        launch: async () => { throw new Error("no run is expected"); },
+        collect: async () => { throw new Error("no run is expected"); },
+        cleanup: async () => undefined,
+      },
+      store: new FileRunStore(join(directory, "runs")),
+      artifacts: new TestFileArtifacts(),
+      workflow: { id: "aidd", version: "1" },
+      runnerImageDigest: "sha256:shadow",
+      adapterVersions: { issue: "shadow-test", runner: "shadow-test" },
+      limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 },
+      workspace: () => ({ working_dir: join(directory, "workspace"), branch: "aidd/shadow", artifact_dir: directory }),
+      modelDataPolicy: () => modelDataPolicy(),
+    });
+
+    await controller.tick();
+
+    expect(real.mutations).toEqual([]);
+    expect(shadow.predictedTerminalResult()).toEqual({
+      state: "blocked",
+      message: "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.",
+    });
+  });
+
   it.each([
     ["a blocked launch", "launch" as const, 0],
     ["a thrown collection failure", "collect" as const, 1],
@@ -164,6 +318,7 @@ describe("shadow execution", () => {
         branch: "aidd/shadow",
         artifact_dir: artifactDirectory,
       }),
+      modelDataPolicy: () => modelDataPolicy(),
       createRunId: () => "run-shadow",
     });
 
@@ -190,6 +345,26 @@ describe("shadow execution", () => {
 });
 
 describe("production command gate", () => {
+  it("keeps composition and status working with an undersized output_size, and refuses dispatch naming the keys", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-size-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), outputSize: "256m" };
+
+    expect(() => composeController(config)).not.toThrow();
+    const status = captureStream();
+    await expect(runCli(["status"], { load: async () => config, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
+    expect(JSON.parse(status.text())).toEqual([]);
+
+    for (const command of ["tick", "dry-run"] as const) {
+      const result = await runGate(command, config);
+      expect(result.exitCode).toBe(1);
+      expect(result.calls).toEqual([]);
+      expect(result.stderr).toContain("output_size");
+      expect(result.stderr).toContain("max_bundle_bytes");
+      expect(result.stderr).toContain("max_artifact_bytes");
+    }
+  });
+
   it("reconciles cleanup before the production allowlist gate blocks dispatch", async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-release-gate-")));
     temporaryDirectories.push(directory);
@@ -274,7 +449,104 @@ describe("production command gate", () => {
     expect(stderr.text()).toContain(gateFailure);
   });
 
+  it("refuses dispatch when the runner token cannot outlive one run plus the margin", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-token-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), runnerGithubTokenExpiresAt: "2026-11-28T10:30:00Z" };
+
+    const result = await runGate("tick", config, { now: new Date("2026-11-28T10:00:00Z") });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("runner_github_token_expires_at");
+  });
+
+  it("refuses dispatch for a repository without an approved model data policy", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-policy-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), repositoryModelDataPolicies: {} };
+
+    const result = await runGate("tick", config);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("model_data_policy");
+  });
+
+  it("refuses dispatch when the container runtime is no longer executable", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-runtime-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), containerRuntime: join(directory, "removed-docker") };
+
+    const result = await runGate("tick", config);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("container_runtime is missing or not executable");
+  });
+
+  it("dry-run passes the same release gates as tick", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-dry-gate-")));
+    temporaryDirectories.push(directory);
+    const config = { ...controllerConfigAt(directory), egress: "open" as const };
+
+    const result = await runGate("dry-run", config);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.stderr).toContain("allowlist");
+  });
+
+  it("dry-run takes the same tick lock before launching anything", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-dry-lock-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const held = withTickLock(directory, async () => { await blocked; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+      const result = await runGate("dry-run", config);
+
+      expect(result.calls).toEqual([]);
+    } finally {
+      unblock?.();
+      await held;
+    }
+  });
+
 });
+
+async function runGate(
+  command: "tick" | "dry-run",
+  config: ControllerConfig,
+  options: { now?: Date } = {},
+): Promise<{ exitCode: number; calls: string[]; stderr: string }> {
+  const stateDirectory = join(config.dataDirectory, command === "dry-run" ? "shadow" : "production", "runs");
+  await mkdir(stateDirectory, { recursive: true });
+  const calls: string[] = [];
+  const stderr = captureStream();
+  const exitCode = await runCli([command], {
+    load: async () => config,
+    compose: () => ({
+      controller: {
+        reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
+        retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+        tick: async () => { calls.push("tick"); },
+      } as never,
+      pullRequestPolicy: {
+        assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
+      },
+      stateDirectory,
+    }),
+    stderr: stderr.stream,
+    stdout: captureStream().stream,
+    now: () => options.now ?? new Date("2026-11-28T10:00:00Z"),
+  });
+  return { exitCode, calls, stderr: stderr.text() };
+}
 
 describe("scheduled tick locking", () => {
   it("runs only one controller tick when launchd invocations overlap", async () => {
@@ -457,6 +729,92 @@ describe("scheduled tick locking", () => {
   });
 });
 
+describe("per-run failure isolation", () => {
+  it("keeps reconciling other runs after one run fails and reports the failure", async () => {
+    const calls: string[] = [];
+    const controller = {
+      reconcile: async (runId: string) => {
+        calls.push(`reconcile:${runId}`);
+        if (runId === "run-1") throw new Error("run-1 cannot be collected");
+      },
+      retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+    };
+
+    const failures = await reconcileExistingRuns(controller, [
+      { run_id: "run-1", state: "running" },
+      { run_id: "run-2", state: "collecting" },
+      { run_id: "run-3", state: "blocked", runner_cleanup_completed: false },
+      { run_id: "run-4", state: "blocked", pending_notice: { kind: "blocked", message: "notice" } },
+      { run_id: "run-5", state: "succeeded", runner_cleanup_completed: true },
+    ]);
+
+    expect(calls).toEqual(["reconcile:run-1", "reconcile:run-2", "reconcile:run-3", "reconcile:run-4"]);
+    expect(failures.map(({ run_id, error }) => [run_id, (error as Error).message])).toEqual([
+      ["run-1", "run-1 cannot be collected"],
+    ]);
+  });
+
+  it("keeps resuming other retry_wait runs after one retry fails", async () => {
+    const calls: string[] = [];
+    const controller = {
+      retry: async (runId: string) => {
+        calls.push(`retry:${runId}`);
+        if (runId === "run-4") throw new Error("run-4 relaunch rejected");
+      },
+    };
+
+    const failures = await resumeRetryWaitRuns(controller, [
+      { run_id: "run-4", state: "retry_wait" },
+      { run_id: "run-5", state: "retry_wait" },
+    ]);
+
+    expect(calls).toEqual(["retry:run-4", "retry:run-5"]);
+    expect(failures.map(({ run_id }) => run_id)).toEqual(["run-4"]);
+  });
+
+  it("still runs the release gates and dispatch when one run's reconciliation fails", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-run-isolation-")));
+    temporaryDirectories.push(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await writeFile(join(stateDirectory, "run-1.json"), JSON.stringify({
+      run_id: "run-1",
+      state: "running",
+      state_changed_at: "2026-08-01T00:00:00.000Z",
+      runner_cleanup_completed: false,
+    }));
+    const config = controllerConfigAt(directory);
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    const calls: string[] = [];
+    const stderr = captureStream();
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => config,
+      compose: () => ({
+        controller: {
+          reconcile: async (runId: string) => {
+            calls.push(`reconcile:${runId}`);
+            throw new Error("run-1 container unreachable");
+          },
+          retry: async () => undefined,
+          tick: async () => { calls.push("tick"); },
+        } as never,
+        pullRequestPolicy: {
+          assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
+        },
+        stateDirectory,
+      }),
+      stderr: stderr.stream,
+      stdout: captureStream().stream,
+      now: () => new Date("2026-11-28T10:00:00Z"),
+    });
+
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual(["reconcile:run-1", "protect:owner/repo:main", "tick"]);
+    expect(stderr.text()).toContain("run-1 container unreachable");
+  });
+});
+
 describe("filesystem and repository boundaries", () => {
   it("rejects a symlink as the controller data directory", async () => {
     const directory = await mkdtemp(join(tmpdir(), "aidd-controller-data-"));
@@ -479,32 +837,27 @@ describe("filesystem and repository boundaries", () => {
     await expect(verifyWorkspaceRepository(repository, "other/repo")).resolves.toBeUndefined();
   });
 
-  it("creates and removes a self-contained checkout for each run", async () => {
+  it("prepares a fixed base bundle of the default branch without writing into the source tree", async () => {
+    const remote = await mkdtemp(join(tmpdir(), "aidd-controller-remote-"));
     const repository = await mkdtemp(join(tmpdir(), "aidd-controller-source-"));
     const worktreeRoot = await mkdtemp(join(tmpdir(), "aidd-controller-worktrees-"));
-    temporaryDirectories.push(repository, worktreeRoot);
+    temporaryDirectories.push(remote, repository, worktreeRoot);
+    await run("git", ["init", "-b", "main", remote]);
+    await run("git", ["-C", remote, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "base"]);
+    const baseSha = (await execText("git", ["-C", remote, "rev-parse", "HEAD"])).trim();
     await run("git", ["init", "-b", "main", repository]);
-    await run("git", ["-C", repository, "config", "user.email", "test@example.test"]);
-    await run("git", ["-C", repository, "config", "user.name", "Test"]);
-    await writeFile(join(repository, "README.md"), "base\n");
-    await run("git", ["-C", repository, "add", "README.md"]);
-    await run("git", ["-C", repository, "commit", "-m", "base"]);
-    await run("git", ["-C", repository, "remote", "add", "origin", "git@github.com:owner/repo.git"]);
-    await run("git", ["-C", repository, "update-ref", "refs/remotes/origin/main", "HEAD"]);
-    await run("git", ["-C", repository, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
-    const manager = new GitWorkspaceManager({ "owner/repo": repository }, worktreeRoot);
+    const sourceBefore = await execText("git", ["-C", repository, "status", "--porcelain", "--ignored"]);
+    const target = join(worktreeRoot, "run-1");
 
-    const first = await manager.prepare({ repository: "owner/repo", runId: "run-1", branch: "aidd/owner-repo-1-run-1" });
-    const second = await manager.prepare({ repository: "owner/repo", runId: "run-2", branch: "aidd/owner-repo-1-run-2" });
+    const prepared = await prepareBaseBundle({ repositoryDirectory: repository, remote, repository: "owner/repo", target });
 
-    expect(first).not.toBe(second);
-    await expect(stat(join(first, "README.md"))).resolves.toBeDefined();
-    expect((await stat(join(first, ".git"))).isDirectory()).toBe(true);
-    await manager.cleanup("run-1");
-    await expect(stat(first)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(stat(second)).resolves.toBeDefined();
-    const retried = await manager.prepare({ repository: "owner/repo", runId: "run-1", branch: "aidd/owner-repo-1-run-1" });
-    await expect(stat(join(retried, "README.md"))).resolves.toBeDefined();
+    expect(prepared).toEqual({ directory: target, baseSha });
+    const record = JSON.parse(await readFile(join(target, "base.json"), "utf8")) as Record<string, unknown>;
+    expect(record).toMatchObject({ schema_version: 1, repository: "owner/repo", base_sha: baseSha });
+    await expect(readPreparedBase(target, "owner/repo")).resolves.toMatchObject({ base_sha: baseSha });
+    expect((await stat(join(target, "input", "base.bundle"))).mode & 0o777).toBe(0o400);
+    expect(await execText("git", ["-C", repository, "status", "--porcelain", "--ignored"])).toBe(sourceBefore);
+    await expect(stat(join(target, "base.git"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 
@@ -517,10 +870,15 @@ function run(command: string, arguments_: string[]): Promise<void> {
   return new Promise((resolve, reject) => execFile(command, arguments_, (error) => error === null ? resolve() : reject(error)));
 }
 
+function execText(command: string, arguments_: string[]): Promise<string> {
+  return new Promise((resolve, reject) => execFile(command, arguments_, (error, stdout) => error === null ? resolve(stdout) : reject(error)));
+}
+
 class RecordingIssueSource implements IssueSource {
   readonly mutations: string[] = [];
   private readonly task: TaskRef = { provider: "github", repository: "owner/repo", issue_number: 1 };
   async listQueued(): Promise<TaskRef[]> { return [this.task]; }
+  async listSizeConflicts(): Promise<TaskRef[]> { return []; }
   async listResumable(): Promise<TaskRef[]> { return []; }
   async questionRoundCount(): Promise<number> { return 0; }
   async fetchContext(): Promise<IssueContext> { return { title: "T", body: "B", comments: [] }; }
@@ -532,22 +890,36 @@ class RecordingIssueSource implements IssueSource {
   async markDone(): Promise<void> { this.mutations.push("done"); }
 }
 
+function modelDataPolicy() {
+  return { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
+}
+
 function controllerConfigAt(dataDirectory: string): ControllerConfig {
   return {
     repositories: ["owner/repo"],
     controllerGithubToken: "controller-token",
     runnerGithubToken: "runner-token",
+    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
     runnerModelToken: "model-token",
     runnerModelAuthMode: "oauth",
     runnerImage: `sha256:${"a".repeat(64)}`,
     repositoryWorkspaces: { "owner/repo": join(dataDirectory, "source") },
+    repositoryModelDataPolicies: { "owner/repo": modelDataPolicy() },
     dataDirectory,
     egress: "allowlist",
-    egressAllowlist: [],
-    proxyImage: "proxy:latest",
-    containerRuntime: "docker",
+    egressAllowlist: { deps: [], agent: [], publish: [] },
+    proxyImage: `proxy@sha256:${"b".repeat(64)}`,
+    containerRuntime: process.execPath,
+    containerCpus: 2,
     containerMemory: "1g",
     containerPidsLimit: 64,
+    workspaceSize: "2g",
+    tmpSize: "512m",
+    outputSize: "768m",
+    maxArtifactBytes: 64 * 1024 * 1024,
+    maxBundleBytes: 512 * 1024 * 1024,
+    maxArtifactFiles: 2000,
+    ingestTimeoutSeconds: 120,
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
   };
 }

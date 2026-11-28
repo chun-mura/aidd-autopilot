@@ -1,14 +1,24 @@
 import { spawn } from "node:child_process";
 import type { ModelExecution, ModelExecutor } from "./model-executor.js";
 
-export class ClaudeCodeExecutor implements ModelExecutor {
-  private readonly run: (input: { prompt: string; cwd: string; maxTurns: number }) => Promise<ProcessResult>;
+export interface ModelCredential {
+  /** Environment variable the claude process reads, e.g. CLAUDE_CODE_OAUTH_TOKEN. */
+  name: "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_API_KEY";
+  value: string;
+}
 
-  constructor(options: { run?: (input: { prompt: string; cwd: string; maxTurns: number }) => Promise<ProcessResult> } = {}) {
-    this.run = options.run ?? runClaude;
+export class ClaudeCodeExecutor implements ModelExecutor {
+  private readonly run: (input: { prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }) => Promise<ProcessResult>;
+
+  constructor(options: {
+    run?: (input: { prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }) => Promise<ProcessResult>;
+    /** Passed only to the claude child process. It is never placed in the workflow's own environment. */
+    modelCredential?: ModelCredential;
+  } = {}) {
+    this.run = options.run ?? ((input) => runClaude(input, options.modelCredential));
   }
 
-  async execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number }): Promise<ModelExecution> {
+  async execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }): Promise<ModelExecution> {
     let completed: ProcessResult;
     try {
       completed = await this.run(input);
@@ -53,10 +63,36 @@ export interface ProcessResult {
   stderr: string;
 }
 
-function runClaude(input: { prompt: string; cwd: string; maxTurns: number }): Promise<ProcessResult> {
+/**
+ * Reads the model credential the runner handed over, then removes it from this process's
+ * environment. Only the claude child receives it again, through its own environment block.
+ */
+export function takeModelCredential(environment: NodeJS.ProcessEnv): ModelCredential | undefined {
+  const value = environment[WORKFLOW_MODEL_TOKEN];
+  const name = environment[WORKFLOW_MODEL_ENV];
+  delete environment[WORKFLOW_MODEL_TOKEN];
+  delete environment[WORKFLOW_MODEL_ENV];
+  if (value === undefined || value.length === 0) return undefined;
+  if (name !== "CLAUDE_CODE_OAUTH_TOKEN" && name !== "ANTHROPIC_API_KEY") {
+    throw new Error("Workflow model credential name is not supported");
+  }
+  return { name, value };
+}
+
+const WORKFLOW_MODEL_TOKEN = "AIDD_WORKFLOW_MODEL_TOKEN";
+const WORKFLOW_MODEL_ENV = "AIDD_WORKFLOW_MODEL_ENV";
+
+function runClaude(
+  input: { prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number },
+  modelCredential?: ModelCredential,
+): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn("claude", ["-p", "--output-format", "json", "--max-turns", String(input.maxTurns)], {
+    const environment: NodeJS.ProcessEnv = { ...process.env };
+    delete environment[WORKFLOW_MODEL_TOKEN];
+    if (modelCredential !== undefined) environment[modelCredential.name] = modelCredential.value;
+    const child = spawn("claude", buildClaudeArguments(input), {
       cwd: input.cwd,
+      env: environment,
       stdio: ["pipe", "pipe", "pipe"],
     });
     const stdout: Buffer[] = [];
@@ -69,6 +105,23 @@ function runClaude(input: { prompt: string; cwd: string; maxTurns: number }): Pr
     });
     child.stdin.end(input.prompt);
   });
+}
+
+export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number }): string[] {
+  if (!Number.isFinite(input.maxBudgetUsd) || input.maxBudgetUsd <= 0) {
+    throw new Error("Claude max budget must be positive");
+  }
+  return [
+    "-p", "--output-format", "json",
+    "--max-turns", String(input.maxTurns),
+    "--max-budget-usd", String(input.maxBudgetUsd),
+    "--permission-mode", "acceptEdits",
+    "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash",
+    "--disallowedTools", "WebFetch,WebSearch",
+    // No MCP server may be attached: the workflow has no connector, browser, or network tool.
+    "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
+    "--no-session-persistence",
+  ];
 }
 
 function isClaudeError(stdout: string): boolean {

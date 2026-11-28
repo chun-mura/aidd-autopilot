@@ -44,13 +44,14 @@ async function fixtureSystem(name: string) {
     issue,
     runner: new FixtureRunner(fixture),
     store: runStore,
-    artifacts: new FixtureArtifacts(),
+    artifacts: new FixtureArtifacts(fixture.result),
     workflow: { id: "aidd", version: "1" },
     runnerImageDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     adapterVersions: { issue: "fixture-1", runner: "fixture-1" },
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
     workspace: (_task, runId) => ({ branch: "aidd/issue-1", artifact_dir: `/artifacts/${runId}` }),
     createRunId: () => "run-1",
+    modelDataPolicy: () => ({ classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" }),
     now: () => new Date("2026-08-01T00:00:00.000Z"),
   });
   return {
@@ -67,6 +68,7 @@ class FixtureIssue implements IssueSource {
   private readonly task: TaskRef = { provider: "github", repository: "owner/repo", issue_number: 1 };
   visibleState(): string { return this.state; }
   async listQueued(): Promise<TaskRef[]> { return [this.task]; }
+  async listSizeConflicts(): Promise<TaskRef[]> { return []; }
   async listResumable(): Promise<TaskRef[]> { return []; }
   async questionRoundCount(): Promise<number> { return 0; }
   async fetchContext(): Promise<IssueContext> { return { title: "fixture", body: "fixture", comments: [] }; }
@@ -86,8 +88,9 @@ class FixtureRunStore implements RunStore {
 }
 
 class FixtureArtifacts implements RunArtifacts {
+  constructor(private readonly result: RunResult | undefined) {}
   async writeRequest(request: RunRequest): Promise<string> { return `/artifacts/${request.run_id}/request.json`; }
-  async readResult(): Promise<unknown> { return undefined; }
+  async readResult(): Promise<unknown> { return this.result; }
   async writeResult(): Promise<void> {}
 }
 

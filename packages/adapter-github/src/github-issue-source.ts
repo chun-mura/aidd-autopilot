@@ -132,12 +132,16 @@ export class GitHubIssueSource implements IssueSource {
   }
 
   async listQueued(): Promise<TaskRef[]> {
-    return this.listByLabel("aidd:run");
+    return (await this.listByLabel("aidd:run")).tasks;
+  }
+
+  async listSizeConflicts(): Promise<TaskRef[]> {
+    return (await this.listByLabel("aidd:run")).conflicts;
   }
 
   async listResumable(): Promise<TaskRef[]> {
     const resumable: TaskRef[] = [];
-    for (const task of await this.listByLabel("aidd:needs-info")) {
+    for (const task of (await this.listByLabel("aidd:needs-info")).tasks) {
       const comments = await this.listComments(task);
       let lastQuestion = -1;
       comments.forEach((comment, index) => {
@@ -158,8 +162,13 @@ export class GitHubIssueSource implements IssueSource {
     return (await this.listComments(task)).filter((comment) => comment.body?.includes(QUESTION_MARKER) === true).length;
   }
 
-  private async listByLabel(label: "aidd:run" | "aidd:needs-info"): Promise<TaskRef[]> {
-    const queued: TaskRef[] = [];
+  /**
+   * Read-only. Issues with more than one size label are returned as conflicts, not as tasks, so one
+   * bad Issue never stops the listing for the others and nothing is written to GitHub here.
+   */
+  private async listByLabel(label: "aidd:run" | "aidd:needs-info"): Promise<{ tasks: TaskRef[]; conflicts: TaskRef[] }> {
+    const tasks: TaskRef[] = [];
+    const conflicts: TaskRef[] = [];
     for (const repository of this.repositories) {
       const { owner, repo } = parseRepository(repository);
       for (let page = 1; ; page += 1) {
@@ -170,17 +179,19 @@ export class GitHubIssueSource implements IssueSource {
         });
         for (const issue of issues) {
           if (issue.pull_request !== undefined) continue;
-          queued.push({
-            provider: "github",
-            repository,
-            issue_number: issue.number,
-            display_name: issue.title,
-          });
+          const task: TaskRef = { provider: "github", repository, issue_number: issue.number, display_name: issue.title };
+          const sizes = sizeLabels(issue.labels);
+          if (sizes.length > 1) {
+            conflicts.push(task);
+            continue;
+          }
+          const size = sizes[0];
+          tasks.push({ ...task, ...(size === undefined ? {} : { size }) });
         }
         if (issues.length < 100) break;
       }
     }
-    return queued;
+    return { tasks, conflicts };
   }
 
   async fetchContext(task: TaskRef): Promise<IssueContext> {
@@ -199,7 +210,7 @@ export class GitHubIssueSource implements IssueSource {
       comments: comments.map((comment) => ({
         author: comment.user?.login ?? "ghost",
         body: comment.body ?? "",
-      })),
+      })).filter((_comment, index) => isTrustedAssociation(comments[index]?.author_association)),
     };
   }
 
@@ -362,6 +373,14 @@ function isAiddStateLabel(label: string): boolean {
 
 function isTrustedAssociation(association: string | undefined): boolean {
   return association === "OWNER" || association === "MEMBER" || association === "COLLABORATOR";
+}
+
+/** Distinct size labels, case-insensitively. More than one means the Issue is in conflict. */
+function sizeLabels(labels: GitHubIssue["labels"]): Array<"S" | "M" | "L"> {
+  return [...new Set(labels.flatMap((label) => {
+    const match = /^aidd:size-([sml])$/i.exec(labelName(label) ?? "");
+    return match?.[1] === undefined ? [] : [match[1].toUpperCase() as "S" | "M" | "L"];
+  }))];
 }
 
 function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "done"): string {

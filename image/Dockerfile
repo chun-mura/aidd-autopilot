@@ -12,34 +12,51 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && apt-get update && apt-get install -y gh \
  && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code@2.1.207
+RUN npm install -g @anthropic-ai/claude-code@2.1.216
 
-RUN useradd -m runner
-# Pre-create /work owned by runner so clones and bind mounts work on hosts
-# where the directory would otherwise default to root ownership.
-RUN mkdir -p /work && chown runner /work
-USER runner
-ENV HOME=/home/runner
+# Fixed identities. The coordinator (uid 10000) runs the publish stage and holds no model or
+# GitHub credential at rest. The workflow (uid 10001) is the only identity that runs the model
+# child, and it owns the workspace tmpfs. Both avoid the node image's uid 1000.
+RUN groupadd --system --gid 10000 coordinator \
+ && useradd --system --uid 10000 --gid 10000 --home-dir /home/coordinator --no-create-home coordinator \
+ && groupadd --system --gid 10001 workflow \
+ && useradd --system --uid 10001 --gid 10001 --home-dir /home/workflow --no-create-home workflow
 
-# Plugin source snapshots and their upstream commits are fixed by
-# image/vendor/LOCK.json. The marketplace-name overlay only adapts the
-# upstream development manifest to aidd's dependency name; the immutable
-# vendor copy remains available for lock verification and provenance.
-COPY --chown=runner image/vendor/ /opt/aidd-autopilot/vendor/
-RUN cp -R /opt/aidd-autopilot/vendor/superpowers /opt/aidd-autopilot/superpowers-marketplace \
+# Mount points for the stages. The root filesystem is read-only at run time, so every place a
+# stage writes is a tmpfs or volume mounted by the host, and these directories only anchor them.
+RUN mkdir -p /workspace /run/aidd-input /run/aidd-output /run/aidd-publish /run/aidd-test-remote \
+      /quarantine /scratch /claude-config /home/coordinator /home/workflow \
+ && chmod 0755 /workspace /run/aidd-input /run/aidd-output /run/aidd-publish /run/aidd-test-remote \
+      /quarantine /scratch /claude-config /home/coordinator /home/workflow
+
+# Plugin sources are fixed by image/vendor/LOCK.json. The marketplace-name overlay only adapts the
+# upstream development manifest to aidd's dependency name; the immutable vendor copy remains
+# available for lock verification and provenance.
+#
+# The plugins are installed into a seed directory, not into a home directory. At run time the
+# agent stage copies this seed onto a tmpfs, because the image root filesystem is read-only.
+ENV CLAUDE_CONFIG_DIR=/opt/claude-seed
+COPY image/vendor/ /opt/aidd-autopilot/vendor/
+RUN mkdir -p /opt/claude-seed \
+ && cp -R /opt/aidd-autopilot/vendor/superpowers /opt/aidd-autopilot/superpowers-marketplace \
  && python3 -c 'import json; p="/opt/aidd-autopilot/superpowers-marketplace/.claude-plugin/marketplace.json"; d=json.load(open(p)); d["name"]="superpowers-marketplace"; open(p,"w").write(json.dumps(d))' \
  && claude plugin marketplace add /opt/aidd-autopilot/superpowers-marketplace \
  && claude plugin marketplace add /opt/aidd-autopilot/vendor/aidd \
  && claude plugin install superpowers@superpowers-marketplace \
- && claude plugin install aidd@aidd
+ && claude plugin install aidd@aidd \
+ && chmod -R a+rX /opt/claude-seed
 
-# The runner and workflow are bundled by scripts/build-image.sh before the
-# Docker build. GitHub Issue/PR code is deliberately absent from this image.
-COPY --chown=runner packages/runner/dist/cli.js /opt/aidd-autopilot/runner.js
-COPY --chown=runner packages/workflow-aidd/dist/cli.js /opt/aidd-autopilot/workflow.js
+# The runner, the ingest and publish stages, and the workflow are bundled by scripts/build-image.sh
+# before the Docker build. GitHub Issue/PR code is deliberately absent from this image.
+COPY packages/runner/dist/cli.js /opt/aidd-autopilot/runner.js
+COPY packages/runner/dist/ingest.js /opt/aidd-autopilot/ingest.js
+COPY packages/runner/dist/publish.js /opt/aidd-autopilot/publish.js
+COPY packages/workflow-aidd/dist/cli.js /opt/aidd-autopilot/workflow.js
 COPY packages/workflow-aidd/assets/ /opt/assets/
-ENV AIDD_RUNNER_WORKFLOW_COMMAND=/usr/local/bin/node
-ENV AIDD_RUNNER_WORKFLOW_ARGUMENTS='["/opt/aidd-autopilot/workflow.js"]'
 
-WORKDIR /work
+# Default identity is the coordinator. Every stage sets its own user at run time, and the agent
+# stage's parent runs as root only to switch the workflow child to uid 10001.
+ENV HOME=/home/coordinator
+WORKDIR /workspace
+USER 10000:10000
 ENTRYPOINT ["node", "/opt/aidd-autopilot/runner.js"]
