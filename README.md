@@ -176,13 +176,15 @@ scripts/build-image.sh                                # LOCK.json と vendor の
 - 上げる前に確認すること:
   - 新しい版の `.claude-plugin/plugin.json` の `dependencies`。依存する superpowers の版が上がったら、
     superpowers も同じ手順で上げる
-  - `packages/workflow-aidd/assets/prompts/*.md` が参照する `aidd:<name>` (skill / agent) と
-    `superpowers:<name>` が、新しい vendor tree に存在すること。
-    `grep -rn "aidd:\|superpowers:" packages/workflow-aidd/assets` で一覧できる
+  - `packages/workflow-aidd` (prompts、src、test) が参照する `aidd:<name>` と `superpowers:<name>` が、
+    新しい vendor tree の skill / command / agent に存在すること。これは
+    `tests/e2e/workflow-references.test.ts` が検査する (`npm run test:e2e`)。
+    参照を直したら、このテストが通ることを確かめる
   - 実 Docker の境界試験 (`npm run test:docker`) を、再ビルドした image で通すこと
 - `image/vendor` と LOCK.json を手で編集しない。手で直すと `build-image.sh` が不一致で止まる
 - 更新が強制終了 (SIGKILL など trap できない終了) で途中で止まると、`image/vendor` と LOCK.json が
-  新旧混在になることがある。`build-image.sh` は不一致で止まる。その場合は次で作業前の状態に戻す
+  新旧混在になることがある。`build-image.sh` は不一致で止まる (中断状態の各段階が拒否されることと、
+  次の復旧で元の pin に戻ることは `tests/e2e/update-vendor-interrupt.test.ts` が検査する)。その場合は次で作業前の状態に戻す
   (`image/vendor` 以外の未コミット変更は触らない):
 
   ```bash
