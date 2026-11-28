@@ -36,6 +36,8 @@ npm --prefix apps/controller run build
 bin/aidd-autopilot controller tick
 bin/aidd-autopilot controller status
 bin/aidd-autopilot controller dry-run
+bin/aidd-autopilot controller stop --reason "<reason>"   # emergency stop: block dispatch, end in-flight runs as blocked
+bin/aidd-autopilot controller resume                      # only after no unfinished run and no labeled resource remains
 scripts/install-launchd.sh
 ```
 
@@ -74,6 +76,10 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   size-bounded regular files. A zero-commit success and any change to an automatically executed
   path are rejected.
 - Every `RunRecord` pins workflow version, runner image digest, and adapter versions.
+- An emergency stop (`controller stop`) writes `emergency-stop.json` before it touches any run. While
+  the marker exists, tick and dry-run refuse dispatch; reconcile and cleanup still run. A stopped run
+  is cleaned up first and then blocked with the reason; it is never published. Resume is refused
+  while any run is unfinished or any labeled Docker resource remains. Launchd is not unloaded.
 - Restart reconciliation and terminal cleanup must remain available even when a release gate
   blocks new dispatch. Cleanup removes every container, volume, and network that carries the run
   label, and counts the leftovers afterwards.
