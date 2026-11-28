@@ -423,7 +423,7 @@ export class Controller {
       // A pull request opened before the stop stays open for the operator, who is told its URL. The issue is blocked.
       const stoppedBeforeDone = await this.activeStop();
       if (stoppedBeforeDone !== undefined) {
-        await this.stopRun(record.run_id, stoppedBeforeDone);
+        await this.stopRun(record.run_id, `${stoppedBeforeDone}; pull request ${pullRequestUrl} stays open`);
         return;
       }
       await this.dependencies.issue.markDone(task, pullRequestUrl, record.run_id);
