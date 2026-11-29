@@ -38,7 +38,7 @@
 | 読む経路 | controller が GitHub の Contents API で読む | 予算が request を作る前に決まり、今の処理順 (request の作成 → launch の中で workspace の準備) を変えずに済む。controller token の Contents read で足りる |
 | ファイルが無いとき | 既定値で動く (base は default branch、limits はホストの値) | 今の利用を壊さず、導入の手間を増やさない |
 | ホストの上限を超える値 | 拒否する (丸めない) | 黙って丸めると、宣言した予算と実際の予算が食い違って気づけない |
-| 不正な設定の扱い | その Issue を blocked にし、理由をコメントする | 既存の size ラベル衝突 (`packages/core/src/controller.ts:67-84`) と同じ。他のリポジトリは止めない |
+| 不正な設定の扱い | その Issue を blocked にし、理由をコメントする | 既存の size ラベル衝突 (`packages/core/src/controller.ts:67-84`) と同じ。blocked の Issue は `aidd:run` の一覧から外れるので、他のリポジトリを止め続けない |
 
 ### 採らなかった案
 
@@ -114,7 +114,7 @@
 - `runRequestSchema.workspace` に任意の `base_branch` (空でない文字列) を足す。`schema_version` は 1 のまま (任意項目の追加で、古い request も検証を通る)。
 - runner も container の中で request を検証する (`packages/runner/src/runner.ts:365`、`packages/platform-docker/src/staged-runner.ts:823`)。`additionalProperties: false` のため、古い runner image は新しい request を拒否する。**controller の更新と同時に runner image を作り直し、config の digest を更新する。** README の更新手順に書く。
 - RunRecord に任意の `repository_config` を足す。無い記録も今までどおり読める。
-- `dry-run` は解決結果を予測の出力に含める。
+- `ControllerDependencies` には任意の `repositoryConfig: (repository) => RepositoryConfigResolution` を足す。production の `composeController` は必ず渡す。渡さない組み立て (既存の単体試験や docker 試験の補助) では、ホストの `limits` を使い `base_branch` を付けない、古い request と同じ挙動になる。`ControllerSystem` には必須の `repositoryConfigs` (ゲートが tick ごとに `load()` する) を足す。
 
 ## 試験
 
@@ -127,7 +127,7 @@
   - base64 のデコード、64 KiB を超える → 不正、`type` が `dir` / `symlink` / `submodule` → 不正
   - Contents API を **ref なし**で呼ぶ
 - controller (core の単体)
-  - 不正な設定のリポジトリの Issue が blocked になり、同じ tick で他のリポジトリの Issue は処理が進む
+  - 不正な設定のリポジトリの Issue が blocked になり、runner を起動しない (blocked の Issue は `aidd:run` の一覧から外れるので、次の tick で他の Issue が処理される)
   - 解決した limits と `base_branch` が request・`task_limits`・`repository_config` に入る
   - retry で設定を読み直さない
 - 準備と PR (controller アプリの試験と e2e)
