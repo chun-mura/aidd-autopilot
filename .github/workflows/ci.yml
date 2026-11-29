@@ -32,6 +32,16 @@ jobs:
           node-version: 22
           cache: npm
 
+      # The controller refuses a data directory whose ancestors are group/other writable. Linux /tmp
+      # is 1777, so tests would fail there for that rule, not for a defect. Use a private TMPDIR
+      # instead of weakening the rule; the stat output shows each ancestor's mode if this fails.
+      - name: Use a private temporary directory
+        run: |
+          install -d -m 700 "$HOME/aidd-tmp"
+          d="$HOME/aidd-tmp"
+          while [ "$d" != / ]; do stat -c '%a %U %n' "$d"; d=$(dirname "$d"); done
+          echo "TMPDIR=$HOME/aidd-tmp" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         run: npm ci
 
