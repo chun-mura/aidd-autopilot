@@ -535,6 +535,7 @@ export class Controller {
       ...rest,
       state: "blocked",
       state_changed_at: this.now().toISOString(),
+      block_reason: notice.message,
       ...(notificationError === undefined ? {} : { notification_error: notificationError }),
     };
     await this.dependencies.store.save(terminal);

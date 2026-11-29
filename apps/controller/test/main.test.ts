@@ -358,7 +358,7 @@ describe("production command gate", () => {
     expect(() => composeController(config)).not.toThrow();
     expect(composeController(config).repositoryConfigs).toBeDefined();
     const status = captureStream();
-    await expect(runCli(["status"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
+    await expect(runCli(["status", "--json"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
     expect(JSON.parse(status.text())).toEqual([]);
 
     for (const command of ["tick", "dry-run"] as const) {
@@ -498,7 +498,7 @@ describe("production command gate", () => {
     expect((await stat(quarantined)).mode & 0o777).toBe(0o600);
 
     const status = captureStream();
-    const statusExitCode = await runCli(["status"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream });
+    const statusExitCode = await runCli(["status", "--json"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream });
     expect(statusExitCode).toBe(0);
     expect(JSON.parse(status.text()).map((record: { run_id: string }) => record.run_id)).toEqual(["run-healthy"]);
   });

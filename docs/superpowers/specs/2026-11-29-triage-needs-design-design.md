@@ -131,7 +131,7 @@ PR 本文に足す文 (`overrideNotice`):
 - **集計**: `prune` が終わった run の記録を消すので、集計は検証期間の run を対象にし、結果を `docs/verification/` に残す。needs_info で止まった run には `design_decision` が無い。
 
   ```bash
-  bin/aidd-autopilot controller status \
+  bin/aidd-autopilot controller status --json \
     | jq '[.[] | .result.artifacts.design_decision // empty | fromjson] | group_by(.row) | map({row: .[0].row, count: length, needs_design: (map(select(.needs_design)) | length)})'
   ```
 

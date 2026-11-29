@@ -140,7 +140,8 @@ runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339
 | コマンド | 用途 |
 |---|---|
 | `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
-| `bin/aidd-autopilot controller status` | 状況を確認する |
+| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・release 設定・container runtime・image pin) だけ確認し、workspace と GitHub 側は `dry-run` で確認する |
+| `bin/aidd-autopilot controller status --json` | RunRecord の JSON 配列を出す (従来の出力と同じ) |
 | `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
 
 shadow 実行は request、event、予測 result を owner-only の artifact directory に残すが、ラベル変更、
@@ -182,7 +183,7 @@ bin/aidd-autopilot controller stop --reason "<理由>"
 停止中の挙動:
 
 - `tick` と `dry-run` は新規 dispatch を拒否する。reconcile と cleanup は動く。launchd・systemd の timer は止めない
-- `status` は停止中であることを stderr に出す
+- `status` は停止中であることを表の先頭に出す (`--json` では stderr に出す)
 - 同じ理由での再実行は安全。marker は残し、未完了 run だけを止める
 
 停止後の確認: 停止が publish の後に始まった場合、branch (`aidd/...-<run_id>`) が remote に残ることがある。

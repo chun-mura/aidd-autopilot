@@ -643,6 +643,20 @@ describe("Controller", () => {
     expect(ports.store.records.get("run-1")?.state).toBe("blocked");
   });
 
+  it("keeps the delivered block message on the blocked record so status can show why", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { launchError: new Error("runner launch timeout") },
+    });
+
+    await new Controller(ports).tick();
+
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "blocked",
+      block_reason: "Runner launch failed: runner launch timeout",
+    });
+    expect(ports.store.records.get("run-1")?.pending_notice).toBeUndefined();
+  });
+
   it("blocks a launcher response whose run id differs from the persisted request", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
       runner: { launchedRun: { run_id: "run-other" } },

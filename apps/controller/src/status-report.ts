@@ -1,0 +1,165 @@
+import type { RunRecord, RunState } from "@aidd-autopilot/core";
+import type { EmergencyStopMarker } from "./emergency-stop.js";
+
+/** A dispatch gate that refuses new runs, as the first failing gate reports it. Undefined means every checked gate passed. */
+export interface RefusedGate {
+  gate: string;
+  message: string;
+}
+
+export interface StatusReportInput {
+  records: readonly RunRecord[];
+  now: Date;
+  emergencyStop?: EmergencyStopMarker | undefined;
+  gate: RefusedGate | undefined;
+}
+
+/** Terminal runs that still need a human look are listed for this long after they change state. */
+const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+const TERMINAL_STATES: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed"]);
+const ATTENTION_TERMINAL_STATES: ReadonlySet<RunState> = new Set(["needs_info", "blocked", "failed"]);
+const REASON_WIDTH = 50;
+const NOT_RECORDED = "-";
+
+const WIDE_CHARACTER = /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/u;
+
+/** Counts runs by the group a human reads them in. Collecting and starting count as running. */
+export function countByGroup(records: readonly RunRecord[]): Record<"running" | "waiting" | "needs_info" | "blocked" | "failed" | "done", number> {
+  const counts = { running: 0, waiting: 0, needs_info: 0, blocked: 0, failed: 0, done: 0 };
+  for (const record of records) {
+    switch (record.state) {
+      case "starting":
+      case "running":
+      case "collecting":
+        counts.running += 1;
+        break;
+      case "queued":
+      case "retry_wait":
+        counts.waiting += 1;
+        break;
+      case "needs_info":
+        counts.needs_info += 1;
+        break;
+      case "blocked":
+        counts.blocked += 1;
+        break;
+      case "failed":
+        counts.failed += 1;
+        break;
+      case "succeeded":
+        counts.done += 1;
+        break;
+    }
+  }
+  return counts;
+}
+
+/** Runs that are still going, plus terminal runs that need attention and changed within the recent window. */
+function attentionRecords(records: readonly RunRecord[], now: Date): RunRecord[] {
+  return records.filter((record) => {
+    if (!TERMINAL_STATES.has(record.state)) return true;
+    if (!ATTENTION_TERMINAL_STATES.has(record.state)) return false;
+    return now.getTime() - Date.parse(record.state_changed_at) <= RECENT_WINDOW_MS;
+  });
+}
+
+/** Elapsed time from the start to now (live runs) or to the last state change (terminal runs). */
+function elapsedOf(record: RunRecord, now: Date): string {
+  const start = Date.parse(record.started_at ?? record.state_changed_at);
+  const end = TERMINAL_STATES.has(record.state) ? Date.parse(record.state_changed_at) : now.getTime();
+  return formatDuration(Math.max(0, end - start));
+}
+
+function reasonOf(record: RunRecord): string {
+  if (record.pending_notice !== undefined) return record.pending_notice.message;
+  if (record.block_reason !== undefined) return record.block_reason;
+  if (record.notification_error !== undefined) return record.notification_error;
+  if (record.state === "blocked") return "(記録なし。Issue のコメントを参照)";
+  return NOT_RECORDED;
+}
+
+/** Formats a duration as the largest two units: 45s, 12m, 2h05m, 2d03h. */
+export function formatDuration(milliseconds: number): string {
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  if (totalHours < 24) return `${totalHours}h${pad2(totalMinutes % 60)}m`;
+  return `${Math.floor(totalHours / 24)}d${pad2(totalHours % 24)}h`;
+}
+
+function pad2(value: number): string {
+  return value.toString().padStart(2, "0");
+}
+
+/** Terminal columns a string occupies: full-width characters take two, everything else one. */
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const character of text) width += WIDE_CHARACTER.test(character) ? 2 : 1;
+  return width;
+}
+
+/** Cuts text to at most `width` terminal columns, ending with an ellipsis when it was cut. */
+export function truncateDisplay(text: string, width: number): string {
+  if (displayWidth(text) <= width) return text;
+  let result = "";
+  let used = 0;
+  for (const character of text) {
+    const next = WIDE_CHARACTER.test(character) ? 2 : 1;
+    if (used + next > width - 1) break;
+    result += character;
+    used += next;
+  }
+  return `${result}…`;
+}
+
+function padDisplay(text: string, width: number): string {
+  return `${text}${" ".repeat(Math.max(0, width - displayWidth(text)))}`;
+}
+
+function renderTable(rows: string[][]): string[] {
+  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => displayWidth(row[column]!))));
+  return rows.map((row) => row
+    .map((cell, column) => (column === row.length - 1 ? cell : padDisplay(cell, widths[column]!)))
+    .join("  ")
+    .trimEnd());
+}
+
+/** Renders the human-readable `controller status` output: gate header, state counts, then one row per run needing attention. */
+export function renderStatusReport(input: StatusReportInput): string {
+  const lines: string[] = [];
+  const { emergencyStop, gate } = input;
+  lines.push(emergencyStop === undefined
+    ? "緊急停止: なし"
+    : `緊急停止: 有効 (${emergencyStop.stopped_at} から): ${emergencyStop.reason}`);
+  lines.push(gate === undefined
+    ? "dispatch: 通過 (ローカルゲートのみ確認。リポジトリ workspace と GitHub 側のゲートは未確認。tick / dry-run で確認)"
+    : `dispatch: 停止 (${gate.gate}) ${gate.message}`);
+
+  const counts = countByGroup(input.records);
+  const total = input.records.length;
+  lines.push("");
+  lines.push(`実行中 ${counts.running} / 待ち ${counts.waiting} / needs-info ${counts.needs_info} / blocked ${counts.blocked} / failed ${counts.failed} / done ${counts.done} (合計 ${total})`);
+  lines.push("");
+
+  const rows = attentionRecords(input.records, input.now);
+  if (rows.length === 0) {
+    lines.push("対象の run はありません");
+    return `${lines.join("\n")}\n`;
+  }
+  const table: string[][] = [["対象", "状態", "経過", "消費額", "run", "理由"]];
+  for (const record of rows) {
+    table.push([
+      record.request === undefined ? NOT_RECORDED : `${record.request.task.repository}#${record.request.task.issue_number}`,
+      record.state,
+      elapsedOf(record, input.now),
+      record.consumed_usd === undefined ? NOT_RECORDED : `$${record.consumed_usd.toFixed(2)}`,
+      record.run_id,
+      truncateDisplay(reasonOf(record), REASON_WIDTH),
+    ]);
+  }
+  lines.push(...renderTable(table));
+  return `${lines.join("\n")}\n`;
+}
