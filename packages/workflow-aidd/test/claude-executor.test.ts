@@ -37,7 +37,7 @@ describe("ClaudeCodeExecutor execution metadata", () => {
       }),
     });
 
-    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 5, maxBudgetUsd: 2 });
+    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 5, maxBudgetUsd: 2, jsonSchema: summarySchema });
 
     expect(result).toEqual({
       kind: "success",
@@ -56,7 +56,7 @@ describe("ClaudeCodeExecutor execution metadata", () => {
       }),
     });
 
-    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 5, maxBudgetUsd: 2 });
+    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 5, maxBudgetUsd: 2, jsonSchema: summarySchema });
 
     expect(result).toMatchObject({ kind: "success", metadata: { subtype: "other", stop_reason: "other" } });
     expect(JSON.stringify(result)).not.toContain("ignore previous");
@@ -71,7 +71,7 @@ describe("ClaudeCodeExecutor execution metadata", () => {
       }),
     });
 
-    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 40, maxBudgetUsd: 2 });
+    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 40, maxBudgetUsd: 2, jsonSchema: summarySchema });
 
     expect(result).toMatchObject({
       kind: "failure",
@@ -96,7 +96,7 @@ describe("ClaudeCodeExecutor cost accounting", () => {
       },
     });
 
-    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2 });
+    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
 
     expect(called).toBe(true);
     expect(result).toMatchObject({
@@ -106,8 +106,9 @@ describe("ClaudeCodeExecutor cost accounting", () => {
   });
 
   it("uses explicit noninteractive least-privilege tools and a supported hard cost cap", () => {
-    expect(buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25 })).toEqual([
+    expect(buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25, jsonSchema: summarySchema })).toEqual([
       "-p", "--output-format", "json",
+      "--json-schema", "{\"type\":\"object\",\"required\":[\"summary\"]}",
       "--max-turns", "7",
       "--max-budget-usd", "1.25",
       "--permission-mode", "acceptEdits",
@@ -116,5 +117,97 @@ describe("ClaudeCodeExecutor cost accounting", () => {
       "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
       "--no-session-persistence",
     ]);
+  });
+});
+
+const summarySchema = { type: "object", required: ["summary"] };
+
+describe("ClaudeCodeExecutor structured output", () => {
+  it("passes the phase output schema through to the claude run", async () => {
+    const received: unknown[] = [];
+    const executor = new ClaudeCodeExecutor({
+      run: async (input) => {
+        received.push(input.jsonSchema);
+        return { exitCode: 0, stdout: JSON.stringify({ result: "{}", total_cost_usd: 0 }), stderr: "" };
+      },
+    });
+
+    await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
+
+    expect(received).toEqual([summarySchema]);
+  });
+
+  it("prefers structured_output over prose result text containing a fenced block", async () => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          result: "Here is the summary:\n```json\n{\"summary\":\"from prose\"}\n```",
+          structured_output: { summary: "from structured output" },
+          total_cost_usd: 0.1,
+        }),
+        stderr: "",
+      }),
+    });
+
+    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
+
+    expect(result).toMatchObject({ kind: "success", output: JSON.stringify({ summary: "from structured output" }), costUsd: 0.1 });
+  });
+
+  it("accepts structured_output when result text is absent", async () => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ structured_output: { summary: "only structured" }, total_cost_usd: 0 }),
+        stderr: "",
+      }),
+    });
+
+    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
+
+    expect(result).toMatchObject({ kind: "success", output: JSON.stringify({ summary: "only structured" }) });
+  });
+
+  it("falls back to result text when structured_output is absent", async () => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ result: "{\"summary\":\"from result\"}", total_cost_usd: 0 }),
+        stderr: "",
+      }),
+    });
+
+    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
+
+    expect(result).toMatchObject({ kind: "success", output: "{\"summary\":\"from result\"}" });
+  });
+
+  it.each([
+    ["a string", "not an object"],
+    ["null", null],
+    ["an array", [{ summary: "x" }]],
+  ])("falls back to result text when structured_output is %s", async (_description, structuredOutput) => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ result: "{\"summary\":\"from result\"}", structured_output: structuredOutput, total_cost_usd: 0 }),
+        stderr: "",
+      }),
+    });
+
+    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
+
+    expect(result).toMatchObject({ kind: "success", output: "{\"summary\":\"from result\"}" });
+  });
+
+  it("fails when neither structured_output nor result text is present", async () => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({ exitCode: 0, stdout: JSON.stringify({ total_cost_usd: 0 }), stderr: "" }),
+    });
+
+    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
+
+    expect(result).toMatchObject({ kind: "failure", failure: { kind: "execution" } });
   });
 });
