@@ -107,6 +107,8 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   label, and counts the leftovers afterwards.
 - Workspaces are isolated per run. The workspace is a fixed copy of the base commit, transferred as
   a git bundle, and the host never runs git inside the source workspace.
+- A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
+  branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
 
 ## Egress and credentials
 
