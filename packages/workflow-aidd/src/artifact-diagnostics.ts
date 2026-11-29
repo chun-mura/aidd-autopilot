@@ -129,12 +129,8 @@ function dispositionFailures(value: unknown): FieldFailure[] {
   ];
   if (value.evidence !== undefined && !isNonEmptyStringArray(value.evidence)) failures.push(fail("findings[].evidence", "invalid_evidence"));
   failures.push(...optionalString(value, "rationale", "findings[].rationale"));
-  if (value.tracking_url !== undefined && (typeof value.tracking_url !== "string" || !isHttpUrl(value.tracking_url))) {
-    failures.push(fail("findings[].tracking_url", "invalid_url"));
-  }
   if (status === "fixed" && value.evidence === undefined) failures.push(fail("findings[].evidence", "missing"));
   if (status !== "fixed" && value.rationale === undefined) failures.push(fail("findings[].rationale", "missing"));
-  if (status === "deferred" && value.tracking_url === undefined) failures.push(fail("findings[].tracking_url", "missing"));
   return failures;
 }
 
@@ -237,13 +233,4 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
 
 function hasNonWhitespaceText(value: string): boolean {
   return value.trim().length > 0;
-}
-
-function isHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:";
-  } catch {
-    return false;
-  }
 }

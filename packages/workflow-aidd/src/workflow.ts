@@ -93,8 +93,9 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     artifacts.review = JSON.stringify(review.findings);
     artifacts.branch = request.workspace.branch;
     artifacts.pr_title = review.pr.title;
-    const notice = overrideNotice(decision);
-    artifacts.pr_body = notice === undefined ? review.pr.body : `${review.pr.body}\n\n${notice}`;
+    artifacts.pr_body = [review.pr.body, deferredSection(review.findings), overrideNotice(decision)]
+      .filter((part): part is string => part !== undefined)
+      .join("\n\n");
     return result(request.run_id, "succeeded", artifacts, now);
   } catch (error: unknown) {
     const failureCode = error instanceof WorkflowArtifactError
@@ -294,6 +295,19 @@ async function runVerification(execute: ExecutePhase): Promise<VerificationArtif
   }
   if (verification === undefined) throw new Error("Verification was not attempted");
   return verification;
+}
+
+/**
+ * Lists deferred findings in the PR body. The human reviewer is the tracking point for them, so
+ * each one is visible there. Rationale is flattened to one line so it cannot break the list.
+ */
+function deferredSection(findings: ReviewDisposition[]): string | undefined {
+  const deferred = findings.filter((finding) => finding.status === "deferred");
+  if (deferred.length === 0) return undefined;
+  return [
+    "## 保留した指摘",
+    ...deferred.map((finding) => `- ${finding.finding_id}: ${(finding.rationale ?? "").replace(/\s+/g, " ")}`),
+  ].join("\n");
 }
 
 function result(

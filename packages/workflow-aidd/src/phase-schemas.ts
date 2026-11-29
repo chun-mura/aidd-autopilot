@@ -84,12 +84,10 @@ const reviewDispositionSchema: JsonSchema = {
     status: { enum: ["fixed", "deferred", "rejected"] },
     evidence: { type: "array", minItems: 1, items: nonEmptyString },
     rationale: nonEmptyString,
-    // Only the http(s) prefix is expressible here; isHttpUrl in review-disposition.ts still parses it.
-    tracking_url: { type: "string", pattern: "^https?://\\S+$" },
   },
   allOf: [
     { if: { properties: { status: { const: "fixed" } }, required: ["status"] }, then: { required: ["evidence"] } },
-    { if: { properties: { status: { const: "deferred" } }, required: ["status"] }, then: { required: ["rationale", "tracking_url"] } },
+    { if: { properties: { status: { const: "deferred" } }, required: ["status"] }, then: { required: ["rationale"] } },
     { if: { properties: { status: { const: "rejected" } }, required: ["status"] }, then: { required: ["rationale"] } },
   ],
 };

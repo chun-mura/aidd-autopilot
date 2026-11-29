@@ -93,7 +93,7 @@ const phaseCases: Array<{ phase: string; guard: (value: unknown) => boolean; val
     valid: [
       review([{ finding_id: "r1", status: "fixed", evidence: ["npm test"], rationale: "修正済み" }]),
       review([{ finding_id: "r1", status: "fixed", evidence: ["npm test"] }]),
-      review([{ finding_id: "r2", status: "deferred", rationale: "後続で対応", tracking_url: "https://example.com/issues/1" }]),
+      review([{ finding_id: "r2", status: "deferred", rationale: "後続で対応" }]),
       review([{ finding_id: "r3", status: "rejected", rationale: "対象外" }]),
       review([]),
     ],
@@ -101,9 +101,8 @@ const phaseCases: Array<{ phase: string; guard: (value: unknown) => boolean; val
       review([{ finding_id: "r1", status: "fixed" }]),
       review([{ finding_id: "r1", status: "fixed", evidence: [] }]),
       review([{ finding_id: "r1", status: "fixed", evidence: [""] }]),
-      review([{ finding_id: "r2", status: "deferred", rationale: "later" }]),
-      review([{ finding_id: "r2", status: "deferred", tracking_url: "https://example.com/1" }]),
-      review([{ finding_id: "r2", status: "deferred", rationale: "later", tracking_url: "ftp://example.com/1" }]),
+      review([{ finding_id: "r2", status: "deferred" }]),
+      review([{ finding_id: "r2", status: "deferred", rationale: "" }]),
       review([{ finding_id: "r3", status: "rejected" }]),
       review([{ finding_id: "r3", status: "rejected", rationale: "" }]),
       review([{ finding_id: "", status: "rejected", rationale: "x" }]),
@@ -144,12 +143,6 @@ describe("rules JSON Schema cannot express stay with the guard", () => {
     expect(isReviewArtifact(duplicated)).toBe(false);
   });
 
-  it("accepts an unparseable tracking URL in the schema but the guard rejects it", () => {
-    const malformed = review([{ finding_id: "r2", status: "deferred", rationale: "later", tracking_url: "https://[bad" }]);
-
-    expect(ajv.compile(schemaForPhase("review"))(malformed)).toBe(true);
-    expect(isReviewArtifact(malformed)).toBe(false);
-  });
 });
 
 describe("schemaForPhase", () => {

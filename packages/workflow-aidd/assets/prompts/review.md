@@ -1,7 +1,9 @@
 Dispatch the `aidd:reviewer` agent to review the current branch against the issue. Fix findings where appropriate, and return exactly one JSON object:
 {"findings":[{"finding_id":"r1","status":"fixed","evidence":["npm test"],"rationale":"optional"}],"pr":{"title":"Japanese PR title","body":"Japanese PR body"}}
 
-Every reported finding must have one disposition. A deferred finding requires rationale and tracking_url. A rejected finding requires rationale. A fixed finding requires one or more test or check references in evidence. Do not call GitHub Issue or Pull Request APIs.
+Every reported finding must have one disposition. A deferred finding requires rationale. A rejected finding requires rationale. A fixed finding requires one or more test or check references in evidence. Do not call GitHub Issue or Pull Request APIs.
+
+Deferred findings are tracked in the pull request body: the human reviewer reads them there. Write the rationale so that a reader can tell what was not fixed and why. The workflow lists every deferred finding and its rationale in the PR body, so do not repeat them in pr.body.
 
 Re-test loop for each fix:
 1. Make the fix for one finding. Do not batch several findings into one change.

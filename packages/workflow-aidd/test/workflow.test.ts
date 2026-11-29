@@ -453,6 +453,27 @@ describe("design decision", () => {
   });
 });
 
+describe("deferred findings in the PR body", () => {
+  it("lists each deferred finding with its rationale after the reviewer's body", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更なし", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({
+        findings: [
+          { finding_id: "r1", status: "fixed", evidence: ["npm test"] },
+          { finding_id: "r2", status: "deferred", rationale: "再テストで npm test が失敗\n別行" },
+        ],
+        pr: { title: "T", body: "PR本文" },
+      }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.artifacts.pr_body).toBe("PR本文\n\n## 保留した指摘\n- r2: 再テストで npm test が失敗 別行");
+  });
+});
+
 describe("phase output schemas", () => {
   it("passes each phase's output schema, including every verification attempt", async () => {
     const executor = new ScriptedExecutor({
