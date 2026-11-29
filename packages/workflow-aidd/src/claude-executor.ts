@@ -137,6 +137,9 @@ export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: nu
     "--max-turns", String(input.maxTurns),
     "--max-budget-usd", String(input.maxBudgetUsd),
     "--permission-mode", "acceptEdits",
+    // --allowedTools only skips permission prompts; it does not limit which tools exist. --tools does.
+    // Skill and Agent stay available because the phase prompts run plugin skills and the reviewer agent.
+    "--tools", "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent",
     "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash",
     "--disallowedTools", "WebFetch,WebSearch",
     // No MCP server may be attached: the workflow has no connector, browser, or network tool.
