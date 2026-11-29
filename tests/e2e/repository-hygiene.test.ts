@@ -14,18 +14,17 @@ describe("repository ignore rules", () => {
 
 describe("credential documentation", () => {
   it.each(["README.md", "CLAUDE.md"])(
-    "%s distinguishes controller and runner tokens and inherited ruleset access",
+    "%s describes the GitHub App credentials and inherited ruleset access",
     (document) => {
       const contents = readFileSync(new URL(`../../${document}`, import.meta.url), "utf8");
 
-      expect(contents).toMatch(/controller[^\n]*(?:fine-grained )?PAT/i);
-      expect(contents).toMatch(/runner[^\n]*(?:separate|専用の別) PAT/i);
-      expect(contents).toMatch(
-        /(?:inherited|継承)[\s\S]{0,200}(?:write access[\s\S]{0,60}parent|親 ruleset[\s\S]{0,60}write access)/i,
-      );
-      expect(contents).toMatch(
-        /(?:cover[\s\S]{0,80}repository-level rulesets? only|対象とするのは repository-level ruleset だけ)/i,
-      );
+      expect(contents).not.toMatch(/controller_github_token|runner_github_token/);
+      expect(contents).toMatch(/GitHub App/);
+      expect(contents).toMatch(/owner-only/);
+      expect(contents).toMatch(/repositories: \[<repo>\]/);
+      expect(contents).toMatch(/(?:permissions: \{ ?"?contents"?: "write" ?\})/);
+      expect(contents).toMatch(/Administration[^\n]*(?:write|Read and write)/i);
+      expect(contents).toMatch(/(?:inherited from an organization|継承した ruleset)[\s\S]{0,200}(?:organization Administration|Organization の Administration)/i);
     },
   );
 });

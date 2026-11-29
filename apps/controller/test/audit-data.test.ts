@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { FileRunArtifacts, FileRunStore, type RunRecord } from "../../../packages/core/src/index.js";
 import type { ControllerConfig } from "../src/config.js";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
+import { testGitHubApp, testGitHubAppKeyPem } from "../../../fixtures/github-app.js";
 import { clearEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
 import { ensureControllerDataDirectory, runCli, withTickLock } from "../src/main.js";
 
@@ -15,9 +16,9 @@ import { ensureControllerDataDirectory, runCli, withTickLock } from "../src/main
 
 const temporaryDirectories: string[] = [];
 const SECRETS = {
-  controller: "FAKE-CONTROLLER-PAT-0000000000",
-  runner: "FAKE-RUNNER-PAT-1111111111",
   model: "FAKE-MODEL-OAUTH-2222222222",
+  // A line of the App private key's base64 body: any copy of the key would contain it.
+  githubAppKey: testGitHubAppKeyPem().split("\n")[1]!,
 };
 const RUN_ID = "audit-run-1";
 const OLD = "2026-01-01T00:00:00.000Z";
@@ -47,9 +48,7 @@ async function expectNoSecretInFiles(entries: string[]): Promise<void> {
 function config(dataDirectory: string): ControllerConfig {
   return {
     repositories: ["owner/repo"],
-    controllerGithubToken: SECRETS.controller,
-    runnerGithubToken: SECRETS.runner,
-    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    githubApp: testGitHubApp(),
     runnerModelToken: SECRETS.model,
     runnerModelAuthMode: "oauth",
     runnerImage: `sha256:${"a".repeat(64)}`,

@@ -10,10 +10,8 @@ fixture リポジトリを使い、3経路 (done / needs-info / blocked) を実�
    `required_pull_request_reviews` を含む classic branch protection を設定する。ruleset の bypass actor
    は空にする。classic protection は管理者にも適用し、PR bypass allowance は空にする
 3. `config.json` の `repositories`・`repository_workspaces`・`repository_model_data_policies` に fixture リポジトリを追加する。
-   controller の fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、
-   Administration Read+Write を付与し、repository admin または `edit repository rules` カスタムロールを
-   持つユーザーが発行する。ruleset への write access がない場合は詳細の `bypass_actors` が返らないため、
-   Metadata Read だけでは production release gate を通過できない
+   README「GitHub App」の手順で作った App を fixture リポジトリに install し、`github_app.installations` に
+   その owner の installation id を書く。App を ruleset の bypass actor に入れない
 4. `npm --prefix apps/controller run build` を実行する
 
 ## シナリオ 1: 明確な S タスク → done

@@ -258,8 +258,7 @@ describe.skipIf(!DOCKER_ENABLED)("publish stage container through the per-run pr
       },
       modelToken,
       modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
-      runnerGitHubToken: githubToken,
-      runnerGitHubTokenExpiresAt: "2099-01-01T00:00:00Z",
+      runnerGitHubCredential: async () => ({ token: githubToken, expires_at: "2099-01-01T00:00:00Z" }),
       commandRunner: recorder,
       testing: { publishRemote: PUBLISH_REMOTE },
     });

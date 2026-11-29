@@ -8,6 +8,7 @@ import type {
 import {
   OctokitGitHubTransport,
   type GitHubRequest,
+  type GitHubTokenProvider,
   type GitHubTransport,
 } from "./github-client.js";
 import { isRecord, parseRepository } from "./repository.js";
@@ -39,12 +40,12 @@ interface GitHubPullRequest {
 export interface GitHubIssueSourceOptions {
   repositories: readonly string[];
   transport?: GitHubTransport;
-  token?: string;
+  token?: GitHubTokenProvider;
 }
 
 export interface GitHubBranchProtectionOptions {
   transport?: GitHubTransport;
-  token?: string;
+  token?: GitHubTokenProvider;
 }
 
 export class GitHubBranchProtection implements PullRequestPolicySource {
@@ -377,3 +378,12 @@ function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "
 }
 
 export type { GitHubRequest, GitHubTransport } from "./github-client.js";
+export { OctokitGitHubTransport, type GitHubTokenProvider } from "./github-client.js";
+export {
+  CONTROLLER_PERMISSIONS,
+  GitHubApp,
+  RUNNER_PERMISSIONS,
+  type GitHubAppOptions,
+  type GitHubPermissions,
+  type InstallationCredential,
+} from "./github-app.js";

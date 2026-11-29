@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../../apps/controller/src/config.js";
 import { fixedRepositoryConfigs } from "../../fixtures/repository-configs.js";
+import { testGitHubApp } from "../../fixtures/github-app.js";
 import { runCli } from "../../apps/controller/src/main.js";
 import { DOCKER_ENABLED, RUNTIME, RUNNER_IMAGE, dockerOk, repositoryRoot, testRunId } from "./support/harness.js";
 import { REPOSITORY, DRILL_POLICY, scratchDirectory, removeDirectory } from "./support/ops.js";
@@ -42,9 +43,7 @@ describe.skipIf(!DOCKER_ENABLED)("image pin verification on real Docker", () => 
   function config(runnerImage: string, proxyImage: string): ControllerConfig {
     return {
       repositories: [REPOSITORY],
-      controllerGithubToken: "controller-token",
-      runnerGithubToken: "runner-token",
-      runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+      githubApp: testGitHubApp(),
       runnerModelToken: "model-token",
       runnerModelAuthMode: "oauth",
       runnerImage,

@@ -60,9 +60,9 @@ step (see the last paragraph below). README "CI" lists the same split.
 Production `tick` reconciles existing runs before checking the dispatch gates. New dispatch
 requires a digest-pinned runner image, a digest-pinned proxy image, `egress: "allowlist"`, a
 non-empty absolute `data_directory`, valid repository workspace mappings, a model data policy
-(classification, approver, and approval date) for every repository, and a runner GitHub token
-whose `runner_github_token_expires_at` is valid for at least one full run. Controller, runner, and
-model credentials must be separate. GitHub branch protection is external state: each repository's
+(classification, approver, and approval date) for every repository, and a GitHub App
+configuration (`github_app`: App id, an owner-only private key file, and one installation id per repository
+owner). Controller, runner, and model credentials must be separate. GitHub branch protection is external state: each repository's
 resolved base branch (from `.aidd/autopilot.json`, the default branch when the file is absent) and the
 pinned base branch of every `retry_wait` run (`main` for runs recorded before `base_branch` existed) must
 require a pull request. No configuration flag substitutes for checking the active GitHub rule.
@@ -76,8 +76,8 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 - Controller is the only component allowed to mutate Issue state or create a pull request.
 - Each stage container receives only its own inputs: the seed stage gets the bundle, the deps
   stage gets no secret, the agent stage gets the model token on stdin, the ingest stage has no
-  network, and the publish stage gets the runner token on stdin. The controller token is never
-  passed to any container.
+  network, and the publish stage gets the runner token on stdin. The controller token and the App
+  private key are never passed to any container.
 - Stage containers run with a read-only root, dropped capabilities, `no-new-privileges`, and the
   CPU, memory, pids, and nofile limits in HostConfig. Writable paths are size-limited tmpfs
   volumes only. The effective HostConfig is recorded per stage in `limits.json`; `Config.Env` is
@@ -128,16 +128,23 @@ Credentials are never placed in command arguments, container environment, labels
 artifacts, or logs. They are sent on stdin as a single JSON line to the one stage that needs them.
 Use distinct least-privilege credentials:
 
-- controller token: a dedicated fine-grained PAT with Issue and pull-request read/write, Contents
-  read, and Administration read/write. For repository-level rulesets, the issuing user also needs
-  repository admin access or a custom role that can edit repository rules. For rulesets inherited
-  from an organization or enterprise, the issuing user also needs write access to that parent
-  ruleset to read `bypass_actors`. Repository admin access and the edit-repository-rules role cover
-  repository-level rulesets only. Metadata read alone cannot satisfy the production release gate;
-- runner token: a separate PAT with working-branch Contents read/write only. Never use it as the
-  controller token or expose the controller token to the runner. It has an expiry that the
-  configuration records, and an expired or nearly expired token stops the run; it is never
-  replaced by another credential;
+- GitHub App: one App, whose private key file is owner-only (mode 0600 or 0400, owned by the
+  controller user, not a symbolic link) and is read once at config load into a `KeyObject`. The
+  controller signs an RS256 JWT with it and mints installation access tokens itself
+  (`packages/adapter-github/src/github-app.ts`). No PAT path exists;
+- controller token: an installation token scoped to the configured repositories of that owner with
+  `CONTROLLER_PERMISSIONS` (Issues and pull requests write, Contents read, Administration write,
+  Actions read). Administration write is there because GitHub returns ruleset `bypass_actors` only to
+  a caller with write access to the ruleset; Metadata read alone cannot satisfy the production release
+  gate. Rulesets inherited from an organization also need the App's organization Administration
+  permission, which is not requested; without it the gate falls through to classic protection. The
+  token is cached in memory per owner and refreshed 10 minutes before expiry; it is never written to
+  disk, logged, or passed to a container;
+- runner token: minted per run right before the publish stage (after the emergency-stop check), scoped
+  with `repositories: [<repo>]` and `permissions: { contents: "write" }` only, and never cached. A
+  response whose permissions or repositories differ from the request is refused. If the token's
+  `expires_at` does not cover the publish stage timeout plus a 60-second margin, or minting fails, the
+  publish stage does not start; no other credential is tried. Never add the App to a ruleset bypass list;
 - model token: runner-only OAuth token or API key. The claude child process can read it, so use a
   least-privilege key and set the spend limit.
 

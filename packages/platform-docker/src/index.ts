@@ -36,6 +36,7 @@ export {
   RunnerVanishedError,
   StagedDockerRunner,
   WORKFLOW_UID,
+  type RunnerGitHubCredential,
   type StageLimits,
   type StagedRunnerEgress,
   type StagedRunnerLimits,

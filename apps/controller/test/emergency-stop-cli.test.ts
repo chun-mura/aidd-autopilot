@@ -5,6 +5,7 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
+import { testGitHubApp } from "../../../fixtures/github-app.js";
 import { clearEmergencyStop, readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
 import { runCli, withTickLock } from "../src/main.js";
 
@@ -27,9 +28,7 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
   temporaryDirectories.push(directory);
   const config: ControllerConfig = {
     repositories: ["owner/repo"],
-    controllerGithubToken: "controller-token",
-    runnerGithubToken: "runner-token",
-    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    githubApp: testGitHubApp(),
     runnerModelToken: "model-token",
     runnerModelAuthMode: "oauth",
     runnerImage: `sha256:${"a".repeat(64)}`,

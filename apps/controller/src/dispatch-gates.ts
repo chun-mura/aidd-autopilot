@@ -14,10 +14,9 @@ export interface DispatchGate {
  */
 export function localDispatchGates(input: {
   config: ControllerConfig;
-  now: () => Date;
   verifyImages: (config: ControllerConfig) => Promise<void>;
 }): DispatchGate[] {
-  const { config, now, verifyImages } = input;
+  const { config, verifyImages } = input;
   return [
     {
       name: "emergency_stop",
@@ -28,7 +27,7 @@ export function localDispatchGates(input: {
         }
       },
     },
-    { name: "release_config", check: async () => assertProductionReleaseConfig(config, now()) },
+    { name: "release_config", check: async () => assertProductionReleaseConfig(config) },
     { name: "container_runtime", check: () => assertContainerRuntimeAvailable(config.containerRuntime) },
     { name: "image_pins", check: () => verifyImages(config) },
   ];

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
+import { testGitHubApp } from "../../../fixtures/github-app.js";
 import { assertImagePins, checkImagePins, digestOf } from "../src/image-pins.js";
 import { runCli } from "../src/main.js";
 
@@ -196,9 +197,7 @@ describe("dispatch image gate", () => {
     const stderr: string[] = [];
     const config = {
       repositories: ["owner/repo"],
-      controllerGithubToken: "controller-token",
-      runnerGithubToken: "runner-token",
-      runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+      githubApp: testGitHubApp(),
       runnerModelToken: "model-token",
       runnerModelAuthMode: "oauth",
       runnerImage: FABRICATED,

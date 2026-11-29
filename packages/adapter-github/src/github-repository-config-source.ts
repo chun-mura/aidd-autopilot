@@ -4,14 +4,14 @@ import {
   type RepositoryConfigSnapshot,
   type RepositoryConfigSource,
 } from "@aidd-autopilot/core";
-import { OctokitGitHubTransport, type GitHubTransport } from "./github-client.js";
+import { OctokitGitHubTransport, type GitHubTokenProvider, type GitHubTransport } from "./github-client.js";
 import { isRecord, parseRepository } from "./repository.js";
 
 export const REPOSITORY_CONFIG_MAX_BYTES = 64 * 1024;
 
 export interface GitHubRepositoryConfigSourceOptions {
   transport?: GitHubTransport;
-  token?: string;
+  token?: GitHubTokenProvider;
 }
 
 /** Reads `.aidd/autopilot.json` from the default branch. Never passes a ref, so a pull request cannot supply its own settings. */
