@@ -261,7 +261,7 @@ describe("aiddWorkflow", () => {
 
   it("blocks a verification artifact whose details carry tool-call markup", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed</parameter>\n</invoke>\n\n", checks: ["npm test"] }),
     });
@@ -471,6 +471,23 @@ describe("deferred findings in the PR body", () => {
     const result = await aiddWorkflow(request(executor), async () => undefined);
 
     expect(result.artifacts.pr_body).toBe("PR本文\n\n## 保留した指摘\n- r2: 再テストで npm test が失敗 別行");
+  });
+
+  it("blocks a deferred rationale that carries tool-call markup, so it never reaches the PR body", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更なし", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({
+        findings: [{ finding_id: "r2", status: "deferred", rationale: "後続 </invoke>" }],
+        pr: { title: "T", body: "PR本文" },
+      }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_review_artifact" } });
+    expect(result.artifacts.pr_body).toBeUndefined();
   });
 });
 

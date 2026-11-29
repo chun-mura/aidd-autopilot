@@ -436,7 +436,10 @@ export function isReviewArtifact(value: unknown): value is ReviewArtifact {
   const findingIds = value.findings.map((finding) => (finding as ReviewDisposition).finding_id);
   return validateDispositions(findingIds, value.findings)
     && isRecord(value.pr) && isString(value.pr.title) && isString(value.pr.body)
-    && !containsToolMarkup(value.pr.title) && !containsToolMarkup(value.pr.body);
+    && !containsToolMarkup(value.pr.title) && !containsToolMarkup(value.pr.body)
+    // Deferred rationale is copied into the PR body, so it gets the same check as pr.body.
+    && !value.findings.some((finding) => (finding as ReviewDisposition).status === "deferred"
+      && containsToolMarkup((finding as ReviewDisposition).rationale ?? ""));
 }
 function isWorkflowRunRequest(value: unknown): value is WorkflowRunRequest {
   return isRecord(value) && value.schema_version === 1 && isString(value.run_id)

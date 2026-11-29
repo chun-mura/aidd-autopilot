@@ -129,6 +129,9 @@ function dispositionFailures(value: unknown): FieldFailure[] {
   ];
   if (value.evidence !== undefined && !isNonEmptyStringArray(value.evidence)) failures.push(fail("findings[].evidence", "invalid_evidence"));
   failures.push(...optionalString(value, "rationale", "findings[].rationale"));
+  if (status === "deferred" && typeof value.rationale === "string" && containsToolMarkup(value.rationale)) {
+    failures.push(fail("findings[].rationale", "tool_markup"));
+  }
   if (status === "fixed" && value.evidence === undefined) failures.push(fail("findings[].evidence", "missing"));
   if (status !== "fixed" && value.rationale === undefined) failures.push(fail("findings[].rationale", "missing"));
   return failures;

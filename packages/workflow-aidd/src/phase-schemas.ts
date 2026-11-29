@@ -33,7 +33,7 @@ const triageSchema: JsonSchema = {
     questions: publishedTextArray,
     size: { enum: ["S", "M", "L"] },
     needs_design: { type: "boolean" },
-    design_reason: nonEmptyString,
+    design_reason: publishedText,
     summary: nonEmptyString,
   },
   if: { properties: { ambiguous: { const: true } }, required: ["ambiguous"] },
@@ -87,7 +87,7 @@ const reviewDispositionSchema: JsonSchema = {
   },
   allOf: [
     { if: { properties: { status: { const: "fixed" } }, required: ["status"] }, then: { required: ["evidence"] } },
-    { if: { properties: { status: { const: "deferred" } }, required: ["status"] }, then: { required: ["rationale"] } },
+    { if: { properties: { status: { const: "deferred" } }, required: ["status"] }, then: { required: ["rationale"], properties: { rationale: publishedText } } },
     { if: { properties: { status: { const: "rejected" } }, required: ["status"] }, then: { required: ["rationale"] } },
   ],
 };
