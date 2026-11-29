@@ -158,6 +158,41 @@ branch push、PR 作成は行わない。本番実行経路は `controller tick`
 削除済みである。移行判断と未実施の private smoke に伴う残存リスクは
 `docs/verification/2026-07-31-modular-core-cutover.md` に記録している。
 
+## プラグインの pin を上げる
+
+runner image に入る aidd と superpowers は、固定 commit を `image/vendor/` に vendoring している。
+Dockerfile の marketplace pull は使わない。pin は `image/vendor/LOCK.json` が持つ。
+
+```bash
+scripts/update-vendor.sh <name> <40桁の commit SHA>   # name は aidd または superpowers
+scripts/build-image.sh                                # LOCK.json と vendor の検査を通し、image を再ビルド
+```
+
+- 指定できるのは完全な commit SHA だけ。tag、branch、短い SHA は拒否する。repository は LOCK.json の
+  URL を使い、引数では変えられない
+- 更新スクリプトは clone した commit を raw blob のまま書き出し、Git tree を `build-image.sh` と同じ方法で
+  計算する。commit object (`image/vendor/provenance/<name>.commit`) と LOCK.json (commit / git_tree / version)
+  を、tree が一致した後にだけ差し替える。どこかが一致しなければ前の状態に戻して終了コード1
+- 上げる前に確認すること:
+  - 新しい版の `.claude-plugin/plugin.json` の `dependencies`。依存する superpowers の版が上がったら、
+    superpowers も同じ手順で上げる
+  - `packages/workflow-aidd` (prompts、src、test) が参照する `aidd:<name>` と `superpowers:<name>` が、
+    新しい vendor tree の skill / command / agent に存在すること。これは
+    `tests/e2e/workflow-references.test.ts` が検査する (`npm run test:e2e`)。
+    参照を直したら、このテストが通ることを確かめる
+  - 実 Docker の境界試験 (`npm run test:docker`) を、再ビルドした image で通すこと
+- `image/vendor` と LOCK.json を手で編集しない。手で直すと `build-image.sh` が不一致で止まる
+- 更新が強制終了 (SIGKILL など trap できない終了) で途中で止まると、`image/vendor` と LOCK.json が
+  新旧混在になることがある。`build-image.sh` は不一致で止まる (中断状態の各段階が拒否されることと、
+  次の復旧で元の pin に戻ることは `tests/e2e/update-vendor-interrupt.test.ts` が検査する)。その場合は次で作業前の状態に戻す
+  (`image/vendor` 以外の未コミット変更は触らない):
+
+  ```bash
+  git restore --source=HEAD --staged --worktree -- image/vendor
+  git clean -fd -- image/vendor
+  rm -rf image/.update-vendor.*
+  ```
+
 ## テスト
 
 - 通常の試験 (モック、実 git、ローカル): `npm test`、`npm run typecheck`、`npm run test:e2e`
