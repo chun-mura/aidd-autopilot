@@ -25,6 +25,8 @@ export type ResolvedRepositoryConfig = {
   ok: true;
   base_branch: string;
   limits: RunRequest["limits"];
+  /** The repository's own bound on runs holding a slot. Absent when it declares none: only the host bound applies. */
+  max_concurrent_runs?: number;
   blob_sha: string | null;
   setup?: RepositorySetup;
 };
@@ -58,6 +60,7 @@ export function isValidBranchName(name: string): boolean {
  */
 export function resolveRepositoryConfig(input: {
   hostLimits: RunRequest["limits"];
+  hostMaxConcurrentRuns: number;
   snapshot: RepositoryConfigSnapshot;
 }): RepositoryConfigResolution {
   const resolution = resolveUnbounded(input);
@@ -81,9 +84,10 @@ function truncateError(error: string): string {
 
 function resolveUnbounded(input: {
   hostLimits: RunRequest["limits"];
+  hostMaxConcurrentRuns: number;
   snapshot: RepositoryConfigSnapshot;
 }): RepositoryConfigResolution {
-  const { hostLimits, snapshot } = input;
+  const { hostLimits, hostMaxConcurrentRuns, snapshot } = input;
   const file = snapshot.file;
   if (file.kind === "absent") {
     return { ok: true, base_branch: snapshot.default_branch, limits: { ...hostLimits }, blob_sha: null };
@@ -123,9 +127,19 @@ function resolveUnbounded(input: {
     }
     limits.max_usd_by_size = { ...bySize };
   }
+  const maxConcurrentRuns = declared.limits?.max_concurrent_runs;
+  if (maxConcurrentRuns !== undefined && maxConcurrentRuns > hostMaxConcurrentRuns) {
+    errors.push(`/limits/max_concurrent_runs ${maxConcurrentRuns} exceeds the host limit ${hostMaxConcurrentRuns}`);
+  }
   const setup = resolveSetup(declared.setup, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
-  const base = { ok: true as const, base_branch: declared.base_branch ?? snapshot.default_branch, limits, blob_sha: file.blob_sha };
+  const base = {
+    ok: true as const,
+    base_branch: declared.base_branch ?? snapshot.default_branch,
+    limits,
+    ...(maxConcurrentRuns === undefined ? {} : { max_concurrent_runs: maxConcurrentRuns }),
+    blob_sha: file.blob_sha,
+  };
   return setup === undefined ? base : { ...base, setup };
 }
 
@@ -153,13 +167,14 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
     private readonly source: RepositoryConfigSource,
     private readonly repositories: readonly string[],
     private readonly hostLimits: RunRequest["limits"],
+    private readonly hostMaxConcurrentRuns: number,
   ) {}
 
   async load(): Promise<ReadonlyMap<string, RepositoryConfigResolution>> {
     const entries: Array<[string, RepositoryConfigResolution]> = [];
     for (const repository of this.repositories) {
       const snapshot = await this.source.read(repository);
-      entries.push([repository, resolveRepositoryConfig({ hostLimits: this.hostLimits, snapshot })]);
+      entries.push([repository, resolveRepositoryConfig({ hostLimits: this.hostLimits, hostMaxConcurrentRuns: this.hostMaxConcurrentRuns, snapshot })]);
     }
     this.loaded = new Map(entries);
     return this.loaded;

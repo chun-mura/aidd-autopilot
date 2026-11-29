@@ -27,7 +27,9 @@ describe("controller-to-runner fixtures", () => {
     async (fixtureName) => {
       const system = await fixtureSystem(fixtureName);
 
-      await system.controller.tick();
+      for (const runId of await system.controller.dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 1 })) {
+        await system.controller.advance(runId);
+      }
 
       expect(system.issue.visibleState()).toBe(system.expectedIssueState);
       expect(system.runStore.latest()?.state).toBe(system.expectedRunState);

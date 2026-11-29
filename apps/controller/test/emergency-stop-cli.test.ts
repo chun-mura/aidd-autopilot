@@ -8,6 +8,7 @@ import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js"
 import { testGitHubApp } from "../../../fixtures/github-app.js";
 import { clearEmergencyStop, readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
 import { runCli, withTickLock } from "../src/main.js";
+import { runLockPath, withRunLock } from "../src/run-worker.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -52,6 +53,7 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
     maxBundleBytes: 512 * 1024 * 1024,
     maxArtifactFiles: 2000,
     ingestTimeoutSeconds: 120,
+    maxConcurrentRuns: 1,
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
   };
   const stateDirectory = join(directory, "production", "runs");
@@ -74,9 +76,8 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
     await writeFile(path, JSON.stringify({ ...record, state: "blocked", runner_cleanup_completed: true }));
   };
   const controller = {
-    reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
-    retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-    tick: async () => { calls.push("tick"); },
+    advance: async (runId: string) => { calls.push(`advance:${runId}`); },
+    dispatch: async () => { calls.push("dispatch"); return []; },
     stopRun: async (runId: string, reason: string) => {
       calls.push(`stop:${runId}:${reason}`);
       await finish(runId);
@@ -88,7 +89,18 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
     pullRequestPolicy: { assertPullRequestRequired: async () => { calls.push("protect"); } },
     stateDirectory,
   });
-  return { directory, config, calls, compose };
+  return { directory, config, calls, compose, stateDirectory };
+}
+
+/** Holds a run's run lock until the returned release is called, as a live worker does. */
+async function holdRunLock(f: Awaited<ReturnType<typeof fixture>>, runId: string): Promise<{ release: () => Promise<void> }> {
+  let unblock: (() => void) | undefined;
+  const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+  let locked: (() => void) | undefined;
+  const acquired = new Promise<void>((resolve) => { locked = resolve; });
+  const held = withRunLock(runLockPath(f.stateDirectory, runId), async () => { locked?.(); await blocked; });
+  await acquired;
+  return { release: async () => { unblock?.(); await held; } };
 }
 
 async function cli(
@@ -104,6 +116,7 @@ async function cli(
     stdout: stdout.stream,
     stderr: stderr.stream,
     now: () => new Date("2026-11-28T10:00:00Z"),
+    workers: "inline",
     ...extra,
   });
   return { exitCode, stdout: stdout.text(), stderr: stderr.text() };
@@ -136,45 +149,67 @@ describe("controller stop", () => {
     expect(await readEmergencyStop(f.directory)).toBeUndefined();
   });
 
-  it("waits for a tick that holds the lock, then stops the runs", async () => {
+  it("does not wait for a tick that holds the tick lock: it stops a run no worker owns at once", async () => {
     const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
     let unblock: (() => void) | undefined;
     const blocked = new Promise<void>((resolve) => { unblock = resolve; });
     const held = withTickLock(f.directory, async () => { await blocked; });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    setTimeout(() => unblock?.(), 100);
 
     try {
+      const startedAt = Date.now();
       const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 5_000, lockPollMs: 10 });
 
       expect(result.exitCode).toBe(0);
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
       expect(f.calls).toEqual(["stop:live:Emergency stop: token leak"]);
+      expect(JSON.parse(result.stdout)).toMatchObject({ marker_read_under_lock: false, pending_runs: [] });
     } finally {
       unblock?.();
       await held;
     }
   });
 
-  it("returns after the wait with the run listed as pending when the tick lock stays held, and stops no run itself", async () => {
-    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
-    let unblock: (() => void) | undefined;
-    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
-    const held = withTickLock(f.directory, async () => { await blocked; });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  it("removes the containers of a run a live worker owns, leaves it to the worker, and lists it as pending after the wait", async () => {
+    const f = await fixture([
+      { run_id: "owned", state: "running", runner_cleanup_completed: false },
+      { run_id: "orphan", state: "running", runner_cleanup_completed: false },
+    ]);
+    const worker = await holdRunLock(f, "owned");
 
     try {
       const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 60, lockPollMs: 10 });
 
       expect(result.exitCode).toBe(1);
-      expect(result.stderr).toContain("runs are still pending: live");
-      expect(result.stderr).toContain("tick lock");
-      expect(JSON.parse(result.stdout)).toMatchObject({ marker_read_under_lock: false, pending_runs: ["live"] });
-      expect(f.calls).toEqual([]);
+      expect(result.stderr).toContain("runs are still pending: owned");
+      expect(result.stderr).toContain("worker");
+      expect(JSON.parse(result.stdout)).toMatchObject({ marker_read_under_lock: true, pending_runs: ["owned"] });
+      // The run no worker owns is stopped by stop; the owned one is never finalized behind its worker's back.
+      expect(f.calls).toEqual(["stop:orphan:Emergency stop: token leak"]);
       expect(await readEmergencyStop(f.directory)).toMatchObject({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
     } finally {
-      unblock?.();
-      await held;
+      await worker.release();
     }
+  });
+
+  it("returns as soon as the worker that owned a run has finished it", async () => {
+    const f = await fixture([{ run_id: "owned", state: "running", runner_cleanup_completed: false }]);
+    const worker = await holdRunLock(f, "owned");
+    // The worker sees its containers removed, blocks its run, and exits.
+    setTimeout(() => {
+      void (async () => {
+        const path = join(f.stateDirectory, "owned.json");
+        const record = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+        await writeFile(path, JSON.stringify({ ...record, state: "blocked", runner_cleanup_completed: true }));
+        await worker.release();
+      })();
+    }, 50);
+
+    const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 5_000, lockPollMs: 10 });
+
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ pending_runs: [], runs: [{ run_id: "owned", state: "blocked" }] });
+    expect(f.calls).toEqual([]);
   });
 
   it("a tick started after the stop marker dispatches nothing", async () => {
@@ -185,7 +220,7 @@ describe("controller stop", () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("emergency stop is active");
-    expect(f.calls).not.toContain("tick");
+    expect(f.calls).not.toContain("dispatch");
   });
 
   it("is safe to re-run after a crash midway: the marker is kept and the unfinished run is stopped", async () => {
@@ -207,7 +242,8 @@ describe("controller stop under races and faults", () => {
     const blocked = new Promise<void>((resolve) => { unblock = resolve; });
     const held = withTickLock(f.directory, async () => { await blocked; });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    // A resume removes the marker while stop waits for the lock. Stop must write its own marker back.
+    const worker = await holdRunLock(f, "live");
+    // A resume removes the marker between passes. Stop must write its own marker back.
     let removed = false;
     const onWaitIteration = async () => {
       if (removed) return;
@@ -224,6 +260,7 @@ describe("controller stop under races and faults", () => {
       expect(printed).toMatchObject({ reason: "token leak", stopped_at: "2026-11-28T10:00:00.000Z" });
       expect(await readEmergencyStop(f.directory)).toEqual(printed);
     } finally {
+      await worker.release();
       unblock?.();
       await held;
     }
@@ -254,9 +291,9 @@ describe("controller stop under races and faults", () => {
     try {
       const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 60, lockPollMs: 10 });
 
-      expect(result.exitCode).toBe(1);
+      expect(result.exitCode).toBe(0);
       expect(await readdir(runs)).toContain("broken.json");
-      expect(f.calls).toEqual([]);
+      expect(f.calls).toEqual(["stop:live:Emergency stop: token leak"]);
     } finally {
       unblock?.();
       await held;
@@ -287,7 +324,7 @@ describe("dispatch gate while stopped", () => {
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("emergency stop is active");
       expect(result.stderr).toContain("token leak");
-      expect(f.calls).toEqual(["reconcile:live"]);
+      expect(f.calls).toEqual(["advance:live"]);
     });
   }
 

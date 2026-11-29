@@ -96,7 +96,9 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
     const silent = { write: (_chunk: string) => true } as unknown as NodeJS.WritableStream;
 
     // Start the run and wait until its agent stage is running.
-    const ticking = controller.tick().catch((error: unknown) => error);
+    const ticking = (async () => {
+      for (const id of await controller.dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 1 })) await controller.advance(id);
+    })().catch((error: unknown) => error);
     await vi.waitFor(async () => {
       expect(await stageContainers(runId, "agent")).toHaveLength(1);
     }, { timeout: 300_000, interval: 1_000 });
@@ -121,7 +123,7 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
     const callsBeforeTick = issue.calls.length;
     const stderr: string[] = [];
     const capture = { write: (chunk: string) => { stderr.push(String(chunk)); return true; } } as unknown as NodeJS.WritableStream;
-    expect(await runCli(["tick"], { load: async () => config, compose, stdout: silent, stderr: capture })).toBe(1);
+    expect(await runCli(["tick"], { load: async () => config, compose, workers: "inline", stdout: silent, stderr: capture })).toBe(1);
     expect(stderr.join("")).toContain("emergency stop is active");
     expect(issue.calls.length).toBe(callsBeforeTick);
     expect(await countLabeled(runId)).toEqual(ZERO);

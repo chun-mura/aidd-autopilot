@@ -82,6 +82,25 @@ describe("pruneTerminalRuns", () => {
     expect(await exists(old.workspace)).toBe(false);
   });
 
+  it("deletes the run lock file and worker log of a pruned run, and keeps those of a run it keeps", async () => {
+    const root = await dataDirectory();
+    await writeRun(root, { run_id: "old-blocked", state: "blocked", state_changed_at: OLD, runner_cleanup_completed: true });
+    await writeRun(root, { run_id: "running", state: "running", state_changed_at: OLD, runner_cleanup_completed: false });
+    await mkdir(join(root, "production", "locks"), { recursive: true });
+    await mkdir(join(root, "production", "logs"), { recursive: true });
+    for (const runId of ["old-blocked", "running"]) {
+      await writeFile(join(root, "production", "locks", `${runId}.lock`), "");
+      await writeFile(join(root, "production", "logs", `${runId}.log`), "worker output\n");
+    }
+
+    await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false });
+
+    expect(await exists(join(root, "production", "locks", "old-blocked.lock"))).toBe(false);
+    expect(await exists(join(root, "production", "logs", "old-blocked.log"))).toBe(false);
+    expect(await exists(join(root, "production", "locks", "running.lock"))).toBe(true);
+    expect(await exists(join(root, "production", "logs", "running.log"))).toBe(true);
+  });
+
   it("never touches unfinished runs, runs with a pending notice, or runs still cleaning up", async () => {
     const root = await dataDirectory();
     const running = await writeRun(root, { run_id: "running", state: "running", state_changed_at: OLD, runner_cleanup_completed: false });

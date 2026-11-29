@@ -23,6 +23,8 @@ describe("systemd installation", () => {
     expect(service).toContain(`Environment="PATH=${installPath}"`);
     expect(service).toContain(`ExecStart="${process.execPath}" "${resolve(".")}/apps/controller/dist/main.js" "tick"`);
     expect(service).not.toContain("__");
+    // The run workers the tick starts must outlive it.
+    expect(service).toContain("KillMode=process");
     expect(await readFile(join(unitDirectory, "aidd-autopilot-watcher.timer"), "utf8")).toContain("OnUnitActiveSec=60s");
     expect((await readFile(log, "utf8")).split("\n")).toEqual(expect.arrayContaining([
       "--user daemon-reload",

@@ -7,6 +7,7 @@ import {
 } from "../src/index.js";
 
 const hostLimits = { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 2 };
+const hostMaxConcurrentRuns = 3;
 const present = (value: unknown, blob = "blob-1"): RepositoryConfigSnapshot => ({
   default_branch: "trunk",
   file: { kind: "present", blob_sha: blob, text: JSON.stringify(value) },
@@ -14,22 +15,22 @@ const present = (value: unknown, blob = "blob-1"): RepositoryConfigSnapshot => (
 
 describe("resolveRepositoryConfig", () => {
   it("uses the default branch and host limits when the file is absent", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: { default_branch: "trunk", file: { kind: "absent" } } }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: { default_branch: "trunk", file: { kind: "absent" } } }))
       .toEqual({ ok: true, base_branch: "trunk", limits: hostLimits, blob_sha: null });
   });
 
   it("applies a declared base branch and limits equal to the host limits", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "develop", limits: { ...hostLimits } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, base_branch: "develop", limits: { ...hostLimits } }) }))
       .toEqual({ ok: true, base_branch: "develop", limits: hostLimits, blob_sha: "blob-1" });
   });
 
   it("keeps host values for limits the file omits", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd: 3 } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_usd: 3 } }) }))
       .toMatchObject({ ok: true, base_branch: "trunk", limits: { max_usd: 3, max_wall_clock_seconds: 7200, max_attempts: 2 } });
   });
 
   it("rejects a limit just above the host limit and names the key", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd: 10.01, max_attempts: 3 } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_usd: 10.01, max_attempts: 3 } }) }))
       .toEqual({
         ok: false,
         errors: ["/limits/max_usd 10.01 exceeds the host limit 10", "/limits/max_attempts 3 exceeds the host limit 2"],
@@ -40,40 +41,53 @@ describe("resolveRepositoryConfig", () => {
   it("pins per-size budgets that do not exceed the effective max_usd", () => {
     expect(resolveRepositoryConfig({
       hostLimits,
+      hostMaxConcurrentRuns,
       snapshot: present({ schema_version: 1, limits: { max_usd: 6, max_usd_by_size: { S: 2, M: 4, L: 6 } } }),
     })).toMatchObject({ ok: true, limits: { max_usd: 6, max_usd_by_size: { S: 2, M: 4, L: 6 } } });
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { M: 10 } } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { M: 10 } } }) }))
       .toMatchObject({ ok: true, limits: { max_usd: 10, max_usd_by_size: { M: 10 } } });
   });
 
   it("rejects a per-size budget above the effective max_usd instead of clamping it", () => {
     expect(resolveRepositoryConfig({
       hostLimits,
+      hostMaxConcurrentRuns,
       snapshot: present({ schema_version: 1, limits: { max_usd: 3, max_usd_by_size: { S: 2, L: 6 } } }),
     })).toEqual({ ok: false, errors: ["/limits/max_usd_by_size/L 6 exceeds max_usd 3"], blob_sha: "blob-1" });
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { M: 10.5 } } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { M: 10.5 } } }) }))
       .toMatchObject({ ok: false, errors: ["/limits/max_usd_by_size/M 10.5 exceeds max_usd 10"] });
   });
 
   it("rejects unknown sizes and negative per-size budgets", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { XL: 1 } } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { XL: 1 } } }) }))
       .toMatchObject({ ok: false });
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { S: -1 } } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { S: -1 } } }) }))
+      .toMatchObject({ ok: false });
+  });
+
+  it("applies a repository bound on concurrent runs up to the host bound, and rejects a wider one", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_concurrent_runs: 3 } }) }))
+      .toEqual({ ok: true, base_branch: "trunk", limits: hostLimits, max_concurrent_runs: 3, blob_sha: "blob-1" });
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_concurrent_runs: 1 } }) }))
+      .toMatchObject({ ok: true, max_concurrent_runs: 1 });
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_concurrent_runs: 4 } }) }))
+      .toEqual({ ok: false, errors: ["/limits/max_concurrent_runs 4 exceeds the host limit 3"], blob_sha: "blob-1" });
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, limits: { max_concurrent_runs: 0 } }) }))
       .toMatchObject({ ok: false });
   });
 
   it("rejects invalid JSON, schema violations, and invalid files", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: { default_branch: "trunk", file: { kind: "present", blob_sha: "b", text: "{" } } }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: { default_branch: "trunk", file: { kind: "present", blob_sha: "b", text: "{" } } }))
       .toMatchObject({ ok: false, blob_sha: "b", errors: [expect.stringContaining("not valid JSON")] });
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, extra: true }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, extra: true }) }))
       .toMatchObject({ ok: false, errors: ["/ must NOT have additional properties (extra)"] });
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: { default_branch: "trunk", file: { kind: "invalid", blob_sha: null, reason: "too large" } } }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: { default_branch: "trunk", file: { kind: "invalid", blob_sha: null, reason: "too large" } } }))
       .toEqual({ ok: false, errors: ["too large"], blob_sha: null });
   });
 
   it("caps the number of errors and reports how many were dropped", () => {
     const extras = Object.fromEntries(Array.from({ length: 5000 }, (_, index) => [`extra_${index}`, true]));
-    const resolution = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, ...extras }) });
+    const resolution = resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, ...extras }) });
 
     expect(resolution.ok).toBe(false);
     if (resolution.ok) return;
@@ -84,8 +98,8 @@ describe("resolveRepositoryConfig", () => {
 
   it("truncates repository-supplied error text to 200 characters", () => {
     const longKey = "k".repeat(1000);
-    const unknownKey = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, [longKey]: true }) });
-    const longBranch = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "b".repeat(1000) }) });
+    const unknownKey = resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, [longKey]: true }) });
+    const longBranch = resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, base_branch: "b".repeat(1000) }) });
 
     for (const resolution of [unknownKey, longBranch]) {
       expect(resolution.ok).toBe(false);
@@ -96,7 +110,7 @@ describe("resolveRepositoryConfig", () => {
         expect(error.endsWith("…")).toBe(true);
       }
     }
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "x..y" }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, base_branch: "x..y" }) }))
       .toMatchObject({ errors: ['/base_branch is not a valid branch name: "x..y"'] });
   });
 
@@ -104,7 +118,7 @@ describe("resolveRepositoryConfig", () => {
     "rejects the branch name %j",
     (name) => {
       expect(isValidBranchName(name)).toBe(false);
-      expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: name }) }))
+      expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, base_branch: name }) }))
         .toMatchObject({ ok: false, errors: [`/base_branch is not a valid branch name: ${JSON.stringify(name)}`] });
     },
   );
@@ -122,7 +136,7 @@ describe("RepositoryConfigTable", () => {
         reads.push(repository);
         return { default_branch: "main", file: { kind: "absent" } };
       },
-    }, ["o/a", "o/b"], hostLimits);
+    }, ["o/a", "o/b"], hostLimits, hostMaxConcurrentRuns);
 
     expect(() => table.get("o/a")).toThrow("Repository configuration was not loaded for o/a");
     const loaded = await table.load();
@@ -135,13 +149,13 @@ describe("RepositoryConfigTable", () => {
 
 describe("resolveRepositoryConfig setup", () => {
   it("leaves setup out of the resolution when the file declares none", () => {
-    const resolution = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1 }) });
+    const resolution = resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1 }) });
     expect(resolution).toEqual({ ok: true, base_branch: "trunk", limits: hostLimits, blob_sha: "blob-1" });
     expect(resolution).not.toHaveProperty("setup");
   });
 
   it("pins the declared commands with the safe defaults filled in", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { commands: ["pip install -r requirements.txt"] } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, setup: { commands: ["pip install -r requirements.txt"] } }) }))
       .toEqual({
         ok: true,
         base_branch: "trunk",
@@ -152,17 +166,17 @@ describe("resolveRepositoryConfig setup", () => {
   });
 
   it("keeps the declared install-script choice and a shorter timeout", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { allow_install_scripts: true, timeout_seconds: 120 } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, setup: { allow_install_scripts: true, timeout_seconds: 120 } }) }))
       .toMatchObject({ ok: true, setup: { commands: [], allow_install_scripts: true, timeout_seconds: 120 } });
   });
 
   it("refuses a timeout above the host deps timeout and names the key, without clamping", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { timeout_seconds: 901 } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, setup: { timeout_seconds: 901 } }) }))
       .toEqual({ ok: false, errors: ["/setup/timeout_seconds 901 exceeds the host limit 900"], blob_sha: "blob-1" });
   });
 
   it("accepts a timeout equal to the host deps timeout", () => {
-    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { timeout_seconds: 900 } }) }))
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, setup: { timeout_seconds: 900 } }) }))
       .toMatchObject({ ok: true, setup: { timeout_seconds: 900 } });
   });
 });

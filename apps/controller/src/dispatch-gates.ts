@@ -1,4 +1,5 @@
-import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, readGitHubAppPrivateKey, type ControllerConfig } from "./config.js";
+import type { HostResources } from "@aidd-autopilot/platform-docker";
+import { assertContainerRuntimeAvailable, assertHostCapacity, assertProductionReleaseConfig, readGitHubAppPrivateKey, type ControllerConfig } from "./config.js";
 import { readEmergencyStop } from "./emergency-stop.js";
 import type { RefusedGate } from "./status-report.js";
 
@@ -15,8 +16,9 @@ export interface DispatchGate {
 export function localDispatchGates(input: {
   config: ControllerConfig;
   verifyImages: (config: ControllerConfig) => Promise<void>;
+  hostResources: (config: ControllerConfig) => Promise<HostResources>;
 }): DispatchGate[] {
-  const { config, verifyImages } = input;
+  const { config, verifyImages, hostResources } = input;
   return [
     {
       name: "emergency_stop",
@@ -41,6 +43,7 @@ export function localDispatchGates(input: {
     },
     { name: "container_runtime", check: () => assertContainerRuntimeAvailable(config.containerRuntime) },
     { name: "image_pins", check: () => verifyImages(config) },
+    { name: "host_capacity", check: async () => assertHostCapacity(config, await hostResources(config)) },
   ];
 }
 

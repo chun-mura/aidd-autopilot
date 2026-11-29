@@ -21,6 +21,7 @@ const QUESTION_MARKER = "<!-- aidd-autopilot:question -->";
 interface GitHubIssue {
   number: number;
   title: string;
+  created_at?: string;
   body: string | null;
   labels: Array<string | { name?: string }>;
   pull_request?: unknown;
@@ -167,10 +168,11 @@ export class GitHubIssueSource implements IssueSource {
 
   /**
    * Read-only. Issues with more than one size label are returned as conflicts, not as tasks, so one
-   * bad Issue never stops the listing for the others and nothing is written to GitHub here.
+   * bad Issue never stops the listing for the others and nothing is written to GitHub here. Tasks come
+   * oldest first across every repository, which is the order dispatch fills its slots in.
    */
   private async listByLabel(label: "aidd:run" | "aidd:needs-info"): Promise<{ tasks: TaskRef[]; conflicts: TaskRef[] }> {
-    const tasks: TaskRef[] = [];
+    const tasks: Array<{ task: TaskRef; created_at: string }> = [];
     const conflicts: TaskRef[] = [];
     for (const repository of this.repositories) {
       const { owner, repo } = parseRepository(repository);
@@ -178,7 +180,7 @@ export class GitHubIssueSource implements IssueSource {
         const issues = await this.transport.request<GitHubIssue[]>({
           method: "GET",
           path: "/repos/{owner}/{repo}/issues",
-          parameters: { owner, repo, labels: label, state: "open", per_page: 100, page },
+          parameters: { owner, repo, labels: label, state: "open", sort: "created", direction: "asc", per_page: 100, page },
         });
         for (const issue of issues) {
           if (issue.pull_request !== undefined) continue;
@@ -189,12 +191,14 @@ export class GitHubIssueSource implements IssueSource {
             continue;
           }
           const size = sizes[0];
-          tasks.push({ ...task, ...(size === undefined ? {} : { size }) });
+          tasks.push({ task: { ...task, ...(size === undefined ? {} : { size }) }, created_at: issue.created_at ?? "" });
         }
         if (issues.length < 100) break;
       }
     }
-    return { tasks, conflicts };
+    // A stable sort on GitHub's ISO 8601 UTC timestamps keeps each repository's own order on ties.
+    tasks.sort((first, second) => first.created_at.localeCompare(second.created_at));
+    return { tasks: tasks.map((entry) => entry.task), conflicts };
   }
 
   async fetchContext(task: TaskRef): Promise<IssueContext> {

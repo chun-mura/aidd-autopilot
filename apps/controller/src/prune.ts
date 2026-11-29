@@ -6,7 +6,8 @@ import { workspacePathFor } from "./run-paths.js";
 
 // Retention for terminal runs. Deletes every execution's artifact and workspace directory, then the run's
 // RunRecord, once the record's last state change is older than the cutoff. The record goes last: if a
-// removal fails, the record stays and the next prune finds and finishes the same run. Non-terminal runs,
+// removal fails, the record stays and the next prune finds and finishes the same run. The run's lock file
+// and worker log are removed with it. Non-terminal runs,
 // the emergency-stop marker, the tick lock, and unreadable records are never touched.
 
 export const PRUNE_MODES = ["production", "shadow"] as const;
@@ -104,6 +105,9 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
       if (options.dryRun) continue;
       const removeTree = options.removeTree ?? ((path: string) => rm(path, { recursive: true, force: true }));
       for (const path of [...existingArtifacts, ...existingWorkspaces]) await removeTree(path);
+      // The run lock file and the worker log go with the run. No worker holds a terminal, cleaned run's lock.
+      await rm(join(options.dataDirectory, mode, "locks", `${record.run_id}.lock`), { force: true });
+      await rm(join(options.dataDirectory, mode, "logs", `${record.run_id}.log`), { force: true });
       await rm(join(runsDirectory, name), { force: true });
     }
   }

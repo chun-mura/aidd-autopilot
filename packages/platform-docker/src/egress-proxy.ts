@@ -31,7 +31,8 @@ export interface StartedProxy {
   proxyUrl: string;
 }
 
-const DEFAULT_LIMITS: ProxyLimits = { memory: "256m", cpus: "1", pidsLimit: 128 };
+/** The limits every run's proxy gets. Exported so the host capacity check counts the same values. */
+export const DEFAULT_PROXY_LIMITS: ProxyLimits = { memory: "256m", cpus: "1", pidsLimit: 128 };
 const DEFAULT_READINESS_TIMEOUT_MS = 15_000;
 const DEFAULT_READINESS_INTERVAL_MS = 250;
 
@@ -47,7 +48,7 @@ export class RunEgress {
   private readonly sleep: (milliseconds: number) => Promise<void>;
 
   constructor(private readonly options: RunEgressOptions) {
-    this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.limits = { ...DEFAULT_PROXY_LIMITS, ...options.limits };
     this.readinessTimeoutMs = options.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS;
     this.readinessIntervalMs = options.readinessIntervalMs ?? DEFAULT_READINESS_INTERVAL_MS;
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));

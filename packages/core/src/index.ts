@@ -3,7 +3,7 @@ export { transition, type TransitionEvent } from "./state.js";
 export { FileRunStore, type FileRunStoreDependencies } from "./file-run-store.js";
 export { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts, readVerifiedRunArtifact, verifyRunArtifactDirectory, type RunArtifactLimits } from "./file-run-artifacts.js";
 export { PermanentRunnerError, isPermanentFailure } from "./failure.js";
-export { Controller, LEGACY_PULL_REQUEST_BASE, type ControllerDependencies } from "./controller.js";
+export { Controller, LEGACY_PULL_REQUEST_BASE, type ControllerDependencies, type DispatchInput } from "./controller.js";
 export type {
   PullRequestPolicySource,
   IssueContext,

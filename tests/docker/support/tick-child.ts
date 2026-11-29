@@ -1,5 +1,5 @@
 // Child process for ops-stop-two-process.test.ts. It runs the production tick path (runCli, which takes
-// the tick lock, runs the dispatch gates, and calls the controller) against a real runner on slow-claude.
+// the tick lock, runs the dispatch gates, and hands the run to an inline worker under its run lock) against a real runner on slow-claude.
 // The test stops the run from a second process while this one holds the tick lock. The child writes its
 // issue-port calls to reportPath on exit, because its IssueSource is in memory. Fake credentials only.
 import { writeFile } from "node:fs/promises";
@@ -54,7 +54,9 @@ const controller = new Controller({
   createRunId: () => config.runId,
 });
 
+// The worker runs inline: this child is the tick and the worker that owns the run, holding both locks.
 const exitCode = await runCli(["tick"], {
+  workers: "inline",
   load: async () => ({ ...drillConfig(config.dataDirectory, config.repository, config.runnerImage), proxyImage: config.proxyImage }),
   compose: () => ({
     controller,

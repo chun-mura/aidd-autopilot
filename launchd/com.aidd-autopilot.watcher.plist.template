@@ -14,6 +14,7 @@
     <key>PATH</key><string>__PATH__</string>
   </dict>
   <key>StartInterval</key><integer>60</integer>
+  <key>AbandonProcessGroup</key><true/>
   <key>StandardOutPath</key><string>__AP_HOME__/watcher.out.log</string>
   <key>StandardErrorPath</key><string>__AP_HOME__/watcher.err.log</string>
 </dict>

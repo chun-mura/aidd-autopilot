@@ -20,6 +20,8 @@ describe("launchd installation", () => {
     expect(result.code).toBe(0);
     const plist = await readFile(join(home, "Library", "LaunchAgents", "com.aidd-autopilot.watcher.plist"), "utf8");
     expect(plist).toContain("<key>EnvironmentVariables</key>");
+    // The run workers the tick starts must outlive it.
+    expect(plist).toContain("<key>AbandonProcessGroup</key><true/>");
     expect(plist).toContain(`<key>PATH</key><string>${installPath}</string>`);
     expect(plist).not.toContain("__PATH__");
     expect(await readFile(log, "utf8")).toMatch(/^load /m);

@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
 import { DEFAULT_RUN_ARTIFACT_LIMITS, type ModelDataPolicy, type RunArtifactLimits } from "@aidd-autopilot/core";
-import { parseDockerSize } from "@aidd-autopilot/platform-docker";
+import { parseDockerSize, runResourceDemand, type HostResources } from "@aidd-autopilot/platform-docker";
 
 export interface EgressAllowlist {
   deps: string[];
@@ -49,6 +49,8 @@ export interface ControllerConfig {
   maxBundleBytes: number;
   maxArtifactFiles: number;
   ingestTimeoutSeconds: number;
+  /** Runs that may hold a slot at once across every repository. A repository config may only narrow it. */
+  maxConcurrentRuns: number;
   limits: {
     max_usd: number;
     max_wall_clock_seconds: number;
@@ -87,6 +89,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "max_usd_per_task",
   "max_wall_clock_seconds",
   "max_attempts",
+  "max_concurrent_runs",
 ]);
 
 export async function loadConfig(path: string): Promise<ControllerConfig> {
@@ -161,6 +164,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     maxBundleBytes: optionalPositiveInteger(value.max_bundle_bytes, 512 * 1024 * 1024, "max_bundle_bytes"),
     maxArtifactFiles: optionalPositiveInteger(value.max_artifact_files, 2000, "max_artifact_files"),
     ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
+    maxConcurrentRuns: optionalPositiveInteger(value.max_concurrent_runs, 1, "max_concurrent_runs"),
     limits: {
       max_usd: optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task"),
       max_wall_clock_seconds: optionalPositiveInteger(value.max_wall_clock_seconds, 7200, "max_wall_clock_seconds"),
@@ -187,6 +191,24 @@ export function assertProductionReleaseConfig(config: ControllerConfig): void {
       throw new Error(`Production dispatch refused: no model_data_policy for ${repository}`);
     }
   }
+}
+
+/**
+ * Refuses dispatch when max_concurrent_runs runs, each at its container limits, would not fit in what Docker
+ * has. Checked at dispatch, not at load, so status, reconcile, and stop keep working with an oversized setting.
+ */
+export function assertHostCapacity(config: ControllerConfig, host: HostResources): void {
+  const perRun = runResourceDemand({ cpus: config.containerCpus, memory: config.containerMemory });
+  const cpus = perRun.cpus * config.maxConcurrentRuns;
+  const memoryBytes = perRun.memoryBytes * config.maxConcurrentRuns;
+  if (cpus <= host.cpus && memoryBytes <= host.memoryBytes) return;
+  throw new Error(`Dispatch refused: max_concurrent_runs (${config.maxConcurrentRuns}) runs at the per-run container limits need `
+    + `${round(cpus)} CPUs and ${memoryBytes} bytes of memory, but Docker has ${host.cpus} CPUs and ${host.memoryBytes} bytes; `
+    + "lower max_concurrent_runs, container_cpus, or container_memory, or give Docker more resources");
+}
+
+function round(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 /** Checks at dispatch time, not only at config load, that the runtime binary still exists and is executable. */

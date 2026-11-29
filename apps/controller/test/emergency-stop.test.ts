@@ -76,6 +76,7 @@ describe("stopRuns", () => {
 
     const failures = await stopRuns(controller, [
       record("done"),
+      record("dispatched", { state: "queued", runner_cleanup_completed: false }),
       record("live", { state: "collecting", runner_cleanup_completed: false }),
       record("waiting", { state: "retry_wait", runner_cleanup_completed: true }),
       record("blocked-uncleaned", { state: "blocked", runner_cleanup_completed: false }),
@@ -83,7 +84,7 @@ describe("stopRuns", () => {
     ], "Emergency stop: test");
 
     expect(failures).toEqual([]);
-    expect(stopped.map(([runId]) => runId)).toEqual(["live", "waiting", "blocked-uncleaned", "pending"]);
+    expect(stopped.map(([runId]) => runId)).toEqual(["dispatched", "live", "waiting", "blocked-uncleaned", "pending"]);
     expect(new Set(stopped.map(([, reason]) => reason))).toEqual(new Set(["Emergency stop: test"]));
   });
 

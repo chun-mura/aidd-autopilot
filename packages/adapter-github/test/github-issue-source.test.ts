@@ -56,6 +56,26 @@ describe("GitHubIssueSource", () => {
     }));
   });
 
+  it("lists queued Issues oldest first across repositories", async () => {
+    const created: Record<string, Array<{ number: number; created_at: string }>> = {
+      "acme/widgets": [{ number: 5, created_at: "2026-11-02T00:00:00Z" }, { number: 9, created_at: "2026-11-04T00:00:00Z" }],
+      "acme/gadgets": [{ number: 1, created_at: "2026-11-01T00:00:00Z" }, { number: 3, created_at: "2026-11-03T00:00:00Z" }],
+    };
+    const requests: GitHubRequest[] = [];
+    const transport: GitHubTransport = {
+      request: async <T>(request: GitHubRequest): Promise<T> => {
+        requests.push(request);
+        const repository = `${String(request.parameters.owner)}/${String(request.parameters.repo)}`;
+        return (created[repository] ?? []).map((entry) => ({ ...issue(entry.number, `#${entry.number}`), created_at: entry.created_at })) as T;
+      },
+    };
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets", "acme/gadgets"], transport });
+
+    expect((await adapter.listQueued()).map((entry) => `${entry.repository}#${entry.issue_number}`))
+      .toEqual(["acme/gadgets#1", "acme/widgets#5", "acme/gadgets#3", "acme/widgets#9"]);
+    expect(requests.every((request) => request.parameters.sort === "created" && request.parameters.direction === "asc")).toBe(true);
+  });
+
   it("paginates queued Issues so pull requests on an earlier page do not starve work", async () => {
     const http = new FakeGitHubTransport();
     http.issuePages = [

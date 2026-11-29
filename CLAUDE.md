@@ -57,8 +57,9 @@ step (see the last paragraph below). README "CI" lists the same split.
 
 ## Production release gates
 
-Production `tick` reconciles existing runs before checking the dispatch gates. New dispatch
-requires a digest-pinned runner image, a digest-pinned proxy image, `egress: "allowlist"`, a
+Production `tick` adopts existing runs (starts a worker for every run with work left whose run lock is
+free) before checking the dispatch gates. New dispatch requires that `max_concurrent_runs` times the per-run
+container limits (stage + proxy + two holders) fit in `docker info`'s CPUs and memory, a digest-pinned runner image, a digest-pinned proxy image, `egress: "allowlist"`, a
 non-empty absolute `data_directory`, valid repository workspace mappings, a model data policy
 (classification, approver, and approval date) for every repository, and a GitHub App
 configuration (`github_app`: App id, an owner-only private key file, and one installation id per repository
@@ -73,7 +74,16 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 
 ## Runtime invariants
 
-- Controller is the only component allowed to mutate Issue state or create a pull request.
+- Controller is the only component allowed to mutate Issue state or create a pull request. Its run workers
+  (`controller run-worker <run_id>`, detached host processes the tick spawns) are part of the controller.
+- The tick lock is held only for the tick's short section: scan, adoption, gates, the dispatch decision, writing
+  `queued` RunRecords, and starting workers. It never waits for a run. Each run is advanced by exactly one worker,
+  which holds the run lock (a flock on `<mode>/locks/<run_id>.lock`) for its whole life; the kernel drops it when
+  the worker dies, so a free run lock on a run with work left means the next tick adopts it. A `queued` run is
+  launched by its worker; a `starting`, `running`, or `collecting` run without a worker is blocked and cleaned up.
+- Dispatch fills at most `max_concurrent_runs` slots (a repository's `limits.max_concurrent_runs` may only narrow
+  it): due `retry_wait` runs first, then answered needs-info Issues, then queued Issues oldest first. An Issue that
+  has a non-terminal RunRecord is never dispatched again, whatever its labels say.
 - Each stage container receives only its own inputs: the seed stage gets the bundle, the deps
   stage gets no secret, the agent stage gets the model token on stdin, the ingest stage has no
   network, and the publish stage gets the runner token on stdin. The controller token and the App
@@ -89,13 +99,13 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   path are rejected.
 - Every `RunRecord` pins workflow version, runner image digest, and adapter versions.
 - An emergency stop (`controller stop`) writes `emergency-stop.json` (with a unique `id`) before it touches any run,
-  and it does not wait for the tick lock to cut off in-flight work. While the marker exists, tick and dry-run refuse
+  and it waits for neither the tick lock nor any run lock to cut off in-flight work. While the marker exists, tick and dry-run refuse
   dispatch, and the controller re-checks it right before each runner launch, before each publication, and before
   each done mark. The staged runner re-checks it before every stage container starts, so the publish stage never
   starts under a stop. A run that stop reaches is cleaned up first and then blocked with the reason; it is never
-  published. A stop whose tick holds the lock removes that run's labeled containers (no lock), and the owning tick
-  finalizes the run. Once the lock is free, stop takes it and finalizes the rest itself. Stop returns after the lock
-  is obtained or after the wait, and reports `pending_runs` if any remain. A branch published before the stop may exist
+  published. Stop visits every unfinished run: one whose run lock it can take, it finalizes itself; one a live worker
+  owns, it removes that run's labeled containers (no lock), and the owning worker finalizes it. Stop repeats this only
+  while a worker still owns a run, up to the wait, and reports `pending_runs` if any remain. A branch published before the stop may exist
   on the remote; the stop output names it (`runs[].branch`). Resume is refused while any run is unfinished or any
   labeled Docker resource remains, and it removes only the marker it validated. Launchd is not unloaded.
 - Dispatch verifies that the local runner and proxy images exist and match their pinned digests before any
@@ -104,11 +114,12 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   before `workspace.base_branch` existed rejects new requests, so rolling the runner digest back past that
   change requires rolling the controller back too.
 - `prune` removes only terminal runs older than the cutoff. It deletes the artifact and workspace directories of
-  every execution of a run, then the RunRecord last, so an interrupted prune is finished by the next one. It never
+  every execution of a run, its run lock file and worker log, then the RunRecord last, so an interrupted prune is finished by the next one. It never
   touches unfinished runs, the stop marker, or unreadable records, and it refuses recorded paths outside its own
   mode directories.
-- Restart reconciliation and terminal cleanup must remain available even when a release gate
-  blocks new dispatch. Cleanup removes every container, volume, and network that carries the run
+- Restart reconciliation (adoption) and terminal cleanup must remain available even when a release gate
+  blocks new dispatch. The launchd plist (`AbandonProcessGroup`) and systemd service (`KillMode=process`) keep the
+  workers alive when the tick exits. Cleanup removes every container, volume, and network that carries the run
   label, and counts the leftovers afterwards.
 - Workspaces are isolated per run. The workspace is a fixed copy of the base commit, transferred as
   a git bundle, and the host never runs git inside the source workspace.
