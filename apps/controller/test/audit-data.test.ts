@@ -60,6 +60,7 @@ function config(dataDirectory: string): ControllerConfig {
     egressAllowlist: { deps: [], agent: [], publish: [] },
     proxyImage: `sha256:${"b".repeat(64)}`,
     containerRuntime: process.execPath,
+    containerRuntimeArgv0: "node",
     containerCpus: 2,
     containerMemory: "1g",
     containerPidsLimit: 64,

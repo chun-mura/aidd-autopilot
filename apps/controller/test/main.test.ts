@@ -209,6 +209,7 @@ describe("controller configuration", () => {
 
     await expect(loadConfig(await configFile({ container_runtime: link }))).resolves.toMatchObject({
       containerRuntime: await realpath(process.execPath),
+      containerRuntimeArgv0: "docker",
     });
     const inert = join(directory, "not-executable");
     await writeFile(inert, "no\n", { mode: 0o600 });
@@ -1126,6 +1127,7 @@ function controllerConfigAt(dataDirectory: string): ControllerConfig {
     egressAllowlist: { deps: [], agent: [], publish: [] },
     proxyImage: `proxy@sha256:${"b".repeat(64)}`,
     containerRuntime: process.execPath,
+    containerRuntimeArgv0: "node",
     containerCpus: 2,
     containerMemory: "1g",
     containerPidsLimit: 64,
