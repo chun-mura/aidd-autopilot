@@ -19,7 +19,7 @@ const enabled = process.env.AIDD_DOCKER_TESTS === "1";
 const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
 const RUNNER_IMAGE = "aidd-autopilot-runner:latest";
 const PROXY_IMAGE = "aidd-autopilot-proxy:latest";
-const FAKE_IMAGE = "aidd-autopilot-runner:fake-claude-test";
+const PROBE_IMAGE = "aidd-autopilot-runner:probe-claude-test";
 const MODEL_SECRET = `AIDD_FAKE_SECRET_${randomBytes(8).toString("hex")}`;
 const GITHUB_SECRET = `AIDD_FAKE_SECRET_${randomBytes(8).toString("hex")}`;
 const RUNTIME = execFileSync("sh", ["-c", "command -v docker"], { encoding: "utf8" }).trim();
@@ -31,6 +31,8 @@ const cases = [
     repository: "owner/python-repo",
     commands: ["python3 -m venv .venv", ".venv/bin/pip install -r requirements.txt"],
     depsEgress: ["pypi.org", "files.pythonhosted.org"],
+    // The agent stage imports six from the venv that the deps stage created, found through PATH.
+    probe: "python=/workspace/repo/.venv/bin/python import=1.17.0",
   },
   {
     name: "Go",
@@ -38,6 +40,8 @@ const cases = [
     repository: "owner/go-repo",
     commands: ["go mod download"],
     depsEgress: ["proxy.golang.org", "sum.golang.org"],
+    // The agent stage builds and tests with the module cache the deps stage filled, offline.
+    probe: "go=vet+test ok GOMODCACHE=/workspace/cache/go/pkg/mod GOPROXY=off",
   },
 ] as const;
 
@@ -54,9 +58,9 @@ describe.skipIf(!enabled).each(cases)("deps setup for a $name repository on real
     root = await mkdtemp(join(tmpdir(), "aidd-deps-setup-"));
     scratch.push(root);
     const built = await runDocker({}, [
-      "build", "-q", "-t", FAKE_IMAGE,
+      "build", "-q", "-t", PROBE_IMAGE,
       "--build-arg", `BASE_IMAGE=${RUNNER_IMAGE}`,
-      join(repositoryRoot, "tests/docker/fixtures/fake-claude"),
+      join(repositoryRoot, "tests/docker/fixtures/probe-claude"),
     ]);
     expect(built.exitCode, built.stderr).toBe(0);
 
@@ -95,7 +99,7 @@ describe.skipIf(!enabled).each(cases)("deps setup for a $name repository on real
     };
     const requestPath = join(artifactDirectory, "request.json");
     await writeFile(requestPath, `${JSON.stringify(request)}\n`);
-    const launcher = new StagedDockerRunner(setupOptions(FAKE_IMAGE, artifactRoot, remote, testCase.depsEgress));
+    const launcher = new StagedDockerRunner(setupOptions(PROBE_IMAGE, artifactRoot, remote, testCase.depsEgress));
 
     const launched = await launcher.launch(requestPath);
     const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
@@ -106,6 +110,10 @@ describe.skipIf(!enabled).each(cases)("deps setup for a $name repository on real
       stages: Record<string, { exit_code: number }>;
     };
     expect(limits.stages.deps?.exit_code).toBe(0);
+    // The agent stage ran the toolchain against the prepared caches, and its output is on the branch.
+    expect(git(remote, ["show", `${branch}:probe.txt`])).toContain(testCase.probe);
+    // The venv is excluded from every commit, so the branch tree never carries it.
+    expect(git(remote, ["ls-tree", "-r", "--name-only", branch])).not.toMatch(/^\.venv\//mu);
     expect(JSON.stringify(limits)).not.toContain(MODEL_SECRET);
     expect(JSON.stringify(limits)).not.toContain(GITHUB_SECRET);
   }, 900_000);

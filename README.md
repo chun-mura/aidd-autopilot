@@ -300,6 +300,8 @@ config.json の値で動く。
   - `PATH` の末尾に `/workspace/repo/.venv/bin`。Python の venv は **リポジトリ直下の `.venv`** に作る (`python3 -m venv .venv`)
   - agent stage だけ `GOPROXY=off`。足りない module は proxy に出ず、すぐ失敗する
 - `.venv/` は deps stage が `.git/info/exclude` に書くため、agent の commit に入らない。ほかの生成物は commit されうる
+- workflow は、レビューのあとに作業ツリーが clean でないと `workspace_not_ready` で止める。未追跡の生成物 (例: `go build ./...` がリポジトリ直下に残すバイナリ) は、
+  setup の側か検証コマンドの側で避ける (`go vet ./...` や `go test ./...` は残さない)
 - 注意: Go の test バイナリは `GOTMPDIR` (workspace 上) で実行される。`/tmp` は noexec のため。workspace volume の exec 可否は実 Docker で未確認
 - `setup.commands` は任意のコードを動かす。default branch の版だけを読み、PR からは変えられないが、
   書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
