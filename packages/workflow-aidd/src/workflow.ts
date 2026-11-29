@@ -1,12 +1,26 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import {
+  type ArtifactFailureDiagnostics,
   type RunEvent,
   type RunRequest,
   type RunResult,
   validateRunEvent,
   validateRunResult,
 } from "@aidd-autopilot/contracts";
+import {
+  type ArtifactDiagnoser,
+  diagnoseDesignDocumentArtifact,
+  diagnoseDesignFixArtifact,
+  diagnoseDesignReviewArtifact,
+  diagnoseImplementationArtifact,
+  diagnoseReviewArtifact,
+  diagnoseTriageArtifact,
+  diagnoseVerificationArtifact,
+  type FieldFailure,
+  parseFailureDiagnostics,
+  validateFailureDiagnostics,
+} from "./artifact-diagnostics.js";
 import type { ModelExecutor } from "./model-executor.js";
 import { type ReviewDisposition, validateDisposition, validateDispositions } from "./review-disposition.js";
 import type { WorkspaceVerifier } from "./workspace-verifier.js";
@@ -35,7 +49,7 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
   const execute = phaseExecutor(request, emitEvent, now, artifacts, cost);
 
   try {
-    const triage = await execute("triage", 40, isTriageArtifact);
+    const triage = await execute("triage", 40, isTriageArtifact, diagnoseTriageArtifact);
     artifacts.triage = JSON.stringify(triage);
     if (triage.ambiguous) {
       artifacts.questions = JSON.stringify(triage.questions);
@@ -51,7 +65,7 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
       }
     }
 
-    const implementation = await execute("implement", 200, isImplementationArtifact);
+    const implementation = await execute("implement", 200, isImplementationArtifact, diagnoseImplementationArtifact);
     artifacts.implementation = JSON.stringify(implementation);
 
     const verification = await runVerification(execute);
@@ -62,7 +76,7 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
       return result(request.run_id, "blocked", artifacts, now);
     }
 
-    const review = await execute("review", 120, isReviewArtifact);
+    const review = await execute("review", 120, isReviewArtifact, diagnoseReviewArtifact);
     const localWorkspace = await inspectLocalWorkspace(request);
     if (localWorkspace.branch !== request.workspace.branch || !localWorkspace.clean) {
       throw new WorkspaceError("workspace_not_ready");
@@ -85,7 +99,11 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
           ? error.code
           : "model_execution_failed";
     if (!(error instanceof BudgetExceededError)) {
-      await emitEvent(event(request.run_id, "external_failure", now, "workflow", { failure_code: failureCode }));
+      const diagnostics = error instanceof WorkflowArtifactError || error instanceof ModelFailureError ? error.diagnostics : undefined;
+      await emitEvent(event(request.run_id, "external_failure", now, "workflow", {
+        failure_code: failureCode,
+        ...(diagnostics === undefined ? {} : { diagnostics }),
+      }));
     }
     if (error instanceof ModelFailureError && error.kind === "rate_limit") {
       return result(request.run_id, "failed", {
@@ -141,7 +159,7 @@ export async function runWorkflowProcess(
   return 0;
 }
 
-type ExecutePhase = <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>) => Promise<T>;
+type ExecutePhase = <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>, diagnose: ArtifactDiagnoser) => Promise<T>;
 type ArtifactValidator<T> = (value: unknown) => value is T;
 
 function phaseExecutor(
@@ -151,7 +169,7 @@ function phaseExecutor(
   artifacts: Record<string, string>,
   cost: { usd: number },
 ): ExecutePhase {
-  return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>): Promise<T> => {
+  return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>, diagnose: ArtifactDiagnoser): Promise<T> => {
     const remainingBudget = request.limits.max_usd - cost.usd;
     if (remainingBudget <= 0) {
       artifacts.total_cost = String(cost.usd);
@@ -176,7 +194,7 @@ function phaseExecutor(
         cost.usd += execution.costUsd;
         artifacts.total_cost = String(cost.usd);
       }
-      throw new ModelFailureError(execution.failure.kind);
+      throw new ModelFailureError(execution.failure.kind, { phase, ...(execution.metadata === undefined ? {} : { execution: execution.metadata }) });
     }
     cost.usd += execution.costUsd;
     artifacts.total_cost = String(cost.usd);
@@ -187,13 +205,19 @@ function phaseExecutor(
       }));
       throw new BudgetExceededError();
     }
+    const code = `invalid_${phase.replaceAll("-", "_")}_artifact`;
     let parsed: unknown;
     try {
       parsed = JSON.parse(execution.output);
     } catch {
-      throw new WorkflowArtifactError(`invalid_${phase.replaceAll("-", "_")}_artifact`);
+      throw new WorkflowArtifactError(code, parseFailureDiagnostics(phase, execution.output, execution.metadata));
     }
-    if (!validate(parsed)) throw new WorkflowArtifactError(`invalid_${phase.replaceAll("-", "_")}_artifact`);
+    if (!validate(parsed)) {
+      throw new WorkflowArtifactError(
+        code,
+        validateFailureDiagnostics(phase, execution.output, parsed, diagnose(parsed), execution.metadata),
+      );
+    }
     artifacts[phase] = JSON.stringify(parsed);
     await emitEvent(event(request.run_id, "phase_completed", now, phase));
     return parsed;
@@ -204,13 +228,13 @@ async function runDesign(
   execute: ExecutePhase,
   request: WorkflowRequest,
 ): Promise<{ status: "approved"; doc_path: string } | { status: "rejected"; doc_path: string }> {
-  const generated = await execute("design-generate", 120, isDesignDocumentArtifact);
+  const generated = await execute("design-generate", 120, isDesignDocumentArtifact, diagnoseDesignDocumentArtifact);
   await verifyDesignDocument(request, generated.doc_path);
   for (let reviewNumber = 1; reviewNumber <= maxDesignReviews; reviewNumber += 1) {
-    const review = await execute(`design-review-${reviewNumber}`, 120, isDesignReviewArtifact);
+    const review = await execute(`design-review-${reviewNumber}`, 120, isDesignReviewArtifact, diagnoseDesignReviewArtifact);
     if (!review.critical) return { status: "approved", doc_path: generated.doc_path };
     if (reviewNumber <= maxDesignFixes) {
-      await execute(`design-fix-${reviewNumber}`, 120, isDesignFixArtifact);
+      await execute(`design-fix-${reviewNumber}`, 120, isDesignFixArtifact, diagnoseDesignFixArtifact);
       await verifyDesignDocument(request, generated.doc_path);
     }
   }
@@ -246,7 +270,7 @@ function isSafeRelativePath(path: string): boolean {
 async function runVerification(execute: ExecutePhase): Promise<VerificationArtifact> {
   let verification: VerificationArtifact | undefined;
   for (let attempt = 1; attempt <= maxVerificationAttempts; attempt += 1) {
-    verification = await execute(`verify-${attempt}`, 120, isVerificationArtifact);
+    verification = await execute(`verify-${attempt}`, 120, isVerificationArtifact, diagnoseVerificationArtifact);
     if (verification.status === "pass") return verification;
   }
   if (verification === undefined) throw new Error("Verification was not attempted");
@@ -307,7 +331,7 @@ function promptName(phase: string): string {
 }
 
 class WorkflowArtifactError extends Error {
-  constructor(readonly code: string) {
+  constructor(readonly code: string, readonly diagnostics: ArtifactFailureDiagnostics) {
     super(code);
     this.name = "WorkflowArtifactError";
   }
@@ -328,7 +352,7 @@ class RetryableExternalError extends Error {
 }
 
 class ModelFailureError extends Error {
-  constructor(readonly kind: "authentication" | "rate_limit" | "execution") {
+  constructor(readonly kind: "authentication" | "rate_limit" | "execution", readonly diagnostics: ArtifactFailureDiagnostics) {
     super(kind);
     this.name = "ModelFailureError";
   }

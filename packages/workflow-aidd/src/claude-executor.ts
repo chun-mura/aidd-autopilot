@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { cliResultSubtypes, cliStopReasons, type ExecutionMetadata } from "@aidd-autopilot/contracts";
 import type { ModelExecution, ModelExecutor } from "./model-executor.js";
 
 export interface ModelCredential {
@@ -27,14 +28,15 @@ export class ClaudeCodeExecutor implements ModelExecutor {
     }
     const combined = `${completed.stdout}\n${completed.stderr}`;
     const reportedCost = reportedCostUsd(completed.stdout);
+    const metadata = executionMetadata(completed.stdout);
     if (completed.exitCode !== 0 || isClaudeError(completed.stdout)) {
-      if (isAuthenticationFailure(combined)) return failure("authentication", `Claude authentication failed during ${input.phase}`, reportedCost);
+      if (isAuthenticationFailure(combined)) return failure("authentication", `Claude authentication failed during ${input.phase}`, reportedCost, metadata);
       if (isRateLimitFailure(combined)) {
         return reportedCost === undefined
-          ? failure("execution", `Claude rate-limit response omitted valid cost data during ${input.phase}`)
-          : failure("rate_limit", `Claude rate limit reached during ${input.phase}`, reportedCost);
+          ? failure("execution", `Claude rate-limit response omitted valid cost data during ${input.phase}`, undefined, metadata)
+          : failure("rate_limit", `Claude rate limit reached during ${input.phase}`, reportedCost, metadata);
       }
-      return failure("execution", `Claude failed during ${input.phase}: ${failureDescription(completed)}`, reportedCost);
+      return failure("execution", `Claude failed during ${input.phase}: ${failureDescription(completed)}`, reportedCost, metadata);
     }
 
     let response: unknown;
@@ -49,12 +51,27 @@ export class ClaudeCodeExecutor implements ModelExecutor {
     if (typeof response.total_cost_usd !== "number" || !Number.isFinite(response.total_cost_usd) || response.total_cost_usd < 0) {
       return failure("execution", `Claude emitted invalid cost data during ${input.phase}`);
     }
-    return { kind: "success", output: response.result, costUsd: response.total_cost_usd };
+    return {
+      kind: "success",
+      output: response.result,
+      costUsd: response.total_cost_usd,
+      ...(metadata === undefined ? {} : { metadata }),
+    };
   }
 }
 
-function failure(kind: "authentication" | "rate_limit" | "execution", message: string, costUsd?: number): ModelExecution {
-  return { kind: "failure", failure: { kind, message }, ...(costUsd === undefined ? {} : { costUsd }) };
+function failure(
+  kind: "authentication" | "rate_limit" | "execution",
+  message: string,
+  costUsd?: number,
+  metadata?: ExecutionMetadata,
+): ModelExecution {
+  return {
+    kind: "failure",
+    failure: { kind, message },
+    ...(costUsd === undefined ? {} : { costUsd }),
+    ...(metadata === undefined ? {} : { metadata }),
+  };
 }
 
 export interface ProcessResult {
@@ -142,6 +159,32 @@ function reportedCostUsd(stdout: string): number | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Keeps only termination fields the workflow can report: subtype and stop reason are mapped onto
+ * known values and anything else becomes "other", so no model-written text reaches the event log.
+ */
+function executionMetadata(stdout: string): ExecutionMetadata | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const metadata: ExecutionMetadata = {};
+  if (typeof parsed.subtype === "string") metadata.subtype = oneOf(parsed.subtype, cliResultSubtypes, "other");
+  if (typeof parsed.num_turns === "number" && Number.isInteger(parsed.num_turns) && parsed.num_turns >= 0) {
+    metadata.num_turns = parsed.num_turns;
+  }
+  if (typeof parsed.is_error === "boolean") metadata.is_error = parsed.is_error;
+  if (typeof parsed.stop_reason === "string") metadata.stop_reason = oneOf(parsed.stop_reason, cliStopReasons, "other");
+  return Object.keys(metadata).length === 0 ? undefined : metadata;
+}
+
+function oneOf<T extends string>(value: string, allowed: readonly T[], fallback: T): T {
+  return (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 }
 
 function isAuthenticationFailure(value: string): boolean {
