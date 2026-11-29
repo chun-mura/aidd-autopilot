@@ -313,6 +313,160 @@ describe("aiddWorkflow", () => {
   });
 });
 
+describe("artifact failure diagnostics", () => {
+  it("records a parse failure for prose output without copying the output text", async () => {
+    const output = "PROSE_MARKER I implemented the change and all tests pass.";
+
+    const { result, events } = await runWithImplementOutput({ kind: "success", output, costUsd: 0 });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_implement_artifact" } });
+    expect(externalFailureDetails(events)).toEqual({
+      failure_code: "invalid_implement_artifact",
+      diagnostics: {
+        phase: "implement",
+        stage: "parse",
+        output_length: output.length,
+        first_char: "letter",
+        ends_with_code_fence: false,
+      },
+    });
+    expect(JSON.stringify(events)).not.toContain("PROSE_MARKER");
+  });
+
+  it("records a parse failure for JSON wrapped in a code fence", async () => {
+    const output = `\`\`\`json\n${JSON.stringify({ summary: "x" })}\n\`\`\``;
+
+    const { events } = await runWithImplementOutput({ kind: "success", output, costUsd: 0 });
+
+    expect(externalFailureDetails(events)).toEqual({
+      failure_code: "invalid_implement_artifact",
+      diagnostics: { phase: "implement", stage: "parse", output_length: output.length, first_char: "`", ends_with_code_fence: true },
+    });
+  });
+
+  it("names the missing field when the JSON object has the wrong shape", async () => {
+    const output = JSON.stringify({ result: "done" });
+
+    const { events } = await runWithImplementOutput({ kind: "success", output, costUsd: 0 });
+
+    expect(externalFailureDetails(events)).toEqual({
+      failure_code: "invalid_implement_artifact",
+      diagnostics: {
+        phase: "implement",
+        stage: "validate",
+        output_length: output.length,
+        first_char: "{",
+        ends_with_code_fence: false,
+        json_type: "object",
+        invalid_field_count: 1,
+        invalid_fields: [{ field: "summary", reason: "missing" }],
+      },
+    });
+  });
+
+  it("names an empty summary", async () => {
+    const output = JSON.stringify({ summary: "" });
+
+    const { events } = await runWithImplementOutput({ kind: "success", output, costUsd: 0 });
+
+    expect(externalFailureDetails(events)).toMatchObject({
+      diagnostics: { stage: "validate", invalid_field_count: 1, invalid_fields: [{ field: "summary", reason: "empty" }] },
+    });
+  });
+
+  it("reports a top-level array as the root of the artifact", async () => {
+    const output = "[]";
+
+    const { events } = await runWithImplementOutput({ kind: "success", output, costUsd: 0 });
+
+    expect(externalFailureDetails(events)).toMatchObject({
+      diagnostics: { stage: "validate", first_char: "[", json_type: "array", invalid_fields: [{ field: "$", reason: "not_object" }] },
+    });
+  });
+
+  it("names the repeated finding id in a review artifact", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({
+        findings: [
+          { finding_id: "r1", status: "fixed", evidence: ["npm test"] },
+          { finding_id: "r1", status: "rejected", rationale: "duplicate" },
+        ],
+        pr: { title: "T", body: "B" },
+      }),
+    });
+    const events: Array<{ type: string; details?: unknown }> = [];
+
+    await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+
+    expect(externalFailureDetails(events)).toMatchObject({
+      diagnostics: {
+        phase: "review",
+        stage: "validate",
+        json_type: "object",
+        invalid_fields: [{ field: "findings[].finding_id", reason: "duplicate_id" }],
+      },
+    });
+  });
+
+  it("carries non-content execution metadata into a model failure event", async () => {
+    const { result, events } = await runWithImplementOutput({
+      kind: "failure",
+      failure: { kind: "execution", message: "Claude failed during implement" },
+      costUsd: 0,
+      metadata: { subtype: "error_max_turns", num_turns: 200, is_error: true, stop_reason: "max_tokens" },
+    });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "model_execution_failed" } });
+    expect(externalFailureDetails(events)).toEqual({
+      failure_code: "model_execution_failed",
+      diagnostics: {
+        phase: "implement",
+        execution: { subtype: "error_max_turns", num_turns: 200, is_error: true, stop_reason: "max_tokens" },
+      },
+    });
+  });
+
+  it("attaches execution metadata to an artifact failure", async () => {
+    const { events } = await runWithImplementOutput({
+      kind: "success",
+      output: "prose",
+      costUsd: 0,
+      metadata: { subtype: "success", num_turns: 3, is_error: false, stop_reason: "end_turn" },
+    });
+
+    expect(externalFailureDetails(events)).toMatchObject({
+      diagnostics: { stage: "parse", execution: { subtype: "success", num_turns: 3, is_error: false, stop_reason: "end_turn" } },
+    });
+  });
+
+  it("records no failure event for a valid artifact", async () => {
+    const executor = successfulSExecutor();
+    const events: Array<{ type: string }> = [];
+
+    const result = await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+
+    expect(result.status).toBe("succeeded");
+    expect(events.map(({ type }) => type)).not.toContain("external_failure");
+  });
+});
+
+async function runWithImplementOutput(implement: ModelExecution): Promise<{ result: { status: string }; events: Array<{ type: string; details?: unknown }> }> {
+  const executor = new ScriptedExecutor({
+    triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+    implement,
+  });
+  const events: Array<{ type: string; details?: unknown }> = [];
+  const result = await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+  return { result, events };
+}
+
+function externalFailureDetails(events: Array<{ type: string; details?: unknown }>): unknown {
+  return events.find((event) => event.type === "external_failure")?.details;
+}
+
 class ScriptedWorkspace implements WorkspaceVerifier {
   readonly published: Array<{ cwd: string; branch: string; repository: string }> = [];
   constructor(private readonly state: { branch?: string; clean?: boolean; designDocumentVerified?: boolean } = {}) {}

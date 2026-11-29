@@ -80,6 +80,55 @@ export const runResultSchema = {
   },
 } as const;
 
+/** Field names the workflow may report for a rejected artifact; every name comes from the artifact schema, never from model output. */
+export const artifactDiagnosticFields = [
+  "$", "ambiguous", "questions", "size", "summary", "doc_path", "critical", "findings", "findings[]",
+  "findings[].finding_id", "findings[].status", "findings[].evidence", "findings[].rationale", "findings[].tracking_url",
+  "fixed", "status", "details", "checks", "pr", "pr.title", "pr.body",
+] as const;
+export const artifactDiagnosticReasons = [
+  "missing", "not_object", "not_string", "not_boolean", "not_array", "not_string_array", "empty",
+  "invalid_enum", "invalid_url", "invalid_evidence", "no_actionable_text", "duplicate_id", "unidentified",
+] as const;
+export const artifactFirstCharClasses = ["empty", "{", "[", "`", "letter", "digit", "other"] as const;
+export const artifactJsonTypes = ["object", "array", "string", "number", "boolean", "null"] as const;
+export const cliResultSubtypes = ["success", "error_max_turns", "error_during_execution", "error_max_budget_usd", "other"] as const;
+export const cliStopReasons = ["end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "other"] as const;
+
+/** Non-content termination metadata from the claude CLI result. Free text is never carried. */
+export const executionMetadataSchema = {
+  type: "object", additionalProperties: false,
+  properties: {
+    subtype: { enum: [...cliResultSubtypes] },
+    num_turns: { type: "integer", minimum: 0 },
+    is_error: { type: "boolean" },
+    stop_reason: { enum: [...cliStopReasons] },
+  },
+} as const;
+
+export const failureDiagnosticsSchema = {
+  type: "object", additionalProperties: false,
+  required: ["phase"],
+  properties: {
+    phase: { type: "string", minLength: 1, maxLength: 64 },
+    stage: { enum: ["parse", "validate"] },
+    output_length: { type: "integer", minimum: 0 },
+    first_char: { enum: [...artifactFirstCharClasses] },
+    ends_with_code_fence: { type: "boolean" },
+    json_type: { enum: [...artifactJsonTypes] },
+    invalid_field_count: { type: "integer", minimum: 0 },
+    invalid_fields: {
+      type: "array", maxItems: 10,
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["field", "reason"],
+        properties: { field: { enum: [...artifactDiagnosticFields] }, reason: { enum: [...artifactDiagnosticReasons] } },
+      },
+    },
+    execution: executionMetadataSchema,
+  },
+} as const;
+
 export const runEventSchema = {
   $id: "https://aidd.dev/autopilot/run-event-1.json",
   type: "object", additionalProperties: false,
@@ -88,7 +137,11 @@ export const runEventSchema = {
     schema_version: { const: 1 }, run_id: nonEmptyString,
     type: { enum: ["phase_started", "phase_completed", "retry", "budget_exceeded", "external_failure"] },
     occurred_at: { type: "string", format: "date-time" },
-    phase: nonEmptyString, details: { type: "object", additionalProperties: true },
+    phase: nonEmptyString,
+    details: {
+      type: "object", additionalProperties: true,
+      properties: { diagnostics: failureDiagnosticsSchema },
+    },
   },
 } as const;
 
@@ -114,3 +167,7 @@ export type RunRequest = FromSchema<typeof runRequestSchema>;
 export type RunResult = FromSchema<typeof runResultSchema>;
 export type RunEvent = FromSchema<typeof runEventSchema>;
 export type RepositoryConfig = FromSchema<typeof repositoryConfigSchema>;
+export type ArtifactFailureDiagnostics = FromSchema<typeof failureDiagnosticsSchema>;
+export type ExecutionMetadata = FromSchema<typeof executionMetadataSchema>;
+export type ArtifactDiagnosticField = (typeof artifactDiagnosticFields)[number];
+export type ArtifactDiagnosticReason = (typeof artifactDiagnosticReasons)[number];

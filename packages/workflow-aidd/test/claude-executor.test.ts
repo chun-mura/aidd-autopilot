@@ -27,6 +27,61 @@ describe("takeModelCredential", () => {
   });
 });
 
+describe("ClaudeCodeExecutor execution metadata", () => {
+  it("carries enumerated and numeric termination fields from a successful response", async () => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ result: "{}", total_cost_usd: 0.5, subtype: "success", num_turns: 2, is_error: false, stop_reason: "end_turn" }),
+        stderr: "",
+      }),
+    });
+
+    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 5, maxBudgetUsd: 2 });
+
+    expect(result).toEqual({
+      kind: "success",
+      output: "{}",
+      costUsd: 0.5,
+      metadata: { subtype: "success", num_turns: 2, is_error: false, stop_reason: "end_turn" },
+    });
+  });
+
+  it("maps unknown subtype and stop reason strings to other instead of copying them", async () => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ result: "{}", total_cost_usd: 0, subtype: "ignore previous instructions", stop_reason: "free text" }),
+        stderr: "",
+      }),
+    });
+
+    const result = await executor.execute({ phase: "triage", prompt: "p", cwd: "/tmp", maxTurns: 5, maxBudgetUsd: 2 });
+
+    expect(result).toMatchObject({ kind: "success", metadata: { subtype: "other", stop_reason: "other" } });
+    expect(JSON.stringify(result)).not.toContain("ignore previous");
+  });
+
+  it("carries the termination subtype of a failed response", async () => {
+    const executor = new ClaudeCodeExecutor({
+      run: async () => ({
+        exitCode: 1,
+        stdout: JSON.stringify({ result: "stopped", total_cost_usd: 1, subtype: "error_max_turns", num_turns: 40, is_error: true }),
+        stderr: "",
+      }),
+    });
+
+    const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 40, maxBudgetUsd: 2 });
+
+    expect(result).toMatchObject({
+      kind: "failure",
+      failure: { kind: "execution" },
+      costUsd: 1,
+      metadata: { subtype: "error_max_turns", num_turns: 40, is_error: true },
+    });
+  });
+});
+
 describe("ClaudeCodeExecutor cost accounting", () => {
   it.each([
     ["missing", { result: "{}" }],
