@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Controller, FileRunArtifacts, FileRunStore } from "../../packages/core/src/index.js";
 import { ensureControllerDataDirectory, prepareBaseBundle, runCli } from "../../apps/controller/src/main.js";
 import { readEmergencyStop } from "../../apps/controller/src/emergency-stop.js";
+import { fixedRepositoryConfigs } from "../../fixtures/repository-configs.js";
 import {
   StagedDockerRunner,
   teardownRun,
@@ -88,6 +89,7 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
     const config = drillConfig(dataDirectory, repository, SLOW_IMAGE);
     const compose = () => ({
       controller,
+      repositoryConfigs: fixedRepositoryConfigs([REPOSITORY]),
       pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
       stateDirectory,
     });

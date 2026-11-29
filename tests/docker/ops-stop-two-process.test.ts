@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Controller, FileRunArtifacts, FileRunStore } from "../../packages/core/src/index.js";
 import { ensureControllerDataDirectory, prepareBaseBundle, runCli } from "../../apps/controller/src/main.js";
 import { activeEmergencyStopMessage } from "../../apps/controller/src/emergency-stop.js";
+import { fixedRepositoryConfigs } from "../../fixtures/repository-configs.js";
 import {
   EmergencyStopError,
   StagedDockerRunner,
@@ -110,6 +111,7 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop from a second process (ops dril
           workspace: (_task, id) => ({ branch, artifact_dir: join(artifactRoot, id), working_dir: join(dataDirectory, "prepared", runId) }),
           modelDataPolicy: () => DRILL_POLICY,
         }),
+        repositoryConfigs: fixedRepositoryConfigs([REPOSITORY]),
         pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
         stateDirectory,
       });

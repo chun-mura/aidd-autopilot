@@ -1,12 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES } from "./failure.js";
 import type { IssueSource, RunArtifacts, RunnerLauncher, TaskRef } from "./ports.js";
+import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type ResolvedRepositoryConfig } from "./repository-config.js";
 import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
 
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 15 * 60_000;
+/** PR base for requests written before base_branch existed. */
+export const LEGACY_PULL_REQUEST_BASE = "main";
 const SIZE_CONFLICT_MESSAGE = "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.";
 
 export interface ControllerDependencies {
@@ -19,6 +22,11 @@ export interface ControllerDependencies {
   proxyImageDigest?: string;
   adapterVersions: Record<string, string>;
   limits: RunRequest["limits"];
+  /**
+   * The repository's resolved `.aidd/autopilot.json`, loaded once per tick by the dispatch gate. Production
+   * always provides it. Without it, runs use `limits` and carry no base branch (the behavior before base_branch existed).
+   */
+  repositoryConfig?: (repository: string) => RepositoryConfigResolution;
   workspace: (task: TaskRef, runId: string) => RunRequest["workspace"];
   /** Returns the approval for a repository's model data, or undefined when dispatch must be refused. */
   modelDataPolicy: (repository: string) => ModelDataPolicy | undefined;
@@ -49,6 +57,18 @@ export class Controller {
 
     const policy = this.dependencies.modelDataPolicy(task.repository);
     if (policy === undefined) throw new Error(`Dispatch refused: no model data policy for ${task.repository}`);
+    const repositoryConfig = this.dependencies.repositoryConfig?.(task.repository);
+    if (repositoryConfig !== undefined && !repositoryConfig.ok) {
+      // Errors quote repository text: keep it in a code fence so it cannot mention users or render links.
+      const errorText = repositoryConfig.errors.map((error) => error.replace(/`{3,}/g, "`")).join("\n");
+      const errorDigest = createHash("sha256").update(errorText).digest("hex").slice(0, 12);
+      await this.dependencies.issue.markBlocked(
+        task,
+        `Repository configuration ${REPOSITORY_CONFIG_PATH} on the default branch is invalid. Fix it on the default branch, then requeue.\n\n\`\`\`text\n${errorText}\n\`\`\``,
+        `repository-config:${task.repository}:${task.issue_number}:${repositoryConfig.blob_sha ?? "none"}:${errorDigest}`,
+      );
+      return;
+    }
     const context = await this.dependencies.issue.fetchContext(task);
     if (resumable !== undefined) {
       if (await this.dependencies.issue.questionRoundCount(task) >= 2) {
@@ -61,7 +81,7 @@ export class Controller {
       }
       await this.dependencies.issue.markQueued(task);
     }
-    await this.start(task, context, 0, true, policy);
+    await this.start(task, context, 0, true, policy, repositoryConfig);
   }
 
   /**
@@ -146,7 +166,10 @@ export class Controller {
         max_usd: remainingUsd,
         max_wall_clock_seconds: remainingSeconds,
       },
-      workspace: this.dependencies.workspace(record.request.task, executionId),
+      workspace: {
+        ...this.dependencies.workspace(record.request.task, executionId),
+        ...(record.request.workspace.base_branch === undefined ? {} : { base_branch: record.request.workspace.base_branch }),
+      },
     };
     const requestPath = await this.dependencies.artifacts.writeRequest(retryRequest);
     const {
@@ -171,17 +194,20 @@ export class Controller {
     attempt: number,
     markRunning: boolean,
     modelDataPolicy: ModelDataPolicy,
+    repositoryConfig: ResolvedRepositoryConfig | undefined,
   ): Promise<void> {
     const runId = this.createRunId();
     const startedAt = this.now().toISOString();
+    const limits = repositoryConfig?.limits ?? this.dependencies.limits;
+    const workspace = this.dependencies.workspace(task, runId);
     const request: RunRequest = {
       schema_version: 1,
       run_id: runId,
       task,
       issue_context: context,
       workflow: this.dependencies.workflow,
-      limits: this.dependencies.limits,
-      workspace: this.dependencies.workspace(task, runId),
+      limits,
+      workspace: repositoryConfig === undefined ? workspace : { ...workspace, base_branch: repositoryConfig.base_branch },
     };
     const requestPath = await this.dependencies.artifacts.writeRequest(request);
     const starting: RunRecord = {
@@ -196,10 +222,13 @@ export class Controller {
       request,
       execution_ids: [runId],
       started_at: startedAt,
-      task_limits: this.dependencies.limits,
+      task_limits: limits,
       consumed_usd: 0,
       runner_cleanup_completed: false,
       model_data_policy: modelDataPolicy,
+      ...(repositoryConfig === undefined
+        ? {}
+        : { repository_config: { blob_sha: repositoryConfig.blob_sha, base_branch: repositoryConfig.base_branch } }),
     };
     await this.dependencies.store.save(starting);
     await this.launch(task, starting, requestPath, markRunning);
@@ -413,6 +442,7 @@ export class Controller {
         }
         pullRequestUrl = await this.dependencies.issue.publishPullRequest(task, {
           branch,
+          base: request.workspace.base_branch ?? LEGACY_PULL_REQUEST_BASE,
           title,
           body,
           idempotency_key: record.run_id,

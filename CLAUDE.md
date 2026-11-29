@@ -60,9 +60,10 @@ requires a digest-pinned runner image, a digest-pinned proxy image, `egress: "al
 non-empty absolute `data_directory`, valid repository workspace mappings, a model data policy
 (classification, approver, and approval date) for every repository, and a runner GitHub token
 whose `runner_github_token_expires_at` is valid for at least one full run. Controller, runner, and
-model credentials must be separate. GitHub branch protection is external state: every target
-`main` branch must require a pull request. No configuration flag substitutes for checking the
-active GitHub rule.
+model credentials must be separate. GitHub branch protection is external state: each repository's
+resolved base branch (from `.aidd/autopilot.json`, the default branch when the file is absent) and the
+pinned base branch of every `retry_wait` run (`main` for runs recorded before `base_branch` existed) must
+require a pull request. No configuration flag substitutes for checking the active GitHub rule.
 
 The migration-only dual-pipeline commands and rollback implementation have been removed. Do not
 reintroduce another production launcher. If an operational rollback is needed, revert the
@@ -97,7 +98,9 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   labeled Docker resource remains, and it removes only the marker it validated. Launchd is not unloaded.
 - Dispatch verifies that the local runner and proxy images exist and match their pinned digests before any
   container starts. `RunRecord` pins `runner_image_digest` and `proxy_image_digest`. Rollback is a config change
-  to an earlier digest that passes `verify-images`; the code is not reverted for it.
+  to an earlier digest that passes `verify-images`; the code is not reverted for it. A runner image built
+  before `workspace.base_branch` existed rejects new requests, so rolling the runner digest back past that
+  change requires rolling the controller back too.
 - `prune` removes only terminal runs older than the cutoff. It deletes the artifact and workspace directories of
   every execution of a run, then the RunRecord last, so an interrupted prune is finished by the next one. It never
   touches unfinished runs, the stop marker, or unreadable records, and it refuses recorded paths outside its own
@@ -107,6 +110,8 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   label, and counts the leftovers afterwards.
 - Workspaces are isolated per run. The workspace is a fixed copy of the base commit, transferred as
   a git bundle, and the host never runs git inside the source workspace.
+- A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
+  branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
 
 ## Egress and credentials
 

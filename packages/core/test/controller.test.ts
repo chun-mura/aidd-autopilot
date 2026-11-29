@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +14,7 @@ import {
   type IssueSource,
   type ModelDataPolicy,
   type PullRequestInput,
+  type RepositoryConfigResolution,
   type RunArtifacts,
   type RunRecord,
   type RunStore,
@@ -159,6 +161,111 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
 const policy: ModelDataPolicy = { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
 
 describe("Controller", () => {
+  const resolvedConfig = (): RepositoryConfigResolution => ({
+    ok: true,
+    base_branch: "develop",
+    limits: { max_usd: 4, max_wall_clock_seconds: 600, max_attempts: 2 },
+    blob_sha: "blob-1",
+  });
+
+  it("dispatches with the repository's resolved base branch and limits and publishes against that base", async () => {
+    const ports = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      repositoryConfig: (_repository: string) => resolvedConfig(),
+    };
+
+    await new Controller(ports).tick();
+
+    const limits = { max_usd: 4, max_wall_clock_seconds: 600, max_attempts: 2 };
+    expect(ports.artifacts.requests[0]?.limits).toEqual(limits);
+    expect(ports.artifacts.requests[0]?.workspace.base_branch).toBe("develop");
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      task_limits: limits,
+      repository_config: { blob_sha: "blob-1", base_branch: "develop" },
+    });
+    expect(ports.issue.pullRequests[0]?.base).toBe("develop");
+  });
+
+  it("blocks an Issue whose repository config is invalid without launching a runner", async () => {
+    const ports = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      repositoryConfig: (_repository: string): RepositoryConfigResolution => ({
+        ok: false,
+        errors: ["/limits/max_usd 20 exceeds the host limit 10"],
+        blob_sha: "blob-2",
+      }),
+    };
+
+    await new Controller(ports).tick();
+
+    expect(ports.issue.calls).toEqual(["markBlocked"]);
+    expect(ports.issue.blocked).toEqual([{
+      task,
+      message: "Repository configuration .aidd/autopilot.json on the default branch is invalid. Fix it on the default branch, then requeue.\n\n```text\n/limits/max_usd 20 exceeds the host limit 10\n```",
+      idempotencyKey: `repository-config:o/r:7:blob-2:${createHash("sha256").update("/limits/max_usd 20 exceeds the host limit 10").digest("hex").slice(0, 12)}`,
+    }]);
+    expect(ports.artifacts.requests).toHaveLength(0);
+  });
+
+  it("uses a different idempotency key for different errors on the same blob", async () => {
+    const keys: string[] = [];
+    for (const errors of [["first problem"], ["second problem"]]) {
+      const ports = {
+        ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+        repositoryConfig: (_repository: string): RepositoryConfigResolution => ({ ok: false, errors, blob_sha: null }),
+      };
+      await new Controller(ports).tick();
+      keys.push(ports.issue.blocked[0]!.idempotencyKey);
+    }
+
+    expect(keys[0]).toMatch(/^repository-config:o\/r:7:none:[0-9a-f]{12}$/);
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  it("puts repository-supplied error text only inside a fence it cannot close", async () => {
+    const ports = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      repositoryConfig: (_repository: string): RepositoryConfigResolution => ({
+        ok: false,
+        errors: ["unknown key @octocat ```` then more", "second"],
+        blob_sha: null,
+      }),
+    };
+
+    await new Controller(ports).tick();
+
+    const message = ports.issue.blocked[0]!.message;
+    const lines = message.split("\n");
+    const fences = lines.flatMap((line, index) => (line.startsWith("```") ? [index] : []));
+    expect(fences).toHaveLength(2);
+    const body = lines.slice(fences[0]! + 1, fences[1]);
+    expect(body).toEqual(["unknown key @octocat ` then more", "second"]);
+    expect(message.indexOf("@octocat")).toBeGreaterThan(message.indexOf("```text"));
+    expect(lines.slice(0, fences[0]).join("\n")).not.toContain("@octocat");
+  });
+
+  it("keeps the pinned base branch when a run is retried", async () => {
+    const ports = { ...makePorts(retryableModelFailure("rate limited")), repositoryConfig: (_repository: string) => resolvedConfig() };
+    const controller = new Controller(ports);
+    await controller.tick();
+    const waiting = ports.store.records.get("run-1")!;
+    delete waiting.next_attempt_at;
+
+    await controller.retry("run-1");
+
+    expect(ports.artifacts.requests[1]?.workspace.base_branch).toBe("develop");
+    expect(ports.artifacts.requests[1]?.limits.max_attempts).toBe(2);
+  });
+
+  it("publishes against main when the request has no base branch", async () => {
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+
+    await new Controller(ports).tick();
+
+    expect(ports.artifacts.requests[0]?.workspace).not.toHaveProperty("base_branch");
+    expect(ports.issue.pullRequests[0]?.base).toBe("main");
+  });
+
   it("builds a task-specific workspace for the request", async () => {
     const ports = {
       ...makePorts(succeededResult({ branch: "aidd/run-1-issue-7", pr: { title: "x", body: "y" } })),
@@ -741,6 +848,7 @@ describe("Controller", () => {
 
     expect(ports.issue.pullRequests).toEqual([{
       branch: "aidd/issue-7",
+      base: "main",
       title: "x",
       body: "y",
       idempotency_key: "run-1",
