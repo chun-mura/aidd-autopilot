@@ -15,7 +15,7 @@ questions, and review and merge pull requests.
   design is in `docs/superpowers/specs/2026-11-28-assurance-isolated-runtime-design.md`.
 - **Workflow** (`packages/workflow-aidd`): triage, design, implementation, verification, and
   review without direct GitHub state mutation. It runs in the agent stage as uid 10001.
-- **Operations** (`bin/aidd-autopilot`, `scripts`, `launchd`): one production route through
+- **Operations** (`bin/aidd-autopilot`, `scripts`, `launchd`, `systemd`): one production route through
   the modular controller.
 
 Design rationale lives in
@@ -43,14 +43,14 @@ bin/aidd-autopilot controller stop --reason "<reason>"   # emergency stop: block
 bin/aidd-autopilot controller resume                      # only after no unfinished run and no labeled resource remains
 bin/aidd-autopilot controller verify-images               # runner/proxy digests exist locally and match; dispatch runs the same check
 bin/aidd-autopilot controller prune --older-than <days> [--dry-run]   # delete terminal runs' records, artifacts, and workspaces
-scripts/install-launchd.sh
+scripts/install-launchd.sh     # macOS; scripts/install-systemd.sh on Linux
 ```
 
 `npm test` excludes `tests/docker/**`. The docker project skips every test unless
 `AIDD_DOCKER_TESTS=1` is set, so a plain `vitest` run does not touch Docker.
 
-`.github/workflows/ci.yml` runs typecheck, `npm test`, `npm run test:e2e`, shellcheck,
-`scripts/check-vendor.sh` and `scripts/check-home-paths.sh` on pull requests and main. It does not run `npm run test:docker` or any real
+`.github/workflows/ci.yml` runs typecheck and `npm test` (which includes e2e) on macOS and on Ubuntu, and shellcheck,
+`scripts/check-vendor.sh` and `scripts/check-home-paths.sh` on macOS, on pull requests and main. It does not run `npm run test:docker` or any real
 model call, so the Docker-boundary run recorded in the verification document stays a required local
 step (see the last paragraph below). README "CI" lists the same split.
 

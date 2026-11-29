@@ -1,6 +1,7 @@
-# Pull request and main checks. It runs on macOS arm64, the platform the controller targets (it uses the
-# BSD lockf for the tick lock and launchd). The real-Docker boundary tests (npm run test:docker) and any
-# real model call stay local, as CLAUDE.md and README "CI" describe.
+# Pull request and main checks. The macOS job covers the controller's launchd target (BSD lockf for the tick
+# lock) and the repository checks. The Linux job runs the typecheck and the unit and end-to-end tests on Ubuntu
+# (util-linux flock for the tick lock). The real-Docker boundary tests (npm run test:docker) and any real model
+# call stay local, as CLAUDE.md and README "CI" describe.
 # It uses no secrets and no pull_request_target, so a fork or a branch cannot reach credentials.
 name: CI
 
@@ -54,3 +55,28 @@ jobs:
 
       - name: No user names in home-directory paths
         run: scripts/check-home-paths.sh
+
+  checks-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # npm test runs every project except tests/docker, the e2e project included.
+      - name: Unit and end-to-end tests
+        run: npm test

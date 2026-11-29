@@ -1,0 +1,7 @@
+[Unit]
+Description=aidd-autopilot controller tick
+
+[Service]
+Type=oneshot
+ExecStart=__EXEC_START__
+Environment="PATH=__PATH__"

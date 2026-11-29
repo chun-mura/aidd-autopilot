@@ -31,8 +31,8 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 
 ### 環境
 
-- macOS + Docker (または OrbStack)
-- `gh` `jq` `python3` (`brew install gh jq`。python3 は `scripts/install-launchd.sh` が使う)
+- macOS + Docker (または OrbStack)。Linux + Docker でも controller を動かせる (`scripts/install-systemd.sh`)。ただし Docker の境界試験 (`npm run test:docker`) は macOS でしか実行していない
+- `gh` `jq` `python3` (`brew install gh jq`。python3 は `scripts/install-launchd.sh` と `scripts/install-systemd.sh` が使う)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
 
 ### GitHub token
@@ -114,7 +114,7 @@ runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339
    ```
 
 3. controller をビルドする: `npm --prefix apps/controller run build`
-4. Watcher を常駐させる: `scripts/install-launchd.sh`
+4. Watcher を常駐させる。macOS は `scripts/install-launchd.sh` (LaunchAgent が 60 秒ごとに tick を起動し、ログは `~/.aidd-autopilot/watcher.{out,err}.log`)。Linux は `scripts/install-systemd.sh` (systemd の user timer が 60 秒ごとに tick を起動し、ログは `journalctl --user -u aidd-autopilot-watcher.service`)。Linux でログアウト中も動かすには `sudo loginctl enable-linger <user>` が要る (スクリプトも注意を表示する)
 
 ## 使い方
 
@@ -181,7 +181,7 @@ bin/aidd-autopilot controller stop --reason "<理由>"
 
 停止中の挙動:
 
-- `tick` と `dry-run` は新規 dispatch を拒否する。reconcile と cleanup は動く。launchd は止めない
+- `tick` と `dry-run` は新規 dispatch を拒否する。reconcile と cleanup は動く。launchd・systemd の timer は止めない
 - `status` は停止中であることを stderr に出す
 - 同じ理由での再実行は安全。marker は残し、未完了 run だけを止める
 
@@ -431,7 +431,7 @@ rm -rf image/.update-vendor.*
 
 `.github/workflows/ci.yml` は `pull_request` と `main` への `push` で動く (`workflow_dispatch` で手動実行も可)。
 
-- 実行環境: macos-latest (arm64。controller の対象と同じ macOS で、tick のロックに BSD の `lockf` を使うため)、Node 22
+- 実行環境: 2 つの job。`checks` は macos-latest (arm64。launchd の対象と同じ macOS で、tick のロックに BSD の `lockf` を使うため)、`checks-linux` は ubuntu-latest (tick のロックに util-linux の `flock` を使うため)。どちらも Node 22
 - 権限: `permissions: contents: read`。secret は使わず、`pull_request_target` も使わない
 - action は commit SHA で固定し、末尾のコメントに版を書いている。checkout は `persist-credentials: false`
 
@@ -457,8 +457,10 @@ CI が確かめないこと:
 
 注意:
 
-- controller の試験は Linux では動かない。`/usr/bin/lockf` が無く、また Linux の `/tmp` (1777) の下では、
-  データディレクトリの親が group/other から書き込めるという規則で拒否される
+- controller の unit 試験と e2e は macOS と Ubuntu の両方で CI が確かめる。試験のディレクトリは
+  `apps/controller/vitest.config.ts` が `node_modules/.cache` の下に作る。Linux の `/tmp` (1777) は、
+  データディレクトリの祖先が group/other から書き込めるという規則で拒否されるため、`/tmp` は使わない
+- Linux の Docker 境界試験 (`npm run test:docker`) は、この README の時点では実行していない (amd64 の記録は無い)
 - 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
 - main には repository ruleset「main: PR and CI required」がある (2026-11-29 に設定)。main への直接の push・
   force push・削除はできず、変更は PR を通す。マージには job の `checks` の成功が要る。承認者の数は 0
