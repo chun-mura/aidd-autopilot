@@ -300,6 +300,30 @@ describe("GitHubIssueSource", () => {
       .toHaveLength(2);
   });
 
+  it("leaves an Issue with aidd:split-proposed out of the queue even when aidd:run is added again", async () => {
+    const http = new FakeGitHubTransport();
+    http.issues = [
+      { ...issue(42, "Split proposed"), labels: [{ name: "aidd:run" }, { name: "aidd:split-proposed" }, { name: "aidd:size-L" }] },
+      issue(43, "Queued task"),
+    ];
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await expect(adapter.listQueued()).resolves.toEqual([expect.objectContaining({ issue_number: 43 })]);
+  });
+
+  it("posts the split comment once per run and sets the aidd:split-proposed label", async () => {
+    const http = new FakeGitHubTransport();
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await adapter.markSplitProposed(task, "設計書 PR をレビューしてください。", "run-42");
+    await adapter.markSplitProposed(task, "設計書 PR をレビューしてください。", "run-42");
+
+    expect(http.commentBodies).toEqual([
+      "設計書 PR をレビューしてください。\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:run:run-42:split-proposed -->",
+    ]);
+    expect(http.replacedLabels.at(-1)).toEqual(["aidd:split-proposed"]);
+  });
+
   it("marks done with the persisted pull request URL in a marker-tagged comment", async () => {
     const http = new FakeGitHubTransport();
     const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });

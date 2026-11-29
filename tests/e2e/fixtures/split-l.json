@@ -1,0 +1,1 @@
+{"result":{"schema_version":1,"run_id":"run-1","status":"split_proposed","finished_at":"2026-08-01T00:00:00.000Z","artifacts":{"branch":"aidd/issue-1","doc_path":"docs/design/large.md","split_trigger":"size_label","total_cost":"2.10"}},"expected_issue_state":"split_proposed","expected_run_state":"split_proposed"}

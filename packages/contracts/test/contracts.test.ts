@@ -48,6 +48,16 @@ describe("artifact contracts", () => {
     expect(validateRunResult({ schema_version: 1, run_id: "run-1", status: "done" }).ok).toBe(false);
   });
 
+  it("accepts a split_proposed result", () => {
+    expect(validateRunResult({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "split_proposed",
+      finished_at: "2026-11-30T00:00:00.000Z",
+      artifacts: { branch: "aidd/issue-1", doc_path: "docs/design/a.md", split_trigger: "review" },
+    }).ok).toBe(true);
+  });
+
   it("rejects an invalid result completion timestamp", () => {
     expect(validateRunResult({
       schema_version: 1,

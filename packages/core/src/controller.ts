@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES } from "./failure.js";
-import type { IssueSource, RunArtifacts, RunnerLauncher, TaskRef } from "./ports.js";
+import type { IssueSource, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
 import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type ResolvedRepositoryConfig } from "./repository-config.js";
 import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
@@ -10,6 +10,12 @@ const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 15 * 60_000;
 /** PR base for requests written before base_branch existed. */
 export const LEGACY_PULL_REQUEST_BASE = "main";
+/**
+ * The controller's own check of a split proposal's document path: it reaches the PR body and the
+ * /aidd:issue-split command a human copies, so it is limited to these characters. Where the document lives
+ * (docs/design/) is the workflow pack's convention and is not checked here.
+ */
+const SPLIT_DOC_PATH_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,199}\.md$/;
 const SIZE_CONFLICT_MESSAGE = "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.";
 
 export interface ControllerDependencies {
@@ -30,6 +36,7 @@ export interface ControllerDependencies {
   workspace: (task: TaskRef, runId: string) => RunRequest["workspace"];
   /** Returns the approval for a repository's model data, or undefined when dispatch must be refused. */
   modelDataPolicy: (repository: string) => ModelDataPolicy | undefined;
+  splitMessages: SplitMessages;
   /**
    * The block message of the active emergency stop, or undefined. Checked right before a runner is
    * launched, before a pull request is published, and before a run is marked done, so a stop that
@@ -560,6 +567,11 @@ export class Controller {
       return;
     }
 
+    if (result.status === "split_proposed") {
+      await this.publishSplitProposal(request, record, result);
+      return;
+    }
+
     if (result.status === "needs_info") {
       let questions: string[];
       try {
@@ -590,6 +602,56 @@ export class Controller {
     await this.dependencies.store.save(transition(record, {
       type: "result_received",
       status: result.status,
+    }, this.now()));
+  }
+
+  /**
+   * Opens the design-document pull request and tells the parent Issue how to split it. Each GitHub step is
+   * idempotent (the saved PR URL, the run-keyed comment marker), so a reconcile after any partial failure
+   * finishes without a second pull request or comment.
+   */
+  private async publishSplitProposal(request: RunRequest, record: RunRecord, result: RunResult): Promise<void> {
+    const task: TaskRef = request.task;
+    const proposal = splitProposal(result, request.workspace.branch);
+    if (typeof proposal === "string") {
+      // Only the failed check's name: the artifacts are model output and never reach the comment.
+      await this.blockWithNotice(record, `Invalid split proposal: ${proposal}`);
+      return;
+    }
+    let pullRequestUrl = record.pull_request_url;
+    let withPullRequest = record;
+    if (pullRequestUrl === undefined) {
+      const stopped = await this.activeStop();
+      if (stopped !== undefined) {
+        await this.stopRun(record.run_id, stopped);
+        return;
+      }
+      const texts = this.dependencies.splitMessages.pullRequest({ issue_number: task.issue_number, doc_path: proposal.doc_path });
+      pullRequestUrl = await this.dependencies.issue.publishPullRequest(task, {
+        branch: proposal.branch,
+        base: request.workspace.base_branch ?? LEGACY_PULL_REQUEST_BASE,
+        title: texts.title,
+        body: texts.body,
+        idempotency_key: record.run_id,
+      });
+      withPullRequest = { ...record, pull_request_url: pullRequestUrl };
+      await this.dependencies.store.save(withPullRequest);
+    }
+    const stoppedBeforeMark = await this.activeStop();
+    if (stoppedBeforeMark !== undefined) {
+      await this.stopRun(record.run_id, `${stoppedBeforeMark}; pull request ${pullRequestUrl} stays open`);
+      return;
+    }
+    const comment = this.dependencies.splitMessages.comment({
+      issue_number: task.issue_number,
+      pull_request_url: pullRequestUrl,
+      doc_path: proposal.doc_path,
+      split_trigger: proposal.split_trigger,
+    });
+    await this.dependencies.issue.markSplitProposed(task, comment, record.run_id);
+    await this.dependencies.store.save(transition(withPullRequest, {
+      type: "result_received",
+      status: "split_proposed",
     }, this.now()));
   }
 
@@ -679,6 +741,22 @@ function requiredArtifact(result: RunResult, name: string): string {
   return value;
 }
 
+/** Returns the validated proposal, or the name of the first check it fails (missing artifacts first). */
+function splitProposal(
+  result: RunResult,
+  requestedBranch: string,
+): { branch: string; doc_path: string; split_trigger: SplitTrigger } | string {
+  for (const name of ["branch", "doc_path", "split_trigger"]) {
+    const value = result.artifacts[name];
+    if (value === undefined || value.length === 0) return `missing ${name}`;
+  }
+  const { branch, doc_path: docPath, split_trigger: trigger } = result.artifacts as Record<string, string>;
+  if (!SPLIT_DOC_PATH_PATTERN.test(docPath!) || docPath!.includes("..")) return "doc_path";
+  if (branch !== requestedBranch) return "branch";
+  if (trigger !== "review" && trigger !== "size_label") return "split_trigger";
+  return { branch: branch!, doc_path: docPath!, split_trigger: trigger };
+}
+
 function parseQuestions(value: string): string[] {
   const questions: unknown = JSON.parse(value);
   if (!Array.isArray(questions) || questions.length === 0 || !questions.every((question) => typeof question === "string" && question.length > 0)) {
@@ -702,7 +780,7 @@ function holdsSlot(record: RunRecord, owned: ReadonlySet<string>): boolean {
 }
 
 function isTerminalState(state: RunRecord["state"]): boolean {
-  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed";
+  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" || state === "split_proposed";
 }
 
 function retryDelayMs(attempt: number): number {

@@ -506,12 +506,14 @@ export class StagedDockerRunner implements RunnerLauncher {
     // before a branch exists. Publish's own proxy is read only after it runs, so the record is rewritten below.
     await this.recordDenials(context, verifiedDirectory);
     const bundlePresent = await entryExists(join(verifiedDirectory, BRANCH_BUNDLE_FILE));
-    if (verified.status === "succeeded" && !bundlePresent) {
-      throw new PermanentRunnerError("Succeeded result has no verified branch bundle");
+    // A split_proposed result is published like a succeeded one: its branch becomes the design-document pull request.
+    const opensPullRequest = verified.status === "succeeded" || verified.status === "split_proposed";
+    if (opensPullRequest && !bundlePresent) {
+      throw new PermanentRunnerError(`${verified.status} result has no verified branch bundle`);
     }
     // Only a verified branch with commits is published; a blocked result publishes its WIP branch
     // only when the bundle itself was accepted.
-    if (!this.options.shadowMode && bundlePresent && (verified.status === "succeeded" || verified.status === "blocked")) {
+    if (!this.options.shadowMode && bundlePresent && (opensPullRequest || verified.status === "blocked")) {
       if (report.tip === undefined) throw new PermanentRunnerError("Ingest accepted a bundle without a tip");
       await this.publish(context, verifiedDirectory, report.tip);
     }

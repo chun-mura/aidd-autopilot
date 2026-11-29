@@ -216,7 +216,7 @@ async function verify(
     if (!contents.has(required)) reasons.push(`missing-file:${required}`);
     else if (artifacts[required] === undefined) reasons.push(`missing-manifest-entry:${required}`);
   }
-  if (runResult.status === "succeeded" && (!contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] === undefined)) {
+  if ((runResult.status === "succeeded" || runResult.status === "split_proposed") && (!contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] === undefined)) {
     reasons.push("bundle-missing");
   }
   const eventsBytes = contents.get(EVENTS_FILE);

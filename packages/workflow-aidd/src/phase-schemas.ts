@@ -59,7 +59,10 @@ const designGenerateSchema: JsonSchema = {
 const designReviewSchema: JsonSchema = {
   type: "object",
   required: ["critical", "findings"],
-  properties: { critical: { type: "boolean" }, findings: stringArray },
+  properties: { critical: { type: "boolean" }, findings: stringArray, split_needed: { type: "boolean" } },
+  // The final review (critical false) decides whether the Issue is split, so it must say so.
+  if: { properties: { critical: { const: false } }, required: ["critical"] },
+  then: { required: ["split_needed"] },
 };
 
 const designFixSchema: JsonSchema = {

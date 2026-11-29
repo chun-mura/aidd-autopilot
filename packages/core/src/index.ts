@@ -12,6 +12,8 @@ export type {
   PullRequestInput,
   RunArtifacts,
   RunnerLauncher,
+  SplitMessages,
+  SplitTrigger,
   TaskRef,
 } from "./ports.js";
 export {

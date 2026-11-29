@@ -90,7 +90,7 @@ export const runResultSchema = {
   required: ["schema_version", "run_id", "status", "finished_at", "artifacts"],
   properties: {
     schema_version: { const: 1 }, run_id: nonEmptyString,
-    status: { enum: ["succeeded", "needs_info", "blocked", "failed"] },
+    status: { enum: ["succeeded", "needs_info", "blocked", "failed", "split_proposed"] },
     finished_at: { type: "string", format: "date-time" },
     artifacts: { type: "object", additionalProperties: { type: "string" } },
     manifest: {
@@ -108,7 +108,7 @@ export const runResultSchema = {
 
 /** Field names the workflow may report for a rejected artifact; every name comes from the artifact schema, never from model output. */
 export const artifactDiagnosticFields = [
-  "$", "ambiguous", "questions", "size", "needs_design", "design_reason", "summary", "doc_path", "critical", "findings", "findings[]",
+  "$", "ambiguous", "questions", "size", "needs_design", "design_reason", "summary", "doc_path", "critical", "findings", "split_needed", "findings[]",
   "findings[].finding_id", "findings[].status", "findings[].evidence", "findings[].rationale",
   "fixed", "status", "details", "checks", "pr", "pr.title", "pr.body",
 ] as const;

@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunRequest } from "@aidd-autopilot/contracts";
-import type { IssueContext, IssueSource, PullRequestInput, TaskRef } from "../../../packages/core/src/index.js";
+import type { IssueContext, IssueSource, PullRequestInput, SplitMessages, TaskRef } from "../../../packages/core/src/index.js";
 import type { StagedRunnerOptions } from "../../../packages/platform-docker/src/index.js";
 import type { ControllerConfig } from "../../../apps/controller/src/config.js";
 import { DOCKER_ENABLED, PROXY_IMAGE, RUNNER_IMAGE, RUNTIME, dockerOk, fakeSecret, repositoryRoot } from "./harness.js";
@@ -125,9 +125,11 @@ export class DrillIssueSource implements IssueSource {
     return "https://example.invalid/pull/1";
   }
   async markDone(): Promise<void> { this.calls.push("markDone"); }
+  async markSplitProposed(): Promise<void> { this.calls.push("markSplitProposed"); }
 }
 
 export const DRILL_POLICY = { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
+export const DRILL_SPLIT_MESSAGES: SplitMessages = { pullRequest: () => ({ title: "drill", body: "drill" }), comment: () => "drill" };
 
 /**
  * Container ids of one stage of a run. The proxy sidecar carries the same stage label, so the match

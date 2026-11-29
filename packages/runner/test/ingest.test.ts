@@ -206,6 +206,12 @@ describe("ingestRun", () => {
     expect(reasonsOf(await expectReject(run))).toContain("bundle-missing");
   });
 
+  it("rejects a split_proposed run whose bundle is missing", async () => {
+    const run = await produceRun({ roots, status: "split_proposed", omitBundle: true });
+
+    expect(reasonsOf(await expectReject(run))).toContain("bundle-missing");
+  });
+
   it("rejects a bundle that is not a valid git bundle", async () => {
     const run = await produceRun({ roots, corruptBundle: true });
 

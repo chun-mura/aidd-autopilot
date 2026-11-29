@@ -6,6 +6,7 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RepositoryConfigResolution, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { testGitHubApp, testGitHubAppKeyPem } from "../../../fixtures/github-app.js";
 import { loadConfig, readGitHubAppPrivateKey, type ControllerConfig } from "../src/config.js";
@@ -326,6 +327,7 @@ describe("shadow execution", () => {
       limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 },
       workspace: () => ({ working_dir: join(directory, "workspace"), branch: "aidd/shadow", artifact_dir: directory }),
       modelDataPolicy: () => modelDataPolicy(),
+      splitMessages: aiddSplitMessages,
     });
 
     await controller.dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 1 });
@@ -371,6 +373,7 @@ describe("shadow execution", () => {
         artifact_dir: artifactDirectory,
       }),
       modelDataPolicy: () => modelDataPolicy(),
+      splitMessages: aiddSplitMessages,
       createRunId: () => "run-shadow",
     });
 
@@ -1152,6 +1155,7 @@ class RecordingIssueSource implements IssueSource {
   async markBlocked(): Promise<void> { this.mutations.push("blocked"); }
   async publishPullRequest(_task: TaskRef, _input: PullRequestInput): Promise<string> { this.mutations.push("pr"); return "https://example.test/pr/1"; }
   async markDone(): Promise<void> { this.mutations.push("done"); }
+  async markSplitProposed(): Promise<void> { this.mutations.push("split-proposed"); }
 }
 
 function modelDataPolicy() {
