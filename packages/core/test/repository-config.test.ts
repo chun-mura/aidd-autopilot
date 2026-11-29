@@ -46,6 +46,24 @@ describe("resolveRepositoryConfig", () => {
       .toEqual({ ok: false, errors: ["too large"], blob_sha: null });
   });
 
+  it("truncates repository-supplied error text to 200 characters", () => {
+    const longKey = "k".repeat(1000);
+    const unknownKey = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, [longKey]: true }) });
+    const longBranch = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "b".repeat(1000) }) });
+
+    for (const resolution of [unknownKey, longBranch]) {
+      expect(resolution.ok).toBe(false);
+      if (resolution.ok) continue;
+      expect(resolution.errors.length).toBeGreaterThan(0);
+      for (const error of resolution.errors) {
+        expect(error.length).toBeLessThanOrEqual(200);
+        expect(error.endsWith("…")).toBe(true);
+      }
+    }
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "x..y" }) }))
+      .toMatchObject({ errors: ['/base_branch is not a valid branch name: "x..y"'] });
+  });
+
   it.each(["..", "a..b", "-x", "a b", "x.lock", "a/.hidden", "a//b", "a/", "x~1", "x^", "a:b", "@", "a@{b"])(
     "rejects the branch name %j",
     (name) => {
