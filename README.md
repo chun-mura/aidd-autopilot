@@ -268,6 +268,27 @@ action は commit SHA で固定し、末尾のコメントに版を書いてい�
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 
+## リポジトリ設定 (.aidd/autopilot.json)
+
+対象リポジトリの **default branch** に `.aidd/autopilot.json` を置くと、そのリポジトリの作業の起点・PR の base と、
+タスクの予算を宣言できる。controller は tick ごとに GitHub の Contents API で default branch の版だけを読む
+(作業ブランチや PR の中で書き換えても、その run には効かない)。ファイルが無いリポジトリは、default branch と
+config.json の値で動く。
+
+| キー | 必須 | 説明 |
+|------|------|------|
+| schema_version | ○ | `1` |
+| base_branch | | 作業の起点と PR の base。省略時は default branch。production の ruleset 検査もこの branch を対象にする |
+| limits.max_usd | | タスクの予算 (USD)。config.json の `max_usd_per_task` 以下 |
+| limits.max_wall_clock_seconds | | タスクの実行時間上限。config.json の `max_wall_clock_seconds` 以下 |
+| limits.max_attempts | | runner の総試行回数。config.json の `max_attempts` 以下 |
+
+- 未知のキー、config.json の値を超える limits、不正な branch 名、64 KiB を超えるファイル、通常のファイル以外は
+  不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。default branch で直してから `aidd:run` を付け直す
+- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。retry は読み直さない
+- この機能から run request に `workspace.base_branch` が加わった。runner も request を検証するため、
+  **controller を更新するときは `scripts/build-image.sh` で runner image を作り直し、config.json の digest も更新する**
+
 ## Egress 制限
 
 各 stage は、独自の squid proxy を経由してだけ外部と通信できる。proxy は run ごと・stage ごとに作り直し、
