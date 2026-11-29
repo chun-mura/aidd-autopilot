@@ -1,4 +1,7 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+
+const INSPECT_TIMEOUT_MS = 30_000;
+const INSPECT_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 // Checks that the configured runner and proxy images are present locally and are the exact images
 // their digests name. Dispatch calls assertImagePins before any container starts, so a missing or
@@ -33,24 +36,24 @@ export function digestOf(ref: string): string {
  * image ID. A `name@sha256:` reference must appear in the image's repository digests. Never throws for a
  * bad image; the caller decides what to do with the checks.
  */
-export async function checkImagePins(runtime: string, images: readonly PinnedImageRequest[]): Promise<PinnedImageCheck[]> {
+export async function checkImagePins(runtime: string, images: readonly PinnedImageRequest[], argv0?: string | undefined): Promise<PinnedImageCheck[]> {
   const checks: PinnedImageCheck[] = [];
-  for (const image of images) checks.push(await checkImagePin(runtime, image));
+  for (const image of images) checks.push(await checkImagePin(runtime, argv0, image));
   return checks;
 }
 
 /** Throws before any container starts when a pinned image is missing or does not match its digest. */
-export async function assertImagePins(runtime: string, images: readonly PinnedImageRequest[]): Promise<void> {
-  const failed = (await checkImagePins(runtime, images)).filter((check) => !check.ok);
+export async function assertImagePins(runtime: string, images: readonly PinnedImageRequest[], argv0?: string | undefined): Promise<void> {
+  const failed = (await checkImagePins(runtime, images, argv0)).filter((check) => !check.ok);
   if (failed.length === 0) return;
   const details = failed.map((check) => `${check.role} image ${check.ref}: ${check.problem}`).join("; ");
   throw new Error(`Production dispatch refused: ${details}. Run "controller verify-images" and roll back to a pinned digest that passes.`);
 }
 
-async function checkImagePin(runtime: string, image: PinnedImageRequest): Promise<PinnedImageCheck> {
+async function checkImagePin(runtime: string, argv0: string | undefined, image: PinnedImageRequest): Promise<PinnedImageCheck> {
   let inspected: InspectedImage;
   try {
-    inspected = JSON.parse(await inspectImage(runtime, image.ref)) as InspectedImage;
+    inspected = JSON.parse(await inspectImage(runtime, argv0, image.ref)) as InspectedImage;
   } catch {
     return { ...image, ok: false, problem: "not present locally (docker image inspect failed)" };
   }
@@ -92,11 +95,40 @@ function parseRepositoryDigest(ref: string): { repository: string; digest: strin
   return { repository: `${domain}/${path}`, digest: match[2] };
 }
 
-function inspectImage(runtime: string, ref: string): Promise<string> {
+/**
+ * Uses spawn rather than execFile because execFile ignores argv0. Keeps the 30 second timeout and the
+ * 1 MiB output cap that execFile enforced here.
+ */
+function inspectImage(runtime: string, argv0: string | undefined, ref: string): Promise<string> {
   return new Promise((resolveOutput, reject) => {
-    execFile(runtime, ["image", "inspect", "--format", "{{json .}}", ref], { timeout: 30_000, maxBuffer: 1024 * 1024 }, (error, stdout) => {
-      if (error === null) resolveOutput(stdout);
-      else reject(error);
+    const child = spawn(runtime, ["image", "inspect", "--format", "{{json .}}", ref], {
+      ...(argv0 === undefined ? {} : { argv0 }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let length = 0;
+    let failure: Error | undefined;
+    const fail = (reason: string) => {
+      if (failure !== undefined) return;
+      failure = new Error(reason);
+      child.kill();
+    };
+    const timer = setTimeout(() => fail("docker image inspect timed out"), INSPECT_TIMEOUT_MS);
+    child.stdout.on("data", (chunk: Buffer) => {
+      length += chunk.length;
+      if (length > INSPECT_MAX_OUTPUT_BYTES) fail("docker image inspect output exceeded the buffer limit");
+      else chunks.push(chunk);
+    });
+    child.stderr.resume();
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (failure !== undefined) reject(failure);
+      else if (code === 0) resolveOutput(Buffer.concat(chunks).toString("utf8"));
+      else reject(new Error(`docker image inspect exited with ${code}`));
     });
   });
 }
