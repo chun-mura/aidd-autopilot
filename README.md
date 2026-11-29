@@ -123,7 +123,7 @@ runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339
 | ラベル | 意味 |
 |---|---|
 | `aidd:run` | 付けると自動で着手される |
-| `aidd:size-S` / `-M` / `-L` | 規模の指定。1つだけ併用する (大小文字は正規化)。model の triage より優先され、S の場合は設計フェーズを省略する。競合する size ラベルは fail closed になる |
+| `aidd:size-S` / `-M` / `-L` | 規模の指定。1つだけ併用する (大小文字は正規化)。model の triage より優先され、S の場合は triage が設計を要すると判定しても設計フェーズを省略する (その場合は PR 本文に固定の1文を追記する)。ラベルがない場合は triage の `needs_design` で設計の要否を決める。競合する size ラベルは fail closed になる |
 | `aidd:needs-info` | エージェントが質問した。リポジトリメンバーがコメントで回答すると自動で再開する |
 | `aidd:blocked` | 詰まった。報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、対処後に `aidd:run` を付け直す |
 

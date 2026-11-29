@@ -4,7 +4,7 @@ import type {
   ArtifactFailureDiagnostics,
   ExecutionMetadata,
 } from "@aidd-autopilot/contracts";
-import { containsToolMarkup } from "./phase-schemas.js";
+import { containsToolMarkup, isFindingId } from "./phase-schemas.js";
 
 /**
  * Shape-only description of a rejected artifact. Nothing here copies model output text: the
@@ -59,6 +59,9 @@ export function diagnoseTriageArtifact(value: unknown): FieldFailure[] {
       : []),
     ...toolMarkupFailures(value, "questions", "questions"),
     ...requireOneOf(value, "size", "size", ["S", "M", "L"]),
+    ...requireBoolean(value, "needs_design", "needs_design"),
+    ...requireString(value, "design_reason", "design_reason"),
+    ...toolMarkupFailures(value, "design_reason", "design_reason"),
     ...requireString(value, "summary", "summary"),
   ];
 }
@@ -123,16 +126,18 @@ function dispositionFailures(value: unknown): FieldFailure[] {
   const status = value.status;
   const failures = [
     ...requireString(value, "finding_id", "findings[].finding_id"),
+    ...(typeof value.finding_id === "string" && value.finding_id.length > 0 && !isFindingId(value.finding_id)
+      ? [fail("findings[].finding_id", "invalid_format")]
+      : []),
     ...requireOneOf(value, "status", "findings[].status", ["fixed", "deferred", "rejected"]),
   ];
   if (value.evidence !== undefined && !isNonEmptyStringArray(value.evidence)) failures.push(fail("findings[].evidence", "invalid_evidence"));
   failures.push(...optionalString(value, "rationale", "findings[].rationale"));
-  if (value.tracking_url !== undefined && (typeof value.tracking_url !== "string" || !isHttpUrl(value.tracking_url))) {
-    failures.push(fail("findings[].tracking_url", "invalid_url"));
+  if (status === "deferred" && typeof value.rationale === "string" && containsToolMarkup(value.rationale)) {
+    failures.push(fail("findings[].rationale", "tool_markup"));
   }
   if (status === "fixed" && value.evidence === undefined) failures.push(fail("findings[].evidence", "missing"));
   if (status !== "fixed" && value.rationale === undefined) failures.push(fail("findings[].rationale", "missing"));
-  if (status === "deferred" && value.tracking_url === undefined) failures.push(fail("findings[].tracking_url", "missing"));
   return failures;
 }
 
@@ -235,13 +240,4 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
 
 function hasNonWhitespaceText(value: string): boolean {
   return value.trim().length > 0;
-}
-
-function isHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:";
-  } catch {
-    return false;
-  }
 }

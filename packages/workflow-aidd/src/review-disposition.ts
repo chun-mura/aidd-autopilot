@@ -1,3 +1,5 @@
+import { isFindingId } from "./phase-schemas.js";
+
 export type ReviewDispositionStatus = "fixed" | "deferred" | "rejected";
 
 export interface ReviewDisposition {
@@ -5,19 +7,15 @@ export interface ReviewDisposition {
   status: ReviewDispositionStatus;
   evidence?: string[];
   rationale?: string;
-  tracking_url?: string;
 }
 
 export function validateDisposition(value: unknown): value is ReviewDisposition {
-  if (!isRecord(value) || typeof value.finding_id !== "string" || value.finding_id.length === 0) return false;
+  if (!isRecord(value) || typeof value.finding_id !== "string" || !isFindingId(value.finding_id)) return false;
   if (value.status !== "fixed" && value.status !== "deferred" && value.status !== "rejected") return false;
   if (value.evidence !== undefined && !isNonEmptyStringArray(value.evidence)) return false;
   if (value.rationale !== undefined && (typeof value.rationale !== "string" || value.rationale.length === 0)) return false;
-  if (value.tracking_url !== undefined && (typeof value.tracking_url !== "string" || !isHttpUrl(value.tracking_url))) return false;
 
   if (value.status === "fixed") return isNonEmptyStringArray(value.evidence);
-  if (value.status === "deferred") return typeof value.rationale === "string" && value.rationale.length > 0
-    && typeof value.tracking_url === "string" && isHttpUrl(value.tracking_url);
   return typeof value.rationale === "string" && value.rationale.length > 0;
 }
 
@@ -39,13 +37,4 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string" && item.length > 0);
-}
-
-function isHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:";
-  } catch {
-    return false;
-  }
 }

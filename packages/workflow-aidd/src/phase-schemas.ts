@@ -18,6 +18,16 @@ export function containsToolMarkup(text: string): boolean {
   return new RegExp(toolMarkupPattern).test(text);
 }
 
+/**
+ * Finding ids are copied into the PR body (the "## 保留した指摘" list), so they are limited to a short
+ * token. Used by the schema pattern, the guard in review-disposition.ts, and the diagnostics.
+ */
+export const findingIdPattern = "^[A-Za-z0-9_.-]{1,64}$";
+
+export function isFindingId(value: string): boolean {
+  return new RegExp(findingIdPattern).test(value);
+}
+
 const stringArray = { type: "array", items: { type: "string" } };
 const nonEmptyString = { type: "string", minLength: 1 };
 const publishedText = { ...nonEmptyString, not: { pattern: toolMarkupPattern } };
@@ -27,11 +37,13 @@ const containsNonWhitespaceText = { type: "array", contains: { type: "string", p
 
 const triageSchema: JsonSchema = {
   type: "object",
-  required: ["ambiguous", "questions", "size", "summary"],
+  required: ["ambiguous", "questions", "size", "needs_design", "design_reason", "summary"],
   properties: {
     ambiguous: { type: "boolean" },
     questions: publishedTextArray,
     size: { enum: ["S", "M", "L"] },
+    needs_design: { type: "boolean" },
+    design_reason: publishedText,
     summary: nonEmptyString,
   },
   if: { properties: { ambiguous: { const: true } }, required: ["ambiguous"] },
@@ -78,16 +90,14 @@ const reviewDispositionSchema: JsonSchema = {
   type: "object",
   required: ["finding_id", "status"],
   properties: {
-    finding_id: nonEmptyString,
+    finding_id: { type: "string", pattern: findingIdPattern },
     status: { enum: ["fixed", "deferred", "rejected"] },
     evidence: { type: "array", minItems: 1, items: nonEmptyString },
     rationale: nonEmptyString,
-    // Only the http(s) prefix is expressible here; isHttpUrl in review-disposition.ts still parses it.
-    tracking_url: { type: "string", pattern: "^https?://\\S+$" },
   },
   allOf: [
     { if: { properties: { status: { const: "fixed" } }, required: ["status"] }, then: { required: ["evidence"] } },
-    { if: { properties: { status: { const: "deferred" } }, required: ["status"] }, then: { required: ["rationale", "tracking_url"] } },
+    { if: { properties: { status: { const: "deferred" } }, required: ["status"] }, then: { required: ["rationale"], properties: { rationale: publishedText } } },
     { if: { properties: { status: { const: "rejected" } }, required: ["status"] }, then: { required: ["rationale"] } },
   ],
 };

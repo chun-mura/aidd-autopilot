@@ -11,7 +11,8 @@ import { describe, expect, it } from "vitest";
 const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
 const workflowRoot = join(repositoryRoot, "packages/workflow-aidd");
 const vendorRoot = join(repositoryRoot, "image/vendor");
-const REFERENCE = /(?<![A-Za-z0-9_-])(aidd|superpowers):([a-z][a-z0-9-]*)/g;
+// aidd:size-S / -M / -L are GitHub size labels, not plugin assets, so they are not references.
+const REFERENCE = /(?<![A-Za-z0-9_-])(aidd|superpowers):(?!size-[SML]\b)([a-z][a-z0-9-]*)/g;
 const SCANNED = [".md", ".ts"];
 
 function filesUnder(directory: string): string[] {
