@@ -46,6 +46,17 @@ describe("resolveRepositoryConfig", () => {
       .toEqual({ ok: false, errors: ["too large"], blob_sha: null });
   });
 
+  it("caps the number of errors and reports how many were dropped", () => {
+    const extras = Object.fromEntries(Array.from({ length: 5000 }, (_, index) => [`extra_${index}`, true]));
+    const resolution = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, ...extras }) });
+
+    expect(resolution.ok).toBe(false);
+    if (resolution.ok) return;
+    expect(resolution.errors).toHaveLength(11);
+    expect(resolution.errors[10]).toBe("… and 4990 more errors");
+    expect(resolution.errors.join("\n").length).toBeLessThan(3000);
+  });
+
   it("truncates repository-supplied error text to 200 characters", () => {
     const longKey = "k".repeat(1000);
     const unknownKey = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, [longKey]: true }) });

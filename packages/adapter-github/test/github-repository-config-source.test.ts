@@ -6,6 +6,7 @@ class ContentsTransport implements GitHubTransport {
   defaultBranch: unknown = "trunk";
   contents: unknown = undefined;
   contentsError: unknown = undefined;
+  listing: unknown = [{ name: "autopilot.json", type: "file", sha: "blob-1" }];
 
   async request<T>(request: GitHubRequest): Promise<T> {
     this.requests.push(request);
@@ -14,6 +15,7 @@ class ContentsTransport implements GitHubTransport {
       if (this.contentsError !== undefined) throw this.contentsError;
       return this.contents as T;
     }
+    if (request.path === "/repos/{owner}/{repo}/contents/.aidd") return this.listing as T;
     throw new Error(`unexpected request ${request.path}`);
   }
 }
@@ -43,6 +45,40 @@ describe("GitHubRepositoryConfigSource", () => {
       path: "/repos/{owner}/{repo}/contents/.aidd/autopilot.json",
       parameters: { owner: "acme", repo: "widgets" },
     });
+  });
+
+  it("rejects a symlink that the contents endpoint resolved to its target", async () => {
+    const http = new ContentsTransport();
+    http.contents = fileContents("{\"schema_version\":1}");
+    http.listing = [{ name: "autopilot.json", type: "symlink", sha: "link-1" }];
+
+    await expect(new GitHubRepositoryConfigSource({ transport: http }).read("acme/widgets")).resolves.toEqual({
+      default_branch: "trunk",
+      file: { kind: "invalid", blob_sha: "link-1", reason: ".aidd/autopilot.json is a symlink, not a regular file" },
+    });
+    const listingRequest = http.requests.find((request) => request.path === "/repos/{owner}/{repo}/contents/.aidd");
+    expect(listingRequest).toEqual({ method: "GET", path: "/repos/{owner}/{repo}/contents/.aidd", parameters: { owner: "acme", repo: "widgets" } });
+    expect(listingRequest?.parameters).not.toHaveProperty("ref");
+  });
+
+  it("treats a file response for a different path as a symlink", async () => {
+    const http = new ContentsTransport();
+    http.contents = fileContents("{}", { path: "elsewhere/target.json" });
+
+    await expect(new GitHubRepositoryConfigSource({ transport: http }).read("acme/widgets")).resolves.toMatchObject({
+      file: { kind: "invalid", reason: ".aidd/autopilot.json is a symlink, not a regular file" },
+    });
+  });
+
+  it("fails when the directory listing lacks the entry or is malformed", async () => {
+    const http = new ContentsTransport();
+    http.contents = fileContents("{}");
+    const source = new GitHubRepositoryConfigSource({ transport: http });
+
+    http.listing = [{ name: "other.json", type: "file", sha: "x" }];
+    await expect(source.read("acme/widgets")).rejects.toThrow("GitHub returned");
+    http.listing = { not: "an array" };
+    await expect(source.read("acme/widgets")).rejects.toThrow("GitHub returned");
   });
 
   it("treats 404 as an absent file", async () => {

@@ -53,7 +53,15 @@ export function resolveRepositoryConfig(input: {
   snapshot: RepositoryConfigSnapshot;
 }): RepositoryConfigResolution {
   const resolution = resolveUnbounded(input);
-  return resolution.ok ? resolution : { ...resolution, errors: resolution.errors.map(truncateError) };
+  return resolution.ok ? resolution : { ...resolution, errors: boundErrors(resolution.errors) };
+}
+
+/** Ajv reports one error per unknown key, so the count is bounded as well as each message. */
+const MAX_ERROR_COUNT = 10;
+
+function boundErrors(errors: string[]): string[] {
+  const kept = errors.slice(0, MAX_ERROR_COUNT).map(truncateError);
+  return errors.length > MAX_ERROR_COUNT ? [...kept, `… and ${errors.length - MAX_ERROR_COUNT} more errors`] : kept;
 }
 
 /** Errors quote repository-supplied text, and they end up in an Issue comment with a size limit. */
