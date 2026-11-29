@@ -186,6 +186,23 @@ describe("Controller", () => {
     expect(ports.issue.pullRequests[0]?.base).toBe("develop");
   });
 
+  it("pins the repository's resolved setup into the request, and leaves it out when none is declared", async () => {
+    const setup = { commands: ["pip install -r requirements.txt"], allow_install_scripts: false, timeout_seconds: 900 };
+    const declared = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      repositoryConfig: (_repository: string) => ({ ...resolvedConfig(), setup }),
+    };
+    await new Controller(declared).tick();
+    expect(declared.artifacts.requests[0]?.setup).toEqual(setup);
+
+    const undeclared = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      repositoryConfig: (_repository: string) => resolvedConfig(),
+    };
+    await new Controller(undeclared).tick();
+    expect(undeclared.artifacts.requests[0]).not.toHaveProperty("setup");
+  });
+
   it("blocks an Issue whose repository config is invalid without launching a runner", async () => {
     const ports = {
       ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),

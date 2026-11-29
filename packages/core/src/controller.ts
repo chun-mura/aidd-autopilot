@@ -208,6 +208,7 @@ export class Controller {
       workflow: this.dependencies.workflow,
       limits,
       workspace: repositoryConfig === undefined ? workspace : { ...workspace, base_branch: repositoryConfig.base_branch },
+      ...(repositoryConfig?.setup === undefined ? {} : { setup: repositoryConfig.setup }),
     };
     const requestPath = await this.dependencies.artifacts.writeRequest(request);
     const starting: RunRecord = {

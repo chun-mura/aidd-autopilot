@@ -107,3 +107,37 @@ describe("RepositoryConfigTable", () => {
     expect(table.get("o/a")).toEqual(loaded.get("o/a"));
   });
 });
+
+describe("resolveRepositoryConfig setup", () => {
+  it("leaves setup out of the resolution when the file declares none", () => {
+    const resolution = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1 }) });
+    expect(resolution).toEqual({ ok: true, base_branch: "trunk", limits: hostLimits, blob_sha: "blob-1" });
+    expect(resolution).not.toHaveProperty("setup");
+  });
+
+  it("pins the declared commands with the safe defaults filled in", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { commands: ["pip install -r requirements.txt"] } }) }))
+      .toEqual({
+        ok: true,
+        base_branch: "trunk",
+        limits: hostLimits,
+        blob_sha: "blob-1",
+        setup: { commands: ["pip install -r requirements.txt"], allow_install_scripts: false, timeout_seconds: 900 },
+      });
+  });
+
+  it("keeps the declared install-script choice and a shorter timeout", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { allow_install_scripts: true, timeout_seconds: 120 } }) }))
+      .toMatchObject({ ok: true, setup: { commands: [], allow_install_scripts: true, timeout_seconds: 120 } });
+  });
+
+  it("refuses a timeout above the host deps timeout and names the key, without clamping", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { timeout_seconds: 901 } }) }))
+      .toEqual({ ok: false, errors: ["/setup/timeout_seconds 901 exceeds the host limit 900"], blob_sha: "blob-1" });
+  });
+
+  it("accepts a timeout equal to the host deps timeout", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, setup: { timeout_seconds: 900 } }) }))
+      .toMatchObject({ ok: true, setup: { timeout_seconds: 900 } });
+  });
+});

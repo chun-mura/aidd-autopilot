@@ -2,9 +2,10 @@
 # updating this digest; keep the date so the previous pin is traceable.
 FROM node:22-bookworm@sha256:a25c9934ff6382cd4f08b6bc26c82bf4ea69b1e6f8dabfb2ead457374127c365
 
-# Base tooling: git, gh, jq, ripgrep, python3 (aidd hooks use python3).
+# Base tooling: git, gh, jq, ripgrep, python3 (aidd hooks use python3). python3-pip and python3-venv
+# let a repository's setup install Python dependencies into a venv (PEP 668 blocks a system-wide pip).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git jq ripgrep python3 ca-certificates curl \
+      git jq ripgrep python3 python3-pip python3-venv ca-certificates curl \
  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
@@ -13,6 +14,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g @anthropic-ai/claude-code@2.1.216
+
+# Go toolchain for repositories whose setup runs go commands. The version and the per-architecture
+# sha256 come from the go.dev release metadata (https://go.dev/dl/?mode=json); bump them together.
+# GOTOOLCHAIN=local stops go from fetching another toolchain at run time, so the pin is the one used.
+ARG GO_VERSION=1.27.4
+RUN arch="$(dpkg --print-architecture)" \
+ && case "$arch" in \
+      amd64) go_sha256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 ;; \
+      arm64) go_sha256=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92 ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${arch}.tar.gz" -o /tmp/go.tar.gz \
+ && echo "${go_sha256}  /tmp/go.tar.gz" | sha256sum -c - \
+ && tar -C /usr/local -xzf /tmp/go.tar.gz \
+ && rm /tmp/go.tar.gz \
+ && ln -s /usr/local/go/bin/go /usr/local/bin/go \
+ && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+ENV GOTOOLCHAIN=local
 
 # Fixed identities. The coordinator (uid 10000) runs the publish stage and holds no model or
 # GitHub credential at rest. The workflow (uid 10001) is the only identity that runs the model

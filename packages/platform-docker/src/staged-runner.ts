@@ -85,10 +85,24 @@ const SEED_SCRIPT = [
   "git remote add origin \"$3\"",
 ].join("\n");
 
-const DEPS_SCRIPT = [
+/**
+ * The deps stage's default command. Without a declared setup it is the npm default that predates setup,
+ * and the flag stays spelled out so that run is unchanged. With a setup that declares no commands, the
+ * same default runs and install scripts follow `allow_install_scripts`.
+ */
+function npmDefaultScript(ignoreScripts: boolean): string {
+  return [
+    "set -eu",
+    `cd ${CONTAINER_REPO}`,
+    `if [ -f package-lock.json ]; then exec npm ci ${ignoreScripts ? "--ignore-scripts " : ""}--no-audit --no-fund; fi`,
+  ].join("\n");
+}
+
+/** Runs each declared command in its own shell, in the repository. The first failure stops the stage. */
+const SETUP_COMMANDS_SCRIPT = [
   "set -eu",
   `cd ${CONTAINER_REPO}`,
-  "if [ -f package-lock.json ]; then exec npm ci --ignore-scripts --no-audit --no-fund; fi",
+  'for cmd in "$@"; do sh -c "$cmd"; done',
 ].join("\n");
 
 const DEFAULT_STAGE_TIMEOUT_MS = { seed: 300_000, deps: 900_000, publish: 300_000 } as const;
@@ -187,6 +201,8 @@ interface RunContext {
   startedAt: string;
   /** Set only when the agent container is about to start, so the model may have been called. */
   agentStarted: boolean;
+  /** The repository's declared deps setup, already within the host limits. Absent when none is declared. */
+  setup: RunRequest["setup"];
 }
 
 interface StageSpec {
@@ -286,6 +302,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       stages: {},
       startedAt: this.now().toISOString(),
       agentStarted: false,
+      setup: request.setup,
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -435,17 +452,28 @@ export class StagedDockerRunner implements RunnerLauncher {
   }
 
   private depsSpec(context: RunContext, proxyUrl: string): StageSpec {
+    const setup = context.setup;
+    const commands = setup?.commands ?? [];
+    // Install scripts stay off unless the repository opts in. The variable covers every npm call a
+    // declared command makes, not only the default `npm ci`.
+    const npmEnvironment = setup !== undefined && !setup.allow_install_scripts ? { npm_config_ignore_scripts: "true" } : {};
+    const scriptArguments = commands.length > 0
+      ? ["-c", SETUP_COMMANDS_SCRIPT, "sh", ...commands]
+      : ["-c", npmDefaultScript(setup === undefined || !setup.allow_install_scripts)];
+    // The request's timeout is within the host limit already; the host value stays a ceiling here too.
+    const hostTimeoutMs = this.options.stageTimeoutsMs?.deps ?? DEFAULT_STAGE_TIMEOUT_MS.deps;
+    const timeoutMs = setup === undefined ? hostTimeoutMs : Math.min(hostTimeoutMs, setup.timeout_seconds * 1000);
     return {
       stage: "deps",
       network: context.names.network,
       user: `${WORKFLOW_UID}:${WORKFLOW_UID}`,
       entrypoint: "/bin/sh",
-      arguments: ["-c", DEPS_SCRIPT],
-      environment: { ...proxyEnvironment(proxyUrl), PATH: CONTAINER_PATH, HOME: CONTAINER_WORKFLOW_HOME },
+      arguments: scriptArguments,
+      environment: { ...proxyEnvironment(proxyUrl), ...npmEnvironment, PATH: CONTAINER_PATH, HOME: CONTAINER_WORKFLOW_HOME },
       mounts: [],
       volumesFrom: [context.names.workspaceHolder],
       tmpfs: [tmpMount(this.options.limits.tmpSize), workflowHomeMount(this.options.limits.tmpSize)],
-      timeoutMs: this.options.stageTimeoutsMs?.deps ?? DEFAULT_STAGE_TIMEOUT_MS.deps,
+      timeoutMs,
     };
   }
 
