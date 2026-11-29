@@ -213,6 +213,27 @@ scripts/build-image.sh                                # LOCK.json と vendor の
   ホストには、空いている pool を十分に残すこと。Docker の `default-address-pools` を広げるか、
   他の project の network を整理して、同時に使う network 数の余裕を確保する。
 
+## CI
+
+`.github/workflows/ci.yml` は `pull_request` と `main` への `push` で動く (`workflow_dispatch` で手動実行も可)。
+ubuntu-latest、Node 22、`permissions: contents: read`。secret は使わず、`pull_request_target` も使わない。
+action は commit SHA で固定し、末尾のコメントに版を書いている。checkout は `persist-credentials: false`。
+
+- CI が確かめること: `npm run typecheck`、`npm test`、`npm run test:e2e`、
+  `shellcheck scripts/*.sh scripts/lib/*.sh`、`scripts/check-vendor.sh` (fresh checkout の vendor の検査)。
+  `check-vendor.sh` は `build-image.sh` と同じ実装で、vendor のファイルの削除・追加・変更はすべて失敗になる
+  (`tests/e2e/check-vendor.test.ts`)
+- CI が確かめないこと:
+  - 実 Docker の境界試験 (`npm run test:docker`)。前提は arm64 macOS + OrbStack (ADR 0002) で、
+    手元で実行し、結果を `docs/verification/` に記録する。stage container、egress、認証情報の扱いを変える変更では必須
+  - 実モデルを呼ぶ経路。CI は model API を呼ばず、認証情報も持たない
+  - image のビルドと、ビルドした image の検査 (`build-image.sh`、`controller verify-images`)
+- 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
+- main で必須にする設定は owner が行う (このリポジトリは repository settings を変更しない)。
+  GitHub の Settings → Rules → Rulesets で branch ruleset を作り、対象を `main`、
+  "Require status checks to pass" に job の `checks` を追加する。`checks` は一度 CI が走った後でないと候補に出ない
+- private repository の runner 時間は、アカウントの無料枠から消費される
+
 ## 設定項目 (config.json)
 
 | キー | デフォルト | 説明 |
