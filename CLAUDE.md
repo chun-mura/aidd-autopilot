@@ -33,7 +33,7 @@ npm run test:e2e
 npm run test:docker          # real Docker; sets AIDD_DOCKER_TESTS=1; needs images built first; not run in CI
 scripts/build-image.sh
 scripts/check-vendor.sh      # vendor check against LOCK.json on the working tree; also run by build-image.sh and CI
-scripts/check-home-paths.sh  # no /Users/<name>/, /home/<name>/ or -Users-<name>- in tracked files; also run by CI
+scripts/check-home-paths.sh  # no /Users/<name>, /home/<name> or -Users-<name>- in tracked files (index); also run by CI
 scripts/update-vendor.sh <name> <commit>   # raise a vendored plugin pin (aidd, superpowers); README "プラグインの pin を上げる"
 npm --prefix apps/controller run build
 bin/aidd-autopilot controller tick
