@@ -132,7 +132,8 @@ runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339
 - Claude のレート上限だけは、セッション内で自動再試行する (1回・既定60秒待機)。
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
 - 各 Claude 呼び出しには残予算を `--max-budget-usd` として渡す。残予算が0なら呼び出さない。
-  呼び出しは明示的な allowed/disallowed tools と `acceptEdits` permission mode で行う
+  呼び出しは `acceptEdits` permission mode で行い、使えるツールを `--tools` で
+  Read・Write・Edit・Glob・Grep・Bash・Skill・Agent に限る (`--allowedTools` は許可の確認を省くだけで、ツールを絞らない)
 
 ### コマンド
 
