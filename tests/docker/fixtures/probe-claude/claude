@@ -22,5 +22,5 @@ export GIT_COMMITTER_EMAIL="probe-claude@example.invalid"
 git add probe.txt
 git -c core.hooksPath=/dev/null commit --allow-empty -q -m "probe claude phase"
 cat <<'EOF'
-{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"summary\":\"probe\",\"status\":\"pass\",\"details\":\"probe verification\",\"checks\":[\"probe\"],\"findings\":[],\"pr\":{\"title\":\"Probe pull request\",\"body\":\"Probe body\"}}"}
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"needs_design\":false,\"design_reason\":\"probe\",\"summary\":\"probe\",\"status\":\"pass\",\"details\":\"probe verification\",\"checks\":[\"probe\"],\"findings\":[],\"pr\":{\"title\":\"Probe pull request\",\"body\":\"Probe body\"}}"}
 EOF
