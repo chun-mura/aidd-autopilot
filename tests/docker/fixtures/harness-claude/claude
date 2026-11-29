@@ -1,0 +1,19 @@
+#!/bin/sh
+# Test double for the claude CLI in the harness verification run. Every phase makes one commit. The
+# fix phase (its prompt carries the UNTRUSTED_VERIFICATION_OUTPUT block) writes "fixed" to state.txt
+# and records whether the failing command's output reached it. It never contacts a model.
+set -eu
+prompt=$(cat)
+export GIT_AUTHOR_NAME="harness-claude"
+export GIT_AUTHOR_EMAIL="harness-claude@example.invalid"
+export GIT_COMMITTER_NAME="harness-claude"
+export GIT_COMMITTER_EMAIL="harness-claude@example.invalid"
+if printf '%s\n' "$prompt" | grep -qx '<UNTRUSTED_VERIFICATION_OUTPUT>'; then
+  echo fixed > state.txt
+  printf '%s\n' "$prompt" | grep -c 'HARNESS_MARKER_FAIL' > fix-saw-output.txt
+  git add state.txt fix-saw-output.txt
+fi
+git -c core.hooksPath=/dev/null commit --allow-empty -q -m "harness claude phase"
+cat <<'EOF'
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"needs_design\":false,\"design_reason\":\"fixture\",\"summary\":\"harness\",\"status\":\"pass\",\"details\":\"model verification\",\"checks\":[\"model\"],\"findings\":[],\"pr\":{\"title\":\"Harness pull request\",\"body\":\"Harness body\"}}"}
+EOF
