@@ -4,6 +4,7 @@ import type {
   ArtifactFailureDiagnostics,
   ExecutionMetadata,
 } from "@aidd-autopilot/contracts";
+import { containsToolMarkup } from "./phase-schemas.js";
 
 /**
  * Shape-only description of a rejected artifact. Nothing here copies model output text: the
@@ -56,6 +57,7 @@ export function diagnoseTriageArtifact(value: unknown): FieldFailure[] {
     ...(value.ambiguous === true && isStringArray(value.questions) && !value.questions.some(hasNonWhitespaceText)
       ? [fail("questions", "no_actionable_text")]
       : []),
+    ...toolMarkupFailures(value, "questions", "questions"),
     ...requireOneOf(value, "size", "size", ["S", "M", "L"]),
     ...requireString(value, "summary", "summary"),
   ];
@@ -90,6 +92,8 @@ export function diagnoseVerificationArtifact(value: unknown): FieldFailure[] {
     ...(value.status === "pass" && isStringArray(value.checks) && !value.checks.some(hasNonWhitespaceText)
       ? [fail("checks", "no_actionable_text")]
       : []),
+    ...toolMarkupFailures(value, "details", "details"),
+    ...toolMarkupFailures(value, "checks", "checks"),
   ];
 }
 
@@ -108,6 +112,7 @@ export function diagnoseReviewArtifact(value: unknown): FieldFailure[] {
     failures.push(fail("pr", value.pr === undefined ? "missing" : "not_object"));
   } else {
     failures.push(...requireString(value.pr, "title", "pr.title"), ...requireString(value.pr, "body", "pr.body"));
+    failures.push(...toolMarkupFailures(value.pr, "title", "pr.title"), ...toolMarkupFailures(value.pr, "body", "pr.body"));
   }
   return failures;
 }
@@ -187,6 +192,14 @@ function requireString(source: JsonObject, key: string, field: ArtifactDiagnosti
 
 function optionalString(source: JsonObject, key: string, field: ArtifactDiagnosticField): FieldFailure[] {
   return source[key] === undefined ? [] : requireString(source, key, field);
+}
+
+/** Mirrors containsToolMarkup in the guards. Names the field only, never the text. */
+function toolMarkupFailures(source: JsonObject, key: string, field: ArtifactDiagnosticField): FieldFailure[] {
+  const value = source[key];
+  const carriesMarkup = typeof value === "string" ? containsToolMarkup(value)
+    : isStringArray(value) && value.some(containsToolMarkup);
+  return carriesMarkup ? [fail(field, "tool_markup")] : [];
 }
 
 function requireBoolean(source: JsonObject, key: string, field: ArtifactDiagnosticField): FieldFailure[] {
