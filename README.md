@@ -314,6 +314,7 @@ config.json の値で動く。
 | limits.max_usd | | タスクの予算 (USD)。config.json の `max_usd_per_task` 以下 |
 | limits.max_wall_clock_seconds | | タスクの実行時間上限。config.json の `max_wall_clock_seconds` 以下 |
 | limits.max_attempts | | runner の総試行回数。config.json の `max_attempts` 以下 |
+| limits.max_usd_by_size | | 規模ごとのタスク予算 (USD)。`{"S": 2, "M": 4, "L": 6}` のように一部だけでもよい。各値は実効の `max_usd` (`limits.max_usd`、省略時は config.json の `max_usd_per_task`) 以下。triage の後に規模 (`aidd:size-*` ラベル、無ければ triage の判定) が決まった時点で、残予算を「今の残予算」と「その規模の予算 − それまでの消費額」の小さい方にする。この時点で規模の予算を使い切っていれば `budget_exceeded` で blocked。retry でもタスク全体の消費額を差し引いて効く |
 | setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
@@ -334,11 +335,13 @@ config.json の値で動く。
   書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
   pip の sdist の build は止まらない
 - `setup` を書かないリポジトリは、今と同じく lockfile があれば `npm ci --ignore-scripts` を実行する
-- 未知のキー、config.json の値を超える limits、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
+- 未知のキー、config.json の値を超える limits、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
   64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
   default branch で直してから `aidd:run` を付け直す
 - 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` は run request
   (RunRecord の `request`) に残る。retry は読み直さない
+- 解決した `max_usd_by_size` は run request の `limits.max_usd_by_size` と RunRecord の `task_limits` に固定される。
+  request の契約が増えたので、これを使う controller に更新するときも runner image を作り直す
 - この機能から run request に `workspace.base_branch` が加わった。runner も request を検証するため、
   **controller を更新するときは `scripts/build-image.sh` で runner image を作り直し、config.json の digest も更新する**
   `setup` を足したあとも同じ。

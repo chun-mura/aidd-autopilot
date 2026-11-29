@@ -165,6 +165,9 @@ export class Controller {
         ...taskLimits,
         max_usd: remainingUsd,
         max_wall_clock_seconds: remainingSeconds,
+        ...(taskLimits.max_usd_by_size === undefined
+          ? {}
+          : { max_usd_by_size: remainingBySize(taskLimits.max_usd_by_size, consumedUsd) }),
       },
       workspace: {
         ...this.dependencies.workspace(record.request.task, executionId),
@@ -565,6 +568,17 @@ export class Controller {
 function retryExhaustedMessage(record: RunRecord): string {
   const cause = record.result?.artifacts.message;
   return cause === undefined || cause.length === 0 ? "Runner retry limit exhausted" : `Runner retry limit exhausted: ${cause}`;
+}
+
+/**
+ * A size budget covers the whole task, like max_usd. A retry gets each one less what earlier executions
+ * consumed, so the workflow's "size budget minus what this execution spent" counts the task's total spend.
+ */
+function remainingBySize(
+  bySize: NonNullable<RunRequest["limits"]["max_usd_by_size"]>,
+  consumedUsd: number,
+): NonNullable<RunRequest["limits"]["max_usd_by_size"]> {
+  return Object.fromEntries(Object.entries(bySize).map(([size, cap]) => [size, Math.max(0, cap - consumedUsd)]));
 }
 
 function requiredArtifact(result: RunResult, name: string): string {

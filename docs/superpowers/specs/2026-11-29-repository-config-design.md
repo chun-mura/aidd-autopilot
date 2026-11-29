@@ -25,6 +25,7 @@
 ## 範囲外
 
 - 規模 (`aidd:size-*`) ごとの予算。規模は run の中の triage で決まるため、着手の時点では使えない。要るなら別 Issue にする。
+  (後に #52 で `limits.max_usd_by_size` として追加した。着手時ではなく、triage で規模が決まった後に workflow が適用する。)
 - verify・リスク方針の項目 (#18・#24)。setup (#17) は依存の準備の設計 (`setup` セクション) で後から足した。
 - ruleset の検査が全リポジトリまとめて dispatch を止める今の挙動の変更。
 - workflow・prompt の差し替え。

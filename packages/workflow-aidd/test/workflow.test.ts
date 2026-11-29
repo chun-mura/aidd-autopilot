@@ -344,6 +344,73 @@ describe("aiddWorkflow", () => {
   });
 });
 
+describe("budget by size", () => {
+  const triageOf = (size: "S" | "M" | "L", cost: number) =>
+    json({ ambiguous: false, questions: [], size, needs_design: false, design_reason: "変更の理由", summary: "変更する" }, cost);
+  const limits = (max_usd: number, max_usd_by_size?: Record<string, number>) => ({
+    max_usd, max_wall_clock_seconds: 60, max_attempts: 1, ...(max_usd_by_size === undefined ? {} : { max_usd_by_size }),
+  });
+
+  it("caps the rest of the run at the triage size's budget minus what triage spent", async () => {
+    const executor = new ScriptedExecutor({
+      triage: triageOf("S", 0.5),
+      implement: json({ summary: "実装しました" }, 1),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({ findings: [], pr: { title: "T", body: "B" } }),
+    });
+
+    const result = await aiddWorkflow({ ...request(executor), limits: limits(10, { S: 2, M: 4 }) }, async () => undefined);
+
+    expect(result.status).toBe("succeeded");
+    expect(executor.budgetCaps).toEqual([10, 1.5, 0.5, 0.5]);
+    expect(JSON.parse(result.artifacts.budget_cap ?? "")).toEqual({ size: "S", max_usd: 2 });
+  });
+
+  it("uses the size label instead of triage's size", async () => {
+    const executor = new ScriptedExecutor({
+      triage: triageOf("M", 0.5),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({ findings: [], pr: { title: "T", body: "B" } }),
+    });
+    const labelled = { ...request(executor), task: { ...request(executor).task, size: "S" as const }, limits: limits(10, { S: 2, M: 4 }) };
+
+    const result = await aiddWorkflow(labelled, async () => undefined);
+
+    expect(executor.budgetCaps[1]).toBe(1.5);
+    expect(JSON.parse(result.artifacts.budget_cap ?? "")).toEqual({ size: "S", max_usd: 2 });
+  });
+
+  it("keeps the smaller remaining task budget when it is below the size budget", async () => {
+    const executor = successfulSExecutor();
+
+    const result = await aiddWorkflow({ ...request(executor), limits: limits(1, { S: 2 }) }, async () => undefined);
+
+    expect(executor.budgetCaps).toEqual([1, 1, 1, 1]);
+    expect(JSON.parse(result.artifacts.budget_cap ?? "")).toEqual({ size: "S", max_usd: 2 });
+  });
+
+  it("stops as budget_exceeded when triage already spent the size budget", async () => {
+    const executor = new ScriptedExecutor({ triage: triageOf("S", 0.6) });
+    const events: Array<{ type: string; details?: unknown }> = [];
+
+    const result = await aiddWorkflow({ ...request(executor), limits: limits(10, { S: 0.5 }) }, async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "budget_exceeded", total_cost: "0.6" } });
+    expect(executor.phases).toEqual(["triage"]);
+    expect(events.find((event) => event.type === "budget_exceeded")?.details).toEqual({ total_cost_usd: 0.6, max_usd: 0.5 });
+  });
+
+  it("leaves the task budget alone when the size has no budget", async () => {
+    const executor = successfulSExecutor();
+
+    const result = await aiddWorkflow({ ...request(executor), limits: limits(10, { M: 4 }) }, async () => undefined);
+
+    expect(executor.budgetCaps).toEqual([10, 10, 10, 10]);
+    expect(result.artifacts.budget_cap).toBeUndefined();
+  });
+});
+
 describe("design decision", () => {
   it("runs design for an S triage that says design is needed, when no label is set", async () => {
     const executor = new ScriptedExecutor({

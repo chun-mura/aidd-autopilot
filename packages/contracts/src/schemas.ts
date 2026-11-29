@@ -1,6 +1,15 @@
 import type { FromSchema } from "json-schema-to-ts";
 
 const nonEmptyString = { type: "string", minLength: 1 } as const;
+/** Task budget per size (USD). Applied by the workflow once the size is known (label, else triage). */
+const maxUsdBySize = {
+  type: "object", additionalProperties: false,
+  properties: {
+    S: { type: "number", minimum: 0 },
+    M: { type: "number", minimum: 0 },
+    L: { type: "number", minimum: 0 },
+  },
+} as const;
 
 /** One deps-stage command. Control characters are refused: each command is passed as one argv entry. */
 const setupCommand = { type: "string", minLength: 1, maxLength: 1000, pattern: "^[^\\u0000-\\u001f\\u007f]+$" } as const;
@@ -50,6 +59,7 @@ export const runRequestSchema = {
         max_usd: { type: "number", minimum: 0 },
         max_wall_clock_seconds: { type: "integer", minimum: 1 },
         max_attempts: { type: "integer", minimum: 1 },
+        max_usd_by_size: maxUsdBySize,
       },
     },
     workspace: {
@@ -172,6 +182,7 @@ export const repositoryConfigSchema = {
         max_usd: { type: "number", minimum: 0 },
         max_wall_clock_seconds: { type: "integer", minimum: 1 },
         max_attempts: { type: "integer", minimum: 1 },
+        max_usd_by_size: maxUsdBySize,
       },
     },
     setup: {

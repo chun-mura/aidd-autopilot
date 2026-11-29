@@ -29,6 +29,21 @@ describe("artifact contracts", () => {
     expect(validateRunRequest({ ...base, task: { ...base.task, size: "medium" } }).ok).toBe(false);
   });
 
+  it("accepts pinned per-size budgets in the request limits", () => {
+    const base = {
+      schema_version: 1,
+      run_id: "run-1",
+      task: { provider: "github", repository: "o/r", issue_number: 7 },
+      issue_context: { title: "x", body: "", comments: [] },
+      workflow: { id: "aidd", version: "1" },
+      limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 1 },
+      workspace: { branch: "aidd/issue-7", artifact_dir: "/artifacts" },
+    };
+
+    expect(validateRunRequest({ ...base, limits: { ...base.limits, max_usd_by_size: { M: 4 } } }).ok).toBe(true);
+    expect(validateRunRequest({ ...base, limits: { ...base.limits, max_usd_by_size: { XL: 4 } } }).ok).toBe(false);
+  });
+
   it("rejects an unknown result status", () => {
     expect(validateRunResult({ schema_version: 1, run_id: "run-1", status: "done" }).ok).toBe(false);
   });
@@ -158,6 +173,14 @@ describe("repository config contract", () => {
     expect(validateRepositoryConfig({ schema_version: 1, limits: { max_attempts: 0 } }).ok).toBe(false);
     expect(validateRepositoryConfig({ schema_version: 1, limits: { max_wall_clock_seconds: 1.5 } }).ok).toBe(false);
     expect(validateRepositoryConfig({ schema_version: 1, limits: { max_usd: -1 } }).ok).toBe(false);
+  });
+
+  it("accepts per-size budgets for S, M and L only", () => {
+    expect(validateRepositoryConfig({ schema_version: 1, limits: { max_usd_by_size: { S: 2, M: 4, L: 6 } } }).ok).toBe(true);
+    expect(validateRepositoryConfig({ schema_version: 1, limits: { max_usd_by_size: { M: 4 } } }).ok).toBe(true);
+    expect(validateRepositoryConfig({ schema_version: 1, limits: { max_usd_by_size: { XL: 8 } } }).ok).toBe(false);
+    expect(validateRepositoryConfig({ schema_version: 1, limits: { max_usd_by_size: { S: -1 } } }).ok).toBe(false);
+    expect(validateRepositoryConfig({ schema_version: 1, limits: { max_usd_by_size: { S: "2" } } }).ok).toBe(false);
   });
 });
 
