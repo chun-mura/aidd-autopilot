@@ -116,8 +116,21 @@ export class RunEgress {
         "exec", proxy, "bash", "-c", `exec 3<>/dev/tcp/127.0.0.1/${SQUID_PORT}`,
       ]);
       if (probe.exitCode === 0) return;
+      // A proxy that already exited (for example on a squid config error) will never listen, so
+      // report its exit code now instead of waiting out the timeout with no reason.
+      await this.assertStillRunning(proxy);
       if (Date.now() >= deadline) throw new Error("Egress proxy did not become ready");
       await this.sleep(this.readinessIntervalMs);
+    }
+  }
+
+  private async assertStillRunning(proxy: string): Promise<void> {
+    const inspected = await this.docker(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", proxy]);
+    if (inspected.exitCode !== 0) throw new Error("Egress proxy is no longer present during startup");
+    const [status, exitCode] = inspected.stdout.trim().split(" ");
+    if (status === "exited" || status === "dead") {
+      const code = /^\d+$/.test(exitCode ?? "") ? exitCode : "unknown";
+      throw new Error(`Egress proxy exited during startup (exit ${code})`);
     }
   }
 
