@@ -330,6 +330,18 @@ describe("Controller.advance", () => {
     expect(issues.calls).toEqual(["markBlocked:o/a#1"]);
   });
 
+  it("exits quietly for a run that is already finished, without counting a failure", async () => {
+    const issues = new ListingIssueSource();
+    const { controller, store, runner } = system({ issue: issues });
+    await store.save(record("r-1", "blocked", issue("o/a", 1)));
+
+    await controller.advance("r-1");
+
+    expect(runner.launched).toEqual([]);
+    expect(store.records.get("r-1")).not.toHaveProperty("transient_failures");
+    expect(issues.calls).toEqual([]);
+  });
+
   it("blocks a run left in starting by a worker that died, without launching it again", async () => {
     const issues = new ListingIssueSource();
     const { controller, store, runner } = system({ issue: issues });

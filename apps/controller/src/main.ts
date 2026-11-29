@@ -633,14 +633,15 @@ interface TickEnvironment {
 
 /**
  * One tick under the tick lock. It never waits for a run to finish: every run is advanced by its own worker.
- * Adoption comes before the gates, so a run whose worker died is picked up (and terminal cleanup proceeds)
- * even while dispatch is refused. Dispatch then fills the free slots and hands each new run to a worker.
+ * Recovery comes before the gates, so a started run whose worker died is picked up (and terminal cleanup
+ * proceeds) even while dispatch is refused. A queued run has started nothing, and launching it would start
+ * containers, so it is handed to a worker only after every gate passed, in the same phase as new dispatch.
  */
 async function gatedTick(system: ControllerSystem, config: ControllerConfig, environment: TickEnvironment): Promise<void> {
   const { runFailures } = environment;
   const beforeGates = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
-  runFailures.push(...(await adoptRuns(system.stateDirectory, beforeGates.records, environment.startWorker)).map(describeRunFailure));
+  runFailures.push(...(await adoptRuns(system.stateDirectory, beforeGates.records, environment.startWorker, "recovery")).map(describeRunFailure));
   for (const gate of localDispatchGates({ config, ...environment })) await gate.check();
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   const repositoryConfigs = await system.repositoryConfigs.load();
@@ -661,6 +662,8 @@ async function gatedTick(system: ControllerSystem, config: ControllerConfig, env
   }
   await Promise.all([...targets.values()].map(({ repository, branch }) => system.pullRequestPolicy.assertPullRequestRequired(repository, branch)));
   runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));
+  // A queued run that lost its worker before launch already holds its slot; dispatch counts it as active.
+  runFailures.push(...(await adoptRuns(system.stateDirectory, beforeDispatch.records, environment.startWorker, "launch")).map(describeRunFailure));
   const owned = await ownedRuns(system.stateDirectory, beforeDispatch.records);
   const dispatched = await system.controller.dispatch({ records: beforeDispatch.records, owned, maxConcurrentRuns: config.maxConcurrentRuns });
   runFailures.push(...(await startWorkers(dispatched, environment.startWorker)).map(describeRunFailure));
@@ -676,15 +679,26 @@ export function runNeedsWorker(record: Pick<RunRecord, "state" | "runner_cleanup
     || record.pending_notice !== undefined;
 }
 
-/** Starts a worker for every run that needs one and whose run lock is free (its worker died or never started). */
+/** A queued run with no pending notice has started nothing. Launching it is a dispatch, so it waits for the gates. */
+export function awaitsLaunch(record: Pick<RunRecord, "state" | "pending_notice">): boolean {
+  return record.state === "queued" && record.pending_notice === undefined;
+}
+
+/**
+ * Starts a worker for every run whose run lock is free (its worker died or never started). "recovery" takes
+ * the runs that already started or still need cleanup or a notice, and runs before the gates. "launch" takes
+ * the queued runs awaiting launch, and runs only after the gates passed.
+ */
 export async function adoptRuns(
   stateDirectory: string,
   records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>,
   startWorker: (runId: string) => Promise<void>,
+  phase: "recovery" | "launch",
 ): Promise<RunFailure[]> {
   const orphaned: string[] = [];
   for (const record of records) {
-    if (runNeedsWorker(record) && !await isRunLockHeld(runLockPath(stateDirectory, record.run_id))) orphaned.push(record.run_id);
+    const selected = phase === "launch" ? awaitsLaunch(record) : runNeedsWorker(record) && !awaitsLaunch(record);
+    if (selected && !await isRunLockHeld(runLockPath(stateDirectory, record.run_id))) orphaned.push(record.run_id);
   }
   return startWorkers(orphaned, startWorker);
 }

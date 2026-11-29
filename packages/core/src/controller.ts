@@ -127,6 +127,8 @@ export class Controller {
       await this.retry(runId);
       return;
     }
+    // Another worker or a stop finished this run before this worker took its lock. Nothing is left to do.
+    if (isTerminalState(record.state) && record.runner_cleanup_completed !== false && record.pending_notice === undefined) return;
     if (record.state !== "queued" || record.pending_notice !== undefined) {
       await this.reconcile(runId);
       return;

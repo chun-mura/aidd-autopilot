@@ -46,9 +46,16 @@ describe("host capacity gate", () => {
     expect(() => assertHostCapacity(config, { cpus: 64, memoryBytes: 8 * GIB })).toThrow("container_memory");
   });
 
-  it("refuses dispatch at tick but still adopts runs before the gate", async () => {
+  it("never refuses a single run, so a host that ran one run before still does", () => {
+    const config = { ...baseConfig("/data"), containerCpus: 2, containerMemory: "4g", maxConcurrentRuns: 1 };
+
+    expect(() => assertHostCapacity(config, { cpus: 1, memoryBytes: 1024 ** 3 })).not.toThrow();
+  });
+
+  it("refuses dispatch at tick, still recovers a started run before the gate, and launches no queued run", async () => {
     const f = await tickFixture({ maxConcurrentRuns: 4, issues: [issue(1)] });
     await writeRecord(f.stateDirectory, { run_id: "run-orphan", state: "running", runner_cleanup_completed: false });
+    await writeRecord(f.stateDirectory, { run_id: "run-queued", state: "queued", runner_cleanup_completed: false });
 
     const result = await f.tick({ hostResources: async () => ({ cpus: 2, memoryBytes: 1024 ** 3 }) });
 
@@ -56,6 +63,23 @@ describe("host capacity gate", () => {
     expect(result.stderr).toContain("Dispatch refused: max_concurrent_runs (4)");
     expect(f.started).toEqual(["run-orphan"]);
     expect(f.issues.mutations).toEqual([]);
+  });
+
+  it("hands a queued run whose worker never started to a worker once the gates pass", async () => {
+    const f = await tickFixture({ maxConcurrentRuns: 1, issues: [issue(2)] });
+    await writeRecord(f.stateDirectory, {
+      run_id: "run-queued",
+      state: "queued",
+      runner_cleanup_completed: false,
+      request: { task: issue(1) } as NonNullable<RunRecord["request"]>,
+    });
+
+    const result = await f.tick();
+
+    expect(result.exitCode).toBe(0);
+    // The queued run holds the only slot, so the queued Issue waits.
+    expect(f.started).toEqual(["run-queued"]);
+    expect(await issuesOfRecords(f.stateDirectory)).toEqual([1]);
   });
 });
 

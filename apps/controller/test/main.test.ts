@@ -989,18 +989,26 @@ describe("adoption", () => {
     await acquired;
 
     try {
-      const failures = await adoptRuns(stateDirectory, [
+      const records = [
         { run_id: "run-owned", state: "running" },
         { run_id: "run-orphan", state: "collecting" },
         { run_id: "run-broken", state: "starting" },
+        { run_id: "run-queued", state: "queued", runner_cleanup_completed: false },
+        { run_id: "run-queued-notice", state: "queued", pending_notice: { kind: "blocked", message: "stop" } },
         { run_id: "run-done", state: "succeeded", runner_cleanup_completed: true },
-      ], async (runId) => {
+      ] as const;
+      const failures = await adoptRuns(stateDirectory, records, async (runId) => {
         started.push(runId);
         if (runId === "run-broken") throw new Error("worker did not start");
-      });
+      }, "recovery");
 
-      expect(started).toEqual(["run-orphan", "run-broken"]);
+      // Recovery never launches a queued run: that is a dispatch and waits for the gates.
+      expect(started).toEqual(["run-orphan", "run-broken", "run-queued-notice"]);
       expect(failures.map(({ run_id, error }) => [run_id, (error as Error).message])).toEqual([["run-broken", "worker did not start"]]);
+
+      started.length = 0;
+      await adoptRuns(stateDirectory, records, async (runId) => { started.push(runId); }, "launch");
+      expect(started).toEqual(["run-queued"]);
     } finally {
       unblock?.();
       await worker;

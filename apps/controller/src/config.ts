@@ -196,8 +196,10 @@ export function assertProductionReleaseConfig(config: ControllerConfig): void {
 /**
  * Refuses dispatch when max_concurrent_runs runs, each at its container limits, would not fit in what Docker
  * has. Checked at dispatch, not at load, so status, reconcile, and stop keep working with an oversized setting.
+ * The limits cap use and reserve nothing, so a single run is never refused: hosts that ran one run before keep doing so.
  */
 export function assertHostCapacity(config: ControllerConfig, host: HostResources): void {
+  if (config.maxConcurrentRuns <= 1) return;
   const perRun = runResourceDemand({ cpus: config.containerCpus, memory: config.containerMemory });
   const cpus = perRun.cpus * config.maxConcurrentRuns;
   const memoryBytes = perRun.memoryBytes * config.maxConcurrentRuns;

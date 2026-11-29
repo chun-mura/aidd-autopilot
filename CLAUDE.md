@@ -57,9 +57,11 @@ step (see the last paragraph below). README "CI" lists the same split.
 
 ## Production release gates
 
-Production `tick` adopts existing runs (starts a worker for every run with work left whose run lock is
-free) before checking the dispatch gates. New dispatch requires that `max_concurrent_runs` times the per-run
-container limits (stage + proxy + two holders) fit in `docker info`'s CPUs and memory, a digest-pinned runner image, a digest-pinned proxy image, `egress: "allowlist"`, a
+Production `tick` recovers existing runs (starts a worker for every started run with work left whose run lock
+is free) before checking the dispatch gates. A lock-free `queued` run has started nothing; launching it counts as
+dispatch, so it gets its worker only after every gate passed. New dispatch requires, when `max_concurrent_runs` is
+above 1, that it times the per-run container limits (stage + proxy + two holders) fit in `docker info`'s CPUs and
+memory (a single run is never refused for capacity), a digest-pinned runner image, a digest-pinned proxy image, `egress: "allowlist"`, a
 non-empty absolute `data_directory`, valid repository workspace mappings, a model data policy
 (classification, approver, and approval date) for every repository, and a GitHub App
 configuration (`github_app`: App id, an owner-only private key file, and one installation id per repository
@@ -79,8 +81,10 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 - The tick lock is held only for the tick's short section: scan, adoption, gates, the dispatch decision, writing
   `queued` RunRecords, and starting workers. It never waits for a run. Each run is advanced by exactly one worker,
   which holds the run lock (a flock on `<mode>/locks/<run_id>.lock`) for its whole life; the kernel drops it when
-  the worker dies, so a free run lock on a run with work left means the next tick adopts it. A `queued` run is
-  launched by its worker; a `starting`, `running`, or `collecting` run without a worker is blocked and cleaned up.
+  the worker dies, so a free run lock on a run with work left means the next tick adopts it. A `starting`, `running`,
+  or `collecting` run without a worker is adopted before the gates and blocked and cleaned up. A `queued` run
+  without a worker is handed to one only after the gates pass, and that worker launches it. A worker that finds
+  its run already finished exits without touching it.
 - Dispatch fills at most `max_concurrent_runs` slots (a repository's `limits.max_concurrent_runs` may only narrow
   it): due `retry_wait` runs first, then answered needs-info Issues, then queued Issues oldest first. An Issue that
   has a non-terminal RunRecord is never dispatched again, whatever its labels say.

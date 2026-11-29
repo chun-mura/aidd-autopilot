@@ -178,7 +178,8 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
   リポジトリの上限で入らない Issue は飛ばし、他のリポジトリの Issue を入れる
 - 終わっていない RunRecord がある Issue は dispatch しない (ラベルの変更が失敗しても二重にならない)。tick 同士は tick lock で直列になる
 - worker が死んだ run (run lock が空いていて作業が残る run) は、次の tick が新しい worker に引き継ぐ。
-  `queued` なら launch し、`starting`・`running`・`collecting` なら今までの再起動時と同じく blocked にして片付ける
+  `starting`・`running`・`collecting` は dispatch ゲートより前に引き継ぎ、今までの再起動時と同じく blocked にして片付ける。
+  `queued` (まだ何も起動していない run) は launch すると container が起動するため、dispatch ゲートを全部通った後にだけ worker に渡す
 - Claude のレート上限だけは、セッション内で自動再試行する (1回・既定60秒待機)。
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
 - 各 Claude 呼び出しには残予算を `--max-budget-usd` として渡す。残予算が0なら呼び出さない。
@@ -353,7 +354,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_wall_clock_seconds | 7200 | タスクの実行時間上限。agent stage はこれに猶予を足した時間で host が kill する |
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
-| max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
+| max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
 
@@ -480,10 +481,11 @@ production の `controller tick` は、新規 dispatch と `retry_wait` 再試�
   - target branch や rule が無い
   - API を権限不足・通信障害などで確認できない (fail closed で dispatch を止める)
 
-同じ検査の中で、`max_concurrent_runs` × 1 run の資源上限が `docker info` の CPU 数・メモリに収まることも確かめる
+同じ検査の中で、`max_concurrent_runs` が 2 以上なら、その数 × 1 run の資源上限が `docker info` の CPU 数・メモリに収まることも確かめる
 (収まらなければ、超えた値と変えるべきキーを示して dispatch を拒否する)。
 
-既存 run の引き継ぎ (worker が死んだ run の reconciliation) と terminal runner cleanup は、この gate より前に引き続き実行する。
+起動済みの run の引き継ぎ (worker が死んだ run の reconciliation) と terminal runner cleanup は、この gate より前に引き続き実行する。
+worker の無い `queued` の run は、gate を全部通った後にだけ launch する。
 
 ## プラグインの pin を上げる
 
