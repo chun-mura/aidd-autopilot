@@ -394,6 +394,7 @@ export class Controller {
         ...record,
         result,
         consumed_usd: (record.consumed_usd ?? 0) + (resultCost ?? 0),
+        ...(result.egress_denied_count === undefined ? {} : { egress_denied_count: result.egress_denied_count }),
         runner_cleanup_completed: false,
       };
       await this.dependencies.store.save(record);

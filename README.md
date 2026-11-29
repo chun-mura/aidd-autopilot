@@ -363,8 +363,11 @@ stage の network は `--internal` で、外部への直接の経路は無い。
 - 許可は CONNECT の 443 番だけ。平文の HTTP は拒否する
 - IP を直接指定した宛先 (IPv4・IPv6・10進などの省略形を含む) は拒否する。私設網・loopback・
   link-local (metadata の 169.254.169.254 を含む)・CGNAT も拒否する
-- 拒否ログは stage 中の proxy の stdout に出る。stage の終了後は proxy を削除するため、後から `docker logs` では読めない
-  (run の中で拒否ログを残す仕組みは未実装)
+- 拒否された CONNECT は、stage の終了時に proxy を削除する前に読み出し、run の成果物 `egress-denials.json` に残す。
+  記録するのは宛先の host:port、件数、初回と最終の時刻だけ。URL のパス・クエリ・ヘッダーは残さない。
+  平文 HTTP の拒否はログに含めない (ログは CONNECT に限る)。宛先の列挙は 50 件まで、件数は全数を数える
+- 拒否の件数は `result.json` の `egress_denied_count` と RunRecord の `egress_denied_count` に出る。`controller status` の出力にも含まれる。
+  stage が例外で終わった run は結果を書かないため、この記録も残らない (例: deps の registry 拒否で run が失敗した場合)
 - ドメインの制限だけでは、許可したドメインへの持ち出しは防げない。`api.anthropic.com` には、プロンプトとして
   workspace の内容と Issue 本文が送られる。これはモデル API への外部送信として扱い、
   `repository_model_data_policies` で承認を記録する

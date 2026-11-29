@@ -91,6 +91,8 @@ export const runResultSchema = {
         sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
       },
     },
+    /** Egress proxy denials across the run's stages. Written by the runner parent, so it is absent on the agent's own result. */
+    egress_denied_count: { type: "integer", minimum: 0 },
   },
 } as const;
 

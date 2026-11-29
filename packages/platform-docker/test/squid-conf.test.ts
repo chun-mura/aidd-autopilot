@@ -130,10 +130,24 @@ describe("generate-squid-conf.sh", () => {
       "forwarded_for delete",
       "pid_filename none",
       "cache_log stdio:/dev/stderr",
-      "access_log stdio:/dev/stdout",
+      "buffered_logs off",
     ]) {
       expect(lines).toContain(line);
     }
+  });
+
+  it("logs only CONNECT requests in a fixed format with the authority, never the path, query, or headers", async () => {
+    const lines = (await generate("example.com")).stdout.split("\n");
+    const format = lineIndex(lines, "logformat aidd_connect %ts.%03tu %Ss/%03>Hs %ru");
+    const access = lineIndex(lines, "access_log stdio:/dev/stdout logformat=aidd_connect CONNECT");
+
+    expect(format).toBeGreaterThan(-1);
+    expect(access).toBeGreaterThan(-1);
+    // Squid resolves an access_log ACL name when the line is read, so the ACL must come first.
+    expect(access).toBeGreaterThan(lineIndex(lines, "acl CONNECT method CONNECT"));
+    expect(lines.some((line) => line.startsWith("access_log ") && line !== "access_log stdio:/dev/stdout logformat=aidd_connect CONNECT")).toBe(false);
+    // %ru is the authority only for CONNECT, which is the one method this log keeps. Path, query and header codes stay out.
+    expect(lines.filter((line) => line.startsWith("logformat ")).join("\n")).not.toMatch(/%(rp|rq|\{|>h|<h)/);
   });
 
   it("ends with a default deny", async () => {

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -46,6 +46,8 @@ interface FakeBehavior {
   proxyStartFails?: boolean;
   publishExitCode?: number;
   publishStdout?: string;
+  /** What each egress proxy's `docker logs` returns, as squid writes its access log. */
+  proxyLog?: string;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -77,6 +79,7 @@ class FakeDocker implements CommandRunner {
       return result(0, this.behavior.teardownLeftover === true && this.invocations.length > 0 ? "leftover-1\n" : "");
     }
     if (args[0] === "exec") return result(0, "");
+    if (args[0] === "logs") return result(0, this.behavior.proxyLog ?? "");
     if (args[0] === "kill") {
       this.resolveHang?.(result(137, ""));
       this.resolveHang = undefined;
@@ -704,4 +707,52 @@ describe("StagedDockerRunner deps setup", () => {
     expect(deps.slice(-2)).toEqual(["-c", "set -eu\ncd /workspace/repo\nif [ -f package-lock.json ]; then exec npm ci --no-audit --no-fund; fi"]);
     expect(deps).not.toContain("npm_config_ignore_scripts=true");
   });
+});
+
+describe("StagedDockerRunner egress denial record", () => {
+  const DENIED_LOG = "1732950000.100 TCP_DENIED/403 evil.example:443\n1732950001.200 TCP_DENIED/403 evil.example:443\n";
+
+  it("writes each proxy stage's denials into the run artifacts and counts them on the result", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { proxyLog: DENIED_LOG } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    // deps, agent and publish each run behind their own proxy, and each proxy logged two denials.
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 6 });
+    const denials = JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8")) as {
+      denied_count: number;
+      destinations: Array<{ stage: string; destination: string; count: number }>;
+    };
+    expect(denials.denied_count).toBe(6);
+    expect(denials.destinations.map(({ stage, destination, count }) => ({ stage, destination, count }))).toEqual([
+      { stage: "deps", destination: "evil.example:443", count: 2 },
+      { stage: "agent", destination: "evil.example:443", count: 2 },
+      { stage: "publish", destination: "evil.example:443", count: 2 },
+    ]);
+    const manifestName = (await readdir(artifactDirectory)).find((name) => /^manifest\.[0-9a-f]{64}\.json$/.test(name));
+    const manifest = JSON.parse(await readFile(join(artifactDirectory, manifestName!), "utf8")) as { artifacts: Record<string, string> };
+    expect(Object.keys(manifest.artifacts)).toContain("egress-denials.json");
+  });
+
+  it("keeps the denial record on a blocked run, where ingest rejected the agent output", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { proxyLog: DENIED_LOG, ingestVerdict: "reject" } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    // Ingest rejects before publish, so only the deps and agent proxies ran: two proxies, two denials each.
+    expect(collected).toMatchObject({ status: "blocked", egress_denied_count: 4 });
+    await expect(stat(join(artifactDirectory, "egress-denials.json"))).resolves.toBeDefined();
+  });
+
+  it("records zero denials when the proxies logged none, so the artifact states that", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture();
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 0 });
+    expect(JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8"))).toMatchObject({ denied_count: 0, destinations: [] });
+>  });
 });

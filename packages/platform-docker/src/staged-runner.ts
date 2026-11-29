@@ -16,6 +16,7 @@ import {
   type CommandResult,
   type CommandRunner,
 } from "./command-runner.js";
+import { digestOf, EGRESS_DENIAL_ARTIFACT, parseEgressDenials, renderEgressDenials, type EgressDenial } from "./egress-denials.js";
 import { RunEgress } from "./egress-proxy.js";
 import {
   PREPARED_BUNDLE_FILE,
@@ -222,6 +223,8 @@ interface RunContext {
   agentStarted: boolean;
   /** The repository's declared deps setup, already within the host limits. Absent when none is declared. */
   setup: RunRequest["setup"];
+  /** Denied CONNECT requests, read from each proxy before the proxy is removed. */
+  denials: EgressDenial[];
 }
 
 interface StageSpec {
@@ -322,6 +325,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       startedAt: this.now().toISOString(),
       agentStarted: false,
       setup: request.setup,
+      denials: [],
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -451,6 +455,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       await this.publish(context, verifiedDirectory, report.tip);
     }
 
+    await addDenialArtifact(verifiedDirectory, context.denials);
     await commitVerified(verifiedDirectory, context.artifactDirectory);
     return verifyRunArtifactDirectory(context.artifactDirectory, context.runId, this.artifactLimits());
   }
@@ -670,9 +675,11 @@ export class StagedDockerRunner implements RunnerLauncher {
     });
   }
 
-  /** Writes an empty manifest and a result that refers to it, then verifies the directory as the controller will. */
+  /** Writes the denial record and a manifest that lists it, then a result that refers to the manifest, and verifies the directory as the controller will. */
   private async writeTerminalResult(context: RunContext, status: "blocked" | "failed", artifacts: Record<string, string>): Promise<RunResult> {
-    const manifest = `${JSON.stringify({ schema_version: 1, artifacts: {} })}\n`;
+    const denials = renderEgressDenials(context.denials);
+    await writeFile(join(context.artifactDirectory, EGRESS_DENIAL_ARTIFACT), denials.bytes, { flag: "wx", mode: 0o400 });
+    const manifest = `${JSON.stringify({ schema_version: 1, artifacts: { [EGRESS_DENIAL_ARTIFACT]: digestOf(denials.bytes) } })}\n`;
     const sha256 = createHash("sha256").update(manifest).digest("hex");
     const file = `manifest.${sha256}.json`;
     const result = {
@@ -682,6 +689,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       finished_at: this.now().toISOString(),
       artifacts,
       manifest: { file, sha256 },
+      egress_denied_count: denials.count,
     };
     await writeFile(join(context.artifactDirectory, file), manifest, { flag: "wx", mode: 0o400 });
     await writeFile(join(context.artifactDirectory, "result.json"), `${JSON.stringify(result)}\n`, { flag: "wx", mode: 0o400 });
@@ -782,7 +790,11 @@ export class StagedDockerRunner implements RunnerLauncher {
     try {
       return await action(started.proxyUrl);
     } finally {
-      await this.egress.stopProxy(context.resourceId);
+      try {
+        context.denials.push(...parseEgressDenials(await this.egress.readAccessLog(context.resourceId), stage));
+      } finally {
+        await this.egress.stopProxy(context.resourceId);
+      }
     }
   }
 
@@ -1063,6 +1075,32 @@ function sanitizeTail(stderr: string): string {
 function sanitizeReason(reason: string): string | undefined {
   const safe = reason.replace(/[^A-Za-z0-9:._/-]/g, "").slice(0, 80);
   return safe.length === 0 ? undefined : safe;
+}
+
+/**
+ * Adds the denial record to a verified run and re-references it from a new manifest, so the parent,
+ * not the agent, finalizes the manifest and result. An agent that already lists the reserved name is
+ * refused: the record must be the one the host wrote.
+ */
+async function addDenialArtifact(verifiedDirectory: string, denials: readonly EgressDenial[]): Promise<void> {
+  const resultPath = join(verifiedDirectory, "result.json");
+  const result = JSON.parse((await readBounded(resultPath, 256 * 1024)).toString("utf8")) as Record<string, unknown>;
+  const reference = result.manifest as { file: string };
+  const manifestPath = join(verifiedDirectory, reference.file);
+  const manifest = JSON.parse((await readBounded(manifestPath, 256 * 1024)).toString("utf8")) as { artifacts: Record<string, string> };
+  if (Object.hasOwn(manifest.artifacts, EGRESS_DENIAL_ARTIFACT)) {
+    throw new PermanentRunnerError(`Agent output uses the reserved artifact name ${EGRESS_DENIAL_ARTIFACT}`);
+  }
+
+  const record = renderEgressDenials(denials);
+  await writeFile(join(verifiedDirectory, EGRESS_DENIAL_ARTIFACT), record.bytes, { flag: "wx", mode: 0o600 });
+  const artifacts = { ...manifest.artifacts, [EGRESS_DENIAL_ARTIFACT]: digestOf(record.bytes) };
+  const manifestBytes = `${JSON.stringify({ schema_version: 1, artifacts })}\n`;
+  const sha256 = createHash("sha256").update(manifestBytes).digest("hex");
+  const file = `manifest.${sha256}.json`;
+  await writeFile(join(verifiedDirectory, file), manifestBytes, { flag: "wx", mode: 0o600 });
+  await rm(manifestPath, { force: true });
+  await writeFile(resultPath, `${JSON.stringify({ ...result, manifest: { file, sha256 }, egress_denied_count: record.count })}\n`);
 }
 
 /** Copies verified files into the run's artifact directory, read-only, without overwriting. */

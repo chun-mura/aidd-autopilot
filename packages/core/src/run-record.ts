@@ -41,6 +41,8 @@ export interface RunRecord {
   task_limits?: RunRequest["limits"];
   consumed_usd?: number;
   result?: RunResult;
+  /** Egress proxy denials across the run's stages, from the result's egress-denials artifact. Absent until a result is recorded. */
+  egress_denied_count?: number;
   pull_request_url?: string;
   runner_cleanup_completed?: boolean;
   /** Approval in force when this run was dispatched. Retries keep the original approval. */

@@ -198,6 +198,23 @@ describe("RunEgress.stopProxy", () => {
   });
 });
 
+describe("RunEgress.readAccessLog", () => {
+  it("returns the proxy's stdout log, read from the run's proxy container", async () => {
+    const commands = new FakeCommandRunner([{ exitCode: 0, stdout: "1.000 TCP_DENIED/403 evil.example:443\n", stderr: "warning" }]);
+
+    const log = await egress(commands).readAccessLog(RUN);
+
+    expect(log).toBe("1.000 TCP_DENIED/403 evil.example:443\n");
+    expect(commands.invocations.map(({ arguments: args }) => args)).toEqual([["logs", PROXY]]);
+  });
+
+  it("fails when the log cannot be read, so a run never loses its denial record silently", async () => {
+    const commands = new FakeCommandRunner([{ exitCode: 1, stdout: "", stderr: "no such container" }]);
+
+    await expect(egress(commands).readAccessLog(RUN)).rejects.toThrow("Failed to read egress proxy log");
+  });
+});
+
 class FakeCommandRunner implements CommandRunner {
   readonly invocations: CommandInvocation[] = [];
 

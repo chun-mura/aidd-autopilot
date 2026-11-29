@@ -62,7 +62,8 @@ cache deny all
 cache_mem 0 MB
 cache_store_log none
 digest_generation off
-access_log stdio:/dev/stdout
+# Unbuffered, so every denial is on stdout before the stage's proxy is read for the run record.
+buffered_logs off
 cache_log stdio:/dev/stderr
 
 acl SSL_ports port 443
@@ -87,6 +88,12 @@ for d in "${allowed[@]}"; do
   printf 'acl allowed_dst dstdomain -n .%s\n' "$d"
 done
 cat <<'EOF'
+
+# The access log keeps CONNECT requests only, as host:port, and never a path, query or header. For a
+# plain HTTP request %ru holds the full URL, so those requests are left out of the log entirely; they
+# are still refused by http_access below. The host reads TCP_DENIED lines into the run's artifacts.
+logformat aidd_connect %ts.%03tu %Ss/%03>Hs %ru
+access_log stdio:/dev/stdout logformat=aidd_connect CONNECT
 
 http_access deny manager
 http_access deny !CONNECT
