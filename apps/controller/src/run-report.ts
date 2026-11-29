@@ -83,10 +83,12 @@ export function parseReportArguments(arguments_: readonly string[], now: Date): 
   let since: Date | undefined;
   let until = now;
   let format: ReportOptions["format"] = "markdown";
+  const seen = new Set<string>();
   for (let index = 0; index < arguments_.length; index += 2) {
-    const flag = arguments_[index];
+    const flag = arguments_[index]!;
     const value = arguments_[index + 1];
-    if (value === undefined) return undefined;
+    if (value === undefined || seen.has(flag)) return undefined;
+    seen.add(flag);
     if (flag === "--since") {
       since = parseInstant(value, now);
       if (since === undefined) return undefined;
@@ -108,15 +110,17 @@ function parseInstant(value: string, now: Date): Date | undefined {
   const duration = DURATION.exec(value);
   if (duration !== null) {
     const unitMs = duration[2] === "d" ? 24 * 60 * 60 * 1000 : 60 * 60 * 1000;
-    return new Date(now.getTime() - Number(duration[1]) * unitMs);
+    const instant = new Date(now.getTime() - Number(duration[1]) * unitMs);
+    return Number.isNaN(instant.getTime()) ? undefined : instant;
   }
   if (!ISO_DATE.test(value)) return undefined;
   // A date or date-time without an offset is read as UTC, so the window does not move with the host time zone.
   const hasOffset = OFFSET.test(value);
   const parsed = new Date(value.length === 10 ? `${value}T00:00:00Z` : hasOffset ? value : `${value}Z`);
   if (Number.isNaN(parsed.getTime())) return undefined;
-  // Date rolls 2026-02-30 over to March; refuse a calendar date that did not survive parsing.
-  if (!hasOffset && parsed.toISOString().slice(0, 10) !== value.slice(0, 10)) return undefined;
+  // Date rolls 2026-02-30 over to March; refuse a calendar date that does not exist, whatever the offset.
+  const [year, month, day] = value.slice(0, 10).split("-").map(Number) as [number, number, number];
+  if (new Date(Date.UTC(year, month - 1, day)).toISOString().slice(0, 10) !== value.slice(0, 10)) return undefined;
   return parsed;
 }
 

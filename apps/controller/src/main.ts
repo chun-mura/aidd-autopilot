@@ -32,7 +32,7 @@ import {
   resourceRunId,
   type DockerOptions,
 } from "@aidd-autopilot/platform-docker";
-import { loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
+import { controllerArtifactLimits, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 import { firstRefusedGate, localDispatchGates } from "./dispatch-gates.js";
 import { renderStatusReport } from "./status-report.js";
@@ -245,13 +245,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     config.repositoryWorkspaces,
     join(config.dataDirectory, modeDirectory, "workspaces"),
   );
-  // Matches the staged runner's artifact limits: the bundle is the largest file and is bounded by its own cap.
-  const artifactLimits = {
-    maxArtifactBytes: config.maxBundleBytes,
-    maxArtifactCount: config.maxArtifactFiles,
-    maxTotalBytes: config.maxArtifactBytes + config.maxBundleBytes,
-  };
-  const artifacts = new FileRunArtifacts(artifactRoot, artifactLimits);
+  const artifacts = new FileRunArtifacts(artifactRoot, controllerArtifactLimits(config));
   // The staged runtime always enforces the stage allowlists. Open egress is not a mode it has.
   const staged = new StagedDockerRunner({
     emergencyStopRequested: async () => await activeEmergencyStopMessage(config.dataDirectory) !== undefined,
@@ -412,7 +406,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     } else if (command === "report") {
       // Read-only: unreadable records are reported, never quarantined, and no lock is taken.
       const scan = await readStatuses(system.stateDirectory, { quarantine: false });
-      const runs = await loadReportRuns({ records: scan.records, artifactRoot: join(config.dataDirectory, "production", "artifacts"), since: report!.since, until: report!.until });
+      const runs = await loadReportRuns({ records: scan.records, artifactRoot: join(config.dataDirectory, "production", "artifacts"), limits: controllerArtifactLimits(config), since: report!.since, until: report!.until });
       const built = buildRunReport({ runs, since: report!.since, until: report!.until });
       stdout.write(report!.format === "json" ? `${JSON.stringify(built)}\n` : renderRunReportMarkdown(built));
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);

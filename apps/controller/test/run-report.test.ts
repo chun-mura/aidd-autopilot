@@ -68,6 +68,15 @@ describe("parseReportArguments", () => {
     expect(parseReportArguments(["--since", "2026-13-45"], NOW)).toBeUndefined();
     expect(parseReportArguments(["--since", "2026-11-30", "--until", "2026-11-01"], NOW)).toBeUndefined();
   });
+
+  it("rejects out-of-range durations, impossible calendar dates with an offset, and repeated flags", () => {
+    expect(parseReportArguments(["--since", "99999999999d"], NOW)).toBeUndefined();
+    expect(parseReportArguments(["--since", "2026-02-30T00:00:00Z"], NOW)).toBeUndefined();
+    expect(parseReportArguments(["--since", "2026-02-30T00:00:00+09:00"], NOW)).toBeUndefined();
+    expect(parseReportArguments(["--since", "2026-11-01T25:00:00Z"], NOW)).toBeUndefined();
+    expect(parseReportArguments(["--since", "7d", "--since", "1d"], NOW)).toBeUndefined();
+    expect(parseReportArguments(["--since", "7d", "--format", "json", "--format", "markdown"], NOW)).toBeUndefined();
+  });
 });
 
 describe("buildRunReport", () => {
@@ -245,7 +254,13 @@ describe("controller report command", () => {
   async function run(root: string, arguments_: string[]) {
     const stdout = captured();
     const stderr = captured();
-    const config = { dataDirectory: root, containerRuntime: process.execPath } as unknown as ControllerConfig;
+    const config = {
+      dataDirectory: root,
+      containerRuntime: process.execPath,
+      maxArtifactBytes: 64 * 1024 * 1024,
+      maxBundleBytes: 512 * 1024 * 1024,
+      maxArtifactFiles: 2000,
+    } as unknown as ControllerConfig;
     const exitCode = await runCli(arguments_, {
       load: async () => config,
       compose: () => ({ controller: {} as never, repositoryConfigs: fixedRepositoryConfigs(["o/repo"]), pullRequestPolicy: {} as never, stateDirectory: join(root, "production", "runs") }),
@@ -256,12 +271,26 @@ describe("controller report command", () => {
     return { exitCode, stdout: stdout.text(), stderr: stderr.text() };
   }
 
-  /** Writes a finalized artifact directory the way the runner commits it: events, manifest, result. */
-  async function writeArtifacts(directory: string, runId: string, events: unknown[], artifacts: Record<string, string>): Promise<void> {
+  /** Writes a finalized artifact directory the way the runner commits it: events (unless undefined), optional files, manifest, result. */
+  async function writeArtifacts(
+    directory: string,
+    runId: string,
+    events: unknown[] | undefined,
+    artifacts: Record<string, string>,
+    files: Record<string, Buffer> = {},
+  ): Promise<void> {
     await mkdir(directory, { recursive: true });
-    const eventText = events.map((event) => `${JSON.stringify(event)}\n`).join("");
-    await writeFile(join(directory, "events.ndjson"), eventText);
-    const manifest = `${JSON.stringify({ schema_version: 1, artifacts: { "events.ndjson": createHash("sha256").update(eventText).digest("hex") } })}\n`;
+    const entries: Record<string, string> = {};
+    if (events !== undefined) {
+      const eventText = events.map((event) => `${JSON.stringify(event)}\n`).join("");
+      await writeFile(join(directory, "events.ndjson"), eventText);
+      entries["events.ndjson"] = createHash("sha256").update(eventText).digest("hex");
+    }
+    for (const [name, bytes] of Object.entries(files)) {
+      await writeFile(join(directory, name), bytes);
+      entries[name] = createHash("sha256").update(bytes).digest("hex");
+    }
+    const manifest = `${JSON.stringify({ schema_version: 1, artifacts: entries })}\n`;
     const sha256 = createHash("sha256").update(manifest).digest("hex");
     await writeFile(join(directory, `manifest.${sha256}.json`), manifest);
     await writeFile(join(directory, "result.json"), `${JSON.stringify({
@@ -365,6 +394,44 @@ describe("controller report command", () => {
     expect(report.phases.triage).toMatchObject({ started: 1, completed: 1, total_ms: 60_000 });
     expect(report.events).toEqual({ runs_read: 1, runs_unavailable: 1 });
     expect(report.outcomes.blocked_by_code).toEqual({ verification_failed: 1, invalid_code: 1 });
+  });
+
+  it("verifies a bundle larger than the core default with the configured ingest limits", async () => {
+    const root = await seed();
+    const bundle = Buffer.alloc(17 * 1024 * 1024, 1);
+    const events = [
+      { schema_version: 1, run_id: "run-big", type: "phase_started", occurred_at: "2026-11-29T01:00:00.000Z", phase: "implement" },
+      { schema_version: 1, run_id: "run-big", type: "phase_completed", occurred_at: "2026-11-29T01:02:00.000Z", phase: "implement" },
+    ];
+    await writeArtifacts(join(root, "production", "artifacts", "run-big"), "run-big", events, { failure_code: "verification_failed" }, { "branch.bundle": bundle });
+    await writeFile(join(root, "production", "runs", "run-big.json"), JSON.stringify({
+      run_id: "run-big", state: "succeeded", state_changed_at: "2026-11-29T01:10:00.000Z", attempt: 1,
+      workflow: { id: "aidd", version: "1" }, runner_image_digest: "sha256:x", adapter_versions: {}, execution_ids: ["run-big"],
+    }));
+
+    const report = JSON.parse((await run(root, ["report", "--since", "7d", "--format", "json"])).stdout) as ReturnType<typeof buildRunReport>;
+
+    expect(report.phases.implement).toMatchObject({ completed: 1, total_ms: 120_000 });
+    expect(report.events).toEqual({ runs_read: 2, runs_unavailable: 1 });
+  });
+
+  it("skips an execution whose manifest has no events and still reads the retried run", async () => {
+    const root = await seed();
+    await writeArtifacts(join(root, "production", "artifacts", "run-r1"), "run-r1", undefined, { failure_code: "model_rate_limit_failed" });
+    await writeArtifacts(join(root, "production", "artifacts", "run-r2"), "run-r2", [
+      { schema_version: 1, run_id: "run-r2", type: "phase_started", occurred_at: "2026-11-29T02:00:00.000Z", phase: "review" },
+      { schema_version: 1, run_id: "run-r2", type: "phase_completed", occurred_at: "2026-11-29T02:00:30.000Z", phase: "review" },
+    ], {});
+    await writeFile(join(root, "production", "runs", "run-r1.json"), JSON.stringify({
+      run_id: "run-r1", state: "succeeded", state_changed_at: "2026-11-29T02:10:00.000Z", attempt: 2,
+      workflow: { id: "aidd", version: "1" }, runner_image_digest: "sha256:x", adapter_versions: {}, execution_ids: ["run-r1", "run-r2"],
+    }));
+
+    const report = JSON.parse((await run(root, ["report", "--since", "7d", "--format", "json"])).stdout) as ReturnType<typeof buildRunReport>;
+
+    expect(report.phases.review).toMatchObject({ completed: 1, total_ms: 30_000 });
+    expect(report.retries).toEqual({ retried_runs: 1, extra_executions: 1 });
+    expect(report.events).toEqual({ runs_read: 2, runs_unavailable: 1 });
   });
 
   it("does not quarantine or change records it cannot read", async () => {

@@ -236,7 +236,9 @@ bin/aidd-autopilot controller report --since <ISO 日付 | 7d | 12h> [--until <I
   `verification_failed` の件数、needs-info の run 数と Issue 数、review 指摘の fixed / deferred / rejected の件数と割合、
   phase ごとの所要時間、`egress_denied_count` の合計 (記録のある run だけ)
 - phase ごとの所要時間は、終了済み run の `events.ndjson` から取る。controller が result を取り込むときと同じ
-  manifest・digest・サイズの検査に通った artifact directory からだけ読み、通らない run は「events を読めなかった run」に数える。
+  manifest・digest・サイズの検査 (上限も ingest と同じ `max_bundle_bytes` などの設定値) に通った artifact directory から
+  だけ読み、通らない run は「events を読めなかった run」に数える。検査では branch bundle を含む全ファイルを読んでハッシュを
+  取るので、run ごとの読み込み量は ingest と同程度になる。events を持たない execution (retry になった実行など) は飛ばす。
   phase ごとの費用は workflow が記録していないので出さない
 - 出力に含めるのは数値、コード、リポジトリ名、Issue 番号、run ID だけである。Issue 本文・コメント・PR 本文・
   rationale・コード・block の文面・秘密は含めない。形式に合わない文字列は `invalid_code` や `(invalid)` に置き換える
