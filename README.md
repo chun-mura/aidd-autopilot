@@ -231,11 +231,10 @@ action は commit SHA で固定し、末尾のコメントに版を書いてい�
 - controller の試験は Linux では動かない。`/usr/bin/lockf` が無く、また Linux の `/tmp` (1777) の下ではデータディレクトリの親が
   group/other から書き込めるという規則で拒否される
 - 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
-- main で必須にする設定は owner が行う (このリポジトリは repository settings を変更しない)。
-  GitHub の Settings → Rules → Rulesets で branch ruleset を作り、対象を `main`、
-  "Require status checks to pass" に job の `checks` を追加する。`checks` は一度 CI が走った後でないと候補に出ない
-- private repository の runner 時間は、アカウントの無料枠から消費される。macOS の runner は分数が10倍で数えられるので、
-  無料枠を使い切ると (支出の上限が $0 なら課金はされず) CI が止まる。そのときは手元で同じ検査を流す
+- main には repository ruleset「main: PR and CI required」がある (2026-11-29 に設定)。main への直接の push・force push・削除はできず、
+  変更は PR を通す。マージには job の `checks` の成功が要る。承認者の数は 0 (ひとりでの運用のため)、bypass は無い。
+  変えるときは Settings → Rules → Rulesets で行い、この節も直す
+- このリポジトリは public なので、GitHub-hosted runner (macOS を含む) の実行時間はかからない
 
 ## 設定項目 (config.json)
 
