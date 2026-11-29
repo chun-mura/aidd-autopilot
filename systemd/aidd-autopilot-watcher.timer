@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the aidd-autopilot controller tick every 60 seconds
+
+[Timer]
+OnActiveSec=0
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=aidd-autopilot-watcher.service
+
+[Install]
+WantedBy=timers.target
