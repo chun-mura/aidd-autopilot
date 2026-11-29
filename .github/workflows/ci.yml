@@ -1,5 +1,6 @@
-# Pull request and main checks. This workflow runs the portable checks only: the real-Docker boundary
-# tests (npm run test:docker) and any real model call stay local, as CLAUDE.md and README "テスト" describe.
+# Pull request and main checks. It runs on macOS arm64, the platform the controller targets (it uses the
+# BSD lockf for the tick lock and launchd). The real-Docker boundary tests (npm run test:docker) and any
+# real model call stay local, as CLAUDE.md and README "CI" describe.
 # It uses no secrets and no pull_request_target, so a fork or a branch cannot reach credentials.
 name: CI
 
@@ -18,7 +19,7 @@ concurrency:
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - name: Check out the repository
@@ -32,30 +33,21 @@ jobs:
           node-version: 22
           cache: npm
 
-      # The controller refuses a data directory whose ancestors are group/other writable. Linux /tmp
-      # is 1777, so tests would fail there for that rule, not for a defect. Use a private TMPDIR
-      # instead of weakening the rule; the stat output shows each ancestor's mode if this fails.
-      - name: Use a private temporary directory
-        run: |
-          install -d -m 700 "$HOME/aidd-tmp"
-          d="$HOME/aidd-tmp"
-          while [ "$d" != / ]; do stat -c '%a %U %n' "$d"; d=$(dirname "$d"); done
-          echo "TMPDIR=$HOME/aidd-tmp" >> "$GITHUB_ENV"
-
       - name: Install dependencies
         run: npm ci
 
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Unit tests
+      # npm test runs every project except tests/docker, the e2e project included.
+      - name: Unit and end-to-end tests
         run: npm test
 
-      - name: End-to-end tests
-        run: npm run test:e2e
-
       - name: Shellcheck
-        run: shellcheck scripts/*.sh scripts/lib/*.sh
+        run: |
+          command -v shellcheck >/dev/null || brew install shellcheck
+          shellcheck --version | sed -n 2p
+          shellcheck scripts/*.sh scripts/lib/*.sh
 
       - name: Vendor check on the fresh checkout
         run: scripts/check-vendor.sh

@@ -216,10 +216,10 @@ scripts/build-image.sh                                # LOCK.json と vendor の
 ## CI
 
 `.github/workflows/ci.yml` は `pull_request` と `main` への `push` で動く (`workflow_dispatch` で手動実行も可)。
-ubuntu-latest、Node 22、`permissions: contents: read`。secret は使わず、`pull_request_target` も使わない。
+macos-latest (arm64。controller の対象と同じ macOS で、tick のロックに BSD の `lockf` を使うため)、Node 22、`permissions: contents: read`。secret は使わず、`pull_request_target` も使わない。
 action は commit SHA で固定し、末尾のコメントに版を書いている。checkout は `persist-credentials: false`。
 
-- CI が確かめること: `npm run typecheck`、`npm test`、`npm run test:e2e`、
+- CI が確かめること: `npm run typecheck`、`npm test` (e2e を含む。`tests/docker` だけを除く)、
   `shellcheck scripts/*.sh scripts/lib/*.sh`、`scripts/check-vendor.sh` (fresh checkout の vendor の検査)。
   `check-vendor.sh` は `build-image.sh` と同じ実装で、vendor のファイルの削除・追加・変更はすべて失敗になる
   (`tests/e2e/check-vendor.test.ts`)
@@ -228,14 +228,14 @@ action は commit SHA で固定し、末尾のコメントに版を書いてい�
     手元で実行し、結果を `docs/verification/` に記録する。stage container、egress、認証情報の扱いを変える変更では必須
   - 実モデルを呼ぶ経路。CI は model API を呼ばず、認証情報も持たない
   - image のビルドと、ビルドした image の検査 (`build-image.sh`、`controller verify-images`)
-- CI は `TMPDIR` を `$HOME/aidd-tmp` (mode 700) に向ける。controller はデータディレクトリの親が group/other から
-  書き込めると拒否するので、Linux の `/tmp` (1777) の下では controller の試験がこの規則で落ちる。Linux の手元で
-  `npm test` を流すときも、同じように私的な `TMPDIR` を使う
+- controller の試験は Linux では動かない。`/usr/bin/lockf` が無く、また Linux の `/tmp` (1777) の下ではデータディレクトリの親が
+  group/other から書き込めるという規則で拒否される
 - 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
 - main で必須にする設定は owner が行う (このリポジトリは repository settings を変更しない)。
   GitHub の Settings → Rules → Rulesets で branch ruleset を作り、対象を `main`、
   "Require status checks to pass" に job の `checks` を追加する。`checks` は一度 CI が走った後でないと候補に出ない
-- private repository の runner 時間は、アカウントの無料枠から消費される
+- private repository の runner 時間は、アカウントの無料枠から消費される。macOS の runner は分数が10倍で数えられるので、
+  無料枠を使い切ると (支出の上限が $0 なら課金はされず) CI が止まる。そのときは手元で同じ検査を流す
 
 ## 設定項目 (config.json)
 
