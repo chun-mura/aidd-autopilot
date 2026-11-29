@@ -442,7 +442,7 @@ CI が確かめること:
 - `shellcheck scripts/*.sh scripts/lib/*.sh`
 - `scripts/check-vendor.sh` (fresh checkout の vendor の検査)。`build-image.sh` と同じ実装で、vendor のファイルの
   削除・追加・変更はすべて失敗になる (`tests/e2e/check-vendor.test.ts`)
-- `scripts/check-home-paths.sh` (追跡しているファイルに `/Users/<名前>/`・`/home/<名前>/`・`-Users-<名前>-` の形が無いこと)。
+- `scripts/check-home-paths.sh` (追跡しているファイルに `/Users/<名前>`・`/home/<名前>`・`-Users-<名前>-` の形が無いこと。名前の後の `/` の有無は問わない)。
   手元でも同じコマンドで実行できる。伏せ字 (`<USER>`・`$USER` など)・`~`・個人でない名前 (`user`・`runner`・image のアカウントなど) は許し、
   第三者の写しである `image/vendor/superpowers` は見ない。作業ツリーではなく index (ステージした内容) を読むので、
   手元ではステージしていない変更は見ない。バイナリとシンボリックリンクの参照先も検査し、検査できないときは

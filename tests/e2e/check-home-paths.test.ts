@@ -15,6 +15,8 @@ const checkScript = join(repositoryRoot, "scripts/check-home-paths.sh");
 const macHome = (name: string) => ["", "Users", name, ""].join("/");
 const linuxHome = (name: string) => ["", "home", name, ""].join("/");
 const dashed = (name: string) => ["", "Users", name, ""].join("-");
+// What the check reports: the slash form without the slash after the name.
+const reported = (path: string) => path.slice(0, -1);
 
 let scratch = "";
 let workspace = "";
@@ -59,17 +61,17 @@ describe("scripts/check-home-paths.sh", () => {
   });
 
   it.each([
-    ["a macOS home path", `cd ${macHome("alice")}workspace/repo\n`, macHome("alice")],
-    ["a Linux home path", `cat ${linuxHome("bob42")}notes.txt\n`, linuxHome("bob42")],
+    ["a macOS home path", `cd ${macHome("alice")}workspace/repo\n`, reported(macHome("alice"))],
+    ["a Linux home path", `cat ${linuxHome("bob42")}notes.txt\n`, reported(linuxHome("bob42"))],
     [
       "the dashed form of a Claude Code temporary directory",
       `SCRATCH=/private/tmp/claude-501/${dashed("carol")}workspace-repo/scratchpad\n`,
-      dashed("carol").slice(0, -1),
+      reported(dashed("carol")),
     ],
-    ["a name with a non-ASCII character", `${linuxHome("山田")}notes\n`, linuxHome("山田")],
-    ["a name that starts with an underscore", `${linuxHome("_dave")}notes\n`, linuxHome("_dave")],
+    ["a name with a non-ASCII character", `${linuxHome("山田")}notes\n`, reported(linuxHome("山田"))],
+    ["a name that starts with an underscore", `${linuxHome("_dave")}notes\n`, reported(linuxHome("_dave"))],
     // The dashed form cannot show where a name ends, so an allowed name at its start does not let it pass.
-    ["a dashed name that starts with an allowed name", `${dashed("runner-smith")}workspace\n`, dashed("runner").slice(0, -1)],
+    ["a dashed name that starts with an allowed name", `${dashed("runner-smith")}workspace\n`, reported(dashed("runner"))],
   ])("fails on %s and names the file, line and match", (_name, content, match) => {
     track("docs/plan.md", `first line\n${content}`);
 
@@ -86,7 +88,7 @@ describe("scripts/check-home-paths.sh", () => {
     const result = runCheck(workspace);
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`only.md:1:${macHome("alice")}`);
+    expect(result.stderr).toContain(`only.md:1:${reported(macHome("alice"))}`);
   });
 
   it("fails on a path inside a binary file", () => {
@@ -95,13 +97,52 @@ describe("scripts/check-home-paths.sh", () => {
     const result = runCheck(workspace);
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`data.bin:1:${macHome("erin")}`);
+    expect(result.stderr).toContain(`data.bin:1:${reported(macHome("erin"))}`);
   });
 
-  it("exits 2, not 0, outside a git work tree", () => {
-    const result = runCheck(mkdtempSync(join(scratch, "not-a-repo-")));
+  it.each([
+    ["outside a git work tree", () => mkdtempSync(join(scratch, "not-a-repo-"))],
+    ["for a context directory that does not exist", () => join(scratch, "no-such-directory")],
+  ])("exits 2, not 0, %s", (_name, context) => {
+    const result = runCheck(context());
 
     expect(result.status).toBe(2);
+  });
+
+  it.each([
+    ["a name right after an allowed path", `${macHome("runner")}${linuxHome("alice").slice(1)}x\n`, reported(linuxHome("alice"))],
+    ["a name at the end of a line", `cd ${reported(macHome("alice"))}\n`, reported(macHome("alice"))],
+  ])("fails on %s", (_name, content, match) => {
+    track("docs/plan.md", content);
+
+    const result = runCheck(workspace);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`docs/plan.md:1:${match}`);
+  });
+
+  it("fails on a name that is not valid UTF-8, whatever the locale", () => {
+    const content = Buffer.concat([Buffer.from(linuxHome("").slice(0, -1)), Buffer.from([0xff, 0xfe]), Buffer.from("x/y\n")]);
+    writeFileSync(join(workspace, "raw.bin"), content);
+    git("add", "--", "raw.bin");
+
+    const result = spawnSync("bash", [checkScript], {
+      encoding: "utf8",
+      env: { ...process.env, AP_BUILD_CONTEXT: workspace, LC_ALL: "en_US.UTF-8", LANG: "en_US.UTF-8" },
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("raw.bin:1:/home/");
+  });
+
+  it("reports the line of a match inside a symbolic link target", () => {
+    symlinkSync(`prefix\n${macHome("alice")}x`, join(workspace, "link"));
+    git("add", "--", "link");
+
+    const result = runCheck(workspace);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`link:2:${reported(macHome("alice"))}`);
   });
 
   // The index is searched, so what the work tree hides from a work-tree search is still checked.
@@ -117,7 +158,7 @@ describe("scripts/check-home-paths.sh", () => {
     chmodSync(join(workspace, "docs"), 0o755);
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`docs/plan.md:1:${macHome("alice")}`);
+    expect(result.stderr).toContain(`docs/plan.md:1:${reported(macHome("alice"))}`);
   });
 
   it("checks the target of a tracked symbolic link", () => {
@@ -127,7 +168,7 @@ describe("scripts/check-home-paths.sh", () => {
     const result = runCheck(workspace);
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`link:1:${macHome("alice")}`);
+    expect(result.stderr).toContain(`link:1:${reported(macHome("alice"))}`);
   });
 
   it("keeps a file name with a tab or a newline intact", () => {
@@ -137,7 +178,7 @@ describe("scripts/check-home-paths.sh", () => {
     const result = runCheck(workspace);
 
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`a\tb.md:1:${macHome("alice")}`);
+    expect(result.stderr).toContain(`a\tb.md:1:${reported(macHome("alice"))}`);
     expect(result.stderr).not.toContain("d.md:");
   });
 

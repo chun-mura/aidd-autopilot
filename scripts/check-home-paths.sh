@@ -1,22 +1,28 @@
 #!/bin/bash
-# Fails when a tracked file contains a home-directory path with a real user name in it: /Users/<name>/,
-# /home/<name>/, or the dashed form -Users-<name>- that Claude Code uses for its temporary directories
+# Fails when a tracked file contains a home-directory path with a real user name in it: /Users/<name>,
+# /home/<name> (with or without a slash after the name), or the dashed form -Users-<name>- that Claude Code uses for its temporary directories
 # (/private/tmp/claude-<uid>/-Users-<name>-…), which replacing $HOME with ~ does not remove.
 # The user name is unknown in CI, so only the shape is checked. Masked examples (<USER>, <名前>, $USER), ~ and
 # the names in ALLOWED_NAMES pass. Binary files are searched too. It fails closed: an error while listing or
-# reading the tracked files exits 2, never 0. Run by the CI workflow (.github/workflows/ci.yml).
+# reading the tracked files, or any other unexpected failure, exits 2, never 0. Run by the CI workflow (.github/workflows/ci.yml).
 # Usage: scripts/check-home-paths.sh   (AP_BUILD_CONTEXT selects another repository root, as for check-vendor.sh)
-set -euo pipefail
+set -Eeuo pipefail
+trap 'exit 2' ERR
+# Bytes, not characters: in a UTF-8 locale the bracket expressions below skip invalid UTF-8 (binary files).
+export LC_ALL=C
 SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AP_ROOT="$(cd "${AP_BUILD_CONTEXT:-$SCRIPT_ROOT}" && pwd)"
 
-# Slash form: any name (non-ASCII, _, . inside) up to the next /, unless its first character starts a masked or
+# Slash form: any name (non-ASCII, _, . inside) up to the next /, which is left out of the match so that a
+# path right after it (/Users/runner/home/<name>) is matched on its own and not hidden by an allowed name, unless its first character starts a masked or
 # variable example or a pattern (< $ ~ { * . | ( [ and quotes). Dashed form: Claude Code turns every
 # non-alphanumeric character of the path into -, so the name starts with a letter or digit and its end cannot
 # be told apart; any name there is rejected and no name is allowed.
 SLASH_FIRST='[^][/<>$~{}*.|()[:space:]"'"'"'`]'
-SLASH_REST='[^/[:space:]"'"'"'`]*'
-PATTERN="(/Users/|/home/)${SLASH_FIRST}${SLASH_REST}/|-Users-[A-Za-z0-9]+"
+# A name ends at a character that no account name holds (: separates passwd fields; the rest delimit paths in
+# mounts, lists, URLs and code).
+SLASH_REST='[^]/:;,)}>|&=?#[:space:]"'"'"'`]*'
+PATTERN="(/Users/|/home/)${SLASH_FIRST}${SLASH_REST}|-Users-[A-Za-z0-9]+"
 # Names in the slash form that are not a person: placeholders in examples and fixtures, the GitHub Actions
 # macOS runner, and the runner image's own accounts (image/Dockerfile).
 ALLOWED_NAMES='user|someone|runner|workflow|coordinator'
@@ -36,7 +42,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 findings=""
 add_finding() { # file line match
-  [[ "$3" =~ ^(/Users/|/home/)($ALLOWED_NAMES)/$ ]] || findings+="$1:$2:$3"$'\n'
+  [[ "$3" =~ ^(/Users/|/home/)($ALLOWED_NAMES)$ ]] || findings+="$1:$2:$3"$'\n'
 }
 
 # The index, not the work tree, is searched (--cached): a work-tree search silently skips unreadable files
@@ -59,10 +65,10 @@ while IFS= read -r -d '' entry; do
   [ "$mode" = 120000 ] || continue
   git cat-file blob "$oid" >"$tmp/link" || fail "git cat-file failed for ${entry#*$'\t'}"
   rc=0
-  grep -oaE "$PATTERN" "$tmp/link" >"$tmp/link-matches" || rc=$?
+  grep -noaE "$PATTERN" "$tmp/link" >"$tmp/link-matches" || rc=$?
   [ "$rc" -le 1 ] || fail "grep failed with exit $rc"
-  while IFS= read -r match; do
-    add_finding "${entry#*$'\t'}" 1 "$match"
+  while IFS=: read -r line match; do
+    add_finding "${entry#*$'\t'}" "$line" "$match"
   done <"$tmp/link-matches"
 done <"$tmp/index"
 
