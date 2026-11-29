@@ -51,3 +51,6 @@ jobs:
 
       - name: Vendor check on the fresh checkout
         run: scripts/check-vendor.sh
+
+      - name: No user names in home-directory paths
+        run: scripts/check-home-paths.sh
