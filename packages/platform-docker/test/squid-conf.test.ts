@@ -27,6 +27,24 @@ describe("generate-squid-conf.sh", () => {
     expect(lines).toContain("http_access allow allowed_dst");
   });
 
+  it.each([
+    ["a subdomain listed before its parent", "api.github.com github.com"],
+    ["a subdomain listed after its parent", "github.com api.github.com"],
+    ["a wildcard parent", "api.github.com *.github.com"],
+    ["a duplicate", "github.com github.com"],
+  ])("writes only the covering domain for %s, because squid refuses a subdomain of an earlier ACL entry", async (_label, domains) => {
+    const result = await generate(domains);
+    expect(result.exitCode).toBe(0);
+    const acl = result.stdout.split("\n").filter((line) => line.startsWith("acl allowed_dst "));
+    expect(acl).toEqual(["acl allowed_dst dstdomain -n .github.com"]);
+  });
+
+  it("keeps a domain that only shares a suffix without being a subdomain", async () => {
+    const result = await generate("hub.com github.com");
+    const acl = result.stdout.split("\n").filter((line) => line.startsWith("acl allowed_dst "));
+    expect(acl).toEqual(["acl allowed_dst dstdomain -n .hub.com", "acl allowed_dst dstdomain -n .github.com"]);
+  });
+
   it("accepts a leading wildcard label and strips it before writing the ACL", async () => {
     const result = await generate("*.example.com");
     expect(result.exitCode).toBe(0);
