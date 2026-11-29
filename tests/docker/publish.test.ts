@@ -265,11 +265,13 @@ describe.skipIf(!DOCKER_ENABLED)("publish stage container through the per-run pr
     });
 
     const launched = await launcher.launch(requestPath);
-    const error = await launcher.collect(launched).then(() => undefined, (caught: unknown) => caught);
+    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
     await launcher.cleanup(launched);
 
-    // The server answered at HTTP level: the message names the HTTP status, and no DNS or connect error.
-    const message = error instanceof Error ? error.message : "";
+    // The publish failure ends the run as a failed result. The server answered at HTTP level: the message names
+    // the HTTP status, and no DNS or connect error.
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    const message = collected.artifacts.message ?? "";
     // Printed so the verification document can quote the status the remote returned.
     console.log(`AIDD_W6_PUBLISH_OUTCOME ${message}`);
     expect(message).toMatch(/code=push-failed http_status=[1-5]\d\d/);

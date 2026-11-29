@@ -183,9 +183,10 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       });
       const launcher = runnerFor(fixture, recorder);
       const launched = await launcher.launch(prepared.requestPath);
-      const collecting = launcher.collect(launched);
-      // The digest check, not a missing-bundle or other failure, is what rejects the run.
-      await expect(collecting).rejects.toMatchObject({ message: "Artifact digest does not match: branch.bundle" });
+      const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
+      // The digest check, not a missing-bundle or other failure, is what fails the run. It ends as a failed result that names it.
+      expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+      expect(collected.artifacts.message).toContain("Artifact digest does not match: branch.bundle");
       await launcher.cleanup(launched);
 
       expect(tampered).toBe(true);
@@ -227,7 +228,9 @@ describe.skipIf(!DOCKER_ENABLED)("interruption and tampering on real Docker (AC-
       });
       const launcher = runnerFor(fixture, recorder);
       const launched = await launcher.launch(prepared.requestPath);
-      await expect(launcher.collect(launched)).rejects.toMatchObject({ message: TRUNCATED_RESULT_MESSAGE });
+      const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
+      expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+      expect(collected.artifacts.message).toContain(TRUNCATED_RESULT_MESSAGE);
       await launcher.cleanup(launched);
 
       expect(truncated).toBe(true);

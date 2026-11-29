@@ -80,10 +80,13 @@ describe.skipIf(!DOCKER_ENABLED)("credential revocation drill on real Docker", (
     const branch = "aidd/owner-repo-1-expired";
     const { runId, outcome, options } = await runWithRemote(repository.remote, branch, PAST);
 
-    expect(outcome.ok).toBe(false);
-    if (outcome.ok) return;
-    expect(outcome.error).toContain("Publish stage failed");
-    expect(outcome.error).not.toContain(options.runnerGitHubToken);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    // A permanent publish failure ends the run as a failed result that names the publish stage.
+    const failed = outcome.value as { status: string; artifacts: Record<string, string> };
+    expect(failed).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(failed.artifacts.message).toContain("Publish stage failed");
+    expect(failed.artifacts.message).not.toContain(options.runnerGitHubToken);
     expect(remoteBranches(repository.remote)).toEqual([]);
     expect(await countLabeled(runId)).toEqual(ZERO);
   }, 900_000);
@@ -99,10 +102,13 @@ describe.skipIf(!DOCKER_ENABLED)("credential revocation drill on real Docker", (
     const branch = "aidd/owner-repo-1-rejected";
     const { runId, outcome, options } = await runWithRemote(rejecting, branch);
 
-    expect(outcome.ok).toBe(false);
-    if (outcome.ok) return;
-    expect(outcome.error).toContain("Publish stage failed");
-    expect(outcome.error).not.toContain(options.runnerGitHubToken);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    // A permanent publish failure ends the run as a failed result that names the publish stage.
+    const failed = outcome.value as { status: string; artifacts: Record<string, string> };
+    expect(failed).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(failed.artifacts.message).toContain("Publish stage failed");
+    expect(failed.artifacts.message).not.toContain(options.runnerGitHubToken);
     expect(remoteBranches(rejecting)).toEqual([]);
     expect(remoteBranches(repository.remote)).toEqual([]);
     expect(await countLabeled(runId)).toEqual(ZERO);
