@@ -10,6 +10,7 @@ import {
   Controller,
   FileRunArtifacts,
   FileRunStore,
+  LEGACY_PULL_REQUEST_BASE,
   RepositoryConfigTable,
   type PullRequestPolicySource,
   type RepositoryConfigLoader,
@@ -165,7 +166,8 @@ export class GitWorkspaceManager {
   }
 
   /**
-   * Fetches the run's base branch (the repository's default branch for requests written before #16) from origin into a throwaway bare repository, then
+   * Fetches the run's base branch (the repository's default branch for requests written before
+   * base_branch existed) from origin into a throwaway bare repository, then
    * writes that base commit as one bundle under the run's directory. Only the bundle and a record
    * with its digest leave this function. The source tree is read, never checked out or written.
    */
@@ -558,14 +560,22 @@ async function gatedTick(
   await verifyImages(config);
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   const repositoryConfigs = await system.repositoryConfigs.load();
-  await Promise.all(config.repositories.map(async (repository) => {
+  const beforeDispatch = await readStatuses(system.stateDirectory);
+  // A retried run publishes to its pinned base branch, so that branch is gated too, even if its repository's config is invalid now.
+  const targets = new Map<string, { repository: string; branch: string }>();
+  const addTarget = (repository: string, branch: string): void => { targets.set(JSON.stringify([repository, branch]), { repository, branch }); };
+  for (const repository of config.repositories) {
     const resolution = repositoryConfigs.get(repository);
     if (resolution === undefined) throw new Error(`Dispatch refused: no repository configuration was loaded for ${repository}`);
-    // An invalid config blocks that repository's Issues at dispatch; its ruleset is not checked here.
-    if (!resolution.ok) return;
-    await system.pullRequestPolicy.assertPullRequestRequired(repository, resolution.base_branch);
-  }));
-  const beforeDispatch = await readStatuses(system.stateDirectory);
+    // An invalid config blocks that repository's Issues at dispatch; it has no base branch of its own to check.
+    if (resolution.ok) addTarget(repository, resolution.base_branch);
+  }
+  for (const record of beforeDispatch.records) {
+    if (record.state === "retry_wait" && record.request !== undefined) {
+      addTarget(record.request.task.repository, record.request.workspace.base_branch ?? LEGACY_PULL_REQUEST_BASE);
+    }
+  }
+  await Promise.all([...targets.values()].map(({ repository, branch }) => system.pullRequestPolicy.assertPullRequestRequired(repository, branch)));
   runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));
   runFailures.push(...(await resumeRetryWaitRuns(system.controller, beforeDispatch.records)).map(describeRunFailure));
   await system.controller.tick();

@@ -548,6 +548,63 @@ describe("production command gate", () => {
     expect(calls).toEqual(["protect:owner/repo:develop", "tick"]);
   });
 
+  it.each([
+    {
+      name: "a retry_wait run pinned to a base branch of a repository whose config is now invalid",
+      resolution: { ok: false, errors: ["bad"], blob_sha: "b2" } as RepositoryConfigResolution,
+      request: { task: { repository: "owner/repo" }, workspace: { base_branch: "develop" } },
+      expected: ["protect:owner/repo:develop", "retry:run-retry", "tick"],
+    },
+    {
+      name: "a legacy retry_wait run without base_branch",
+      resolution: { ok: false, errors: ["bad"], blob_sha: "b2" } as RepositoryConfigResolution,
+      request: { task: { repository: "owner/repo" }, workspace: {} },
+      expected: ["protect:owner/repo:main", "retry:run-retry", "tick"],
+    },
+    {
+      name: "a retry_wait run pinned to the resolved base branch (checked once)",
+      resolution: { ok: true, base_branch: "develop", limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 }, blob_sha: "b1" } as RepositoryConfigResolution,
+      request: { task: { repository: "owner/repo" }, workspace: { base_branch: "develop" } },
+      expected: ["protect:owner/repo:develop", "retry:run-retry", "tick"],
+    },
+  ])("checks the ruleset before retry for $name", async ({ resolution, request, expected }) => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-retry-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    await writeFile(join(stateDirectory, "retry.json"), JSON.stringify({
+      run_id: "run-retry",
+      state: "retry_wait",
+      state_changed_at: "2026-08-01T00:00:01.000Z",
+      runner_cleanup_completed: true,
+      request,
+    }));
+    const calls: string[] = [];
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => config, verifyImages: imagesPinned,
+      compose: () => ({
+        controller: {
+          reconcile: async () => undefined,
+          retry: async (runId: string) => { calls.push(`retry:${runId}`); },
+          tick: async () => { calls.push("tick"); },
+        } as never,
+        pullRequestPolicy: {
+          assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
+        },
+        repositoryConfigs: { load: async () => new Map<string, RepositoryConfigResolution>([["owner/repo", resolution]]) },
+        stateDirectory,
+      }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(calls).toEqual(expected);
+  });
+
   it("refuses a RunRecord that lacks state_changed_at instead of crashing the ordering", async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-untimed-record-")));
     temporaryDirectories.push(directory);

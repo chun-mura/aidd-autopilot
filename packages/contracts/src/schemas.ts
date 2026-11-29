@@ -53,7 +53,7 @@ export const runRequestSchema = {
       required: ["branch", "artifact_dir"],
       properties: {
         working_dir: nonEmptyString, branch: nonEmptyString, artifact_dir: nonEmptyString,
-        /** Branch the workspace starts from and the pull request targets. Absent on requests written before #16. */
+        /** Branch the workspace starts from and the pull request targets. Absent on requests written before base_branch existed. */
         base_branch: nonEmptyString,
       },
     },

@@ -8,8 +8,8 @@ import { transition } from "./state.js";
 
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 15 * 60_000;
-/** PR base for requests written before repository configs existed (#16). */
-const LEGACY_PULL_REQUEST_BASE = "main";
+/** PR base for requests written before base_branch existed. */
+export const LEGACY_PULL_REQUEST_BASE = "main";
 const SIZE_CONFLICT_MESSAGE = "Issue has conflicting size labels (aidd:size-*). Keep exactly one size label, then requeue.";
 
 export interface ControllerDependencies {
@@ -24,7 +24,7 @@ export interface ControllerDependencies {
   limits: RunRequest["limits"];
   /**
    * The repository's resolved `.aidd/autopilot.json`, loaded once per tick by the dispatch gate. Production
-   * always provides it. Without it, runs use `limits` and carry no base branch (the pre-#16 behavior).
+   * always provides it. Without it, runs use `limits` and carry no base branch (the behavior before base_branch existed).
    */
   repositoryConfig?: (repository: string) => RepositoryConfigResolution;
   workspace: (task: TaskRef, runId: string) => RunRequest["workspace"];
