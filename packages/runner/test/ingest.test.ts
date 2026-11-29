@@ -340,6 +340,14 @@ describe("ingestRun", () => {
     expect(reasons).toContain("auto-exec-path:.vscode/tasks.json");
   });
 
+  it("rejects a change to the repository config but not to other files under .aidd", async () => {
+    const run = await produceRun({ roots, branchFiles: { ".aidd/autopilot.json": "{}\n" } });
+    expect(reasonsOf(await expectReject(run))).toContain("auto-exec-path:.aidd/autopilot.json");
+
+    const other = await produceRun({ roots, branchFiles: { ".aidd/notes.md": "x\n" } });
+    expect((await ingestRun(optionsFor(other))).verdict).toBe("accept");
+  });
+
   it("uses configured auto-executed patterns instead of the defaults when given", async () => {
     const run = await produceRun({ roots, branchFiles: { ".github/workflows/ci.yml": "on: push\n" } });
 
