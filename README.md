@@ -443,8 +443,9 @@ CI が確かめること:
 - `scripts/check-vendor.sh` (fresh checkout の vendor の検査)。`build-image.sh` と同じ実装で、vendor のファイルの
   削除・追加・変更はすべて失敗になる (`tests/e2e/check-vendor.test.ts`)
 - `scripts/check-home-paths.sh` (追跡しているファイルに `/Users/<名前>/`・`/home/<名前>/`・`-Users-<名前>-` の形が無いこと)。
-  手元でも同じコマンドで実行できる。伏せ字 (`<USER>` など)・`~`・個人でない名前 (`user`・`runner`・image のアカウントなど) は許し、
-  第三者の写しである `image/vendor/superpowers` は見ない (`tests/e2e/check-home-paths.test.ts`)
+  手元でも同じコマンドで実行できる。伏せ字 (`<USER>`・`$USER` など)・`~`・個人でない名前 (`user`・`runner`・image のアカウントなど) は許し、
+  第三者の写しである `image/vendor/superpowers` は見ない。バイナリも検査し、ファイルを列挙・読み取りできないときは
+  0 ではなく 2 で終わる (`tests/e2e/check-home-paths.test.ts`)
 
 CI が確かめないこと:
 

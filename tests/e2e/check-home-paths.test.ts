@@ -64,8 +64,12 @@ describe("scripts/check-home-paths.sh", () => {
     [
       "the dashed form of a Claude Code temporary directory",
       `SCRATCH=/private/tmp/claude-501/${dashed("carol")}workspace-repo/scratchpad\n`,
-      dashed("carol"),
+      dashed("carol").slice(0, -1),
     ],
+    ["a name with a non-ASCII character", `${linuxHome("山田")}notes\n`, linuxHome("山田")],
+    ["a name that starts with an underscore", `${linuxHome("_dave")}notes\n`, linuxHome("_dave")],
+    // The dashed form cannot show where a name ends, so an allowed name at its start does not let it pass.
+    ["a dashed name that starts with an allowed name", `${dashed("runner-smith")}workspace\n`, dashed("runner").slice(0, -1)],
   ])("fails on %s and names the file, line and match", (_name, content, match) => {
     track("docs/plan.md", `first line\n${content}`);
 
@@ -75,8 +79,44 @@ describe("scripts/check-home-paths.sh", () => {
     expect(result.stderr).toContain(`docs/plan.md:2:${match}`);
   });
 
+  it("names the file when it is the only tracked file", () => {
+    git("rm", "--quiet", "--cached", "README.md");
+    track("only.md", `${macHome("alice")}\n`);
+
+    const result = runCheck(workspace);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`only.md:1:${macHome("alice")}`);
+  });
+
+  it("fails on a path inside a binary file", () => {
+    track("data.bin", `bin\0${macHome("erin")}\n`);
+
+    const result = runCheck(workspace);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`data.bin:1:${macHome("erin")}`);
+  });
+
+  it("exits 2, not 0, outside a git work tree", () => {
+    const result = runCheck(mkdtempSync(join(scratch, "not-a-repo-")));
+
+    expect(result.status).toBe(2);
+  });
+
+  it("exits 2, not 0, when a tracked file is missing from the work tree", () => {
+    track("docs/plan.md", `${macHome("alice")}\n`);
+    rmSync(join(workspace, "docs/plan.md"));
+
+    const result = runCheck(workspace);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("docs/plan.md");
+  });
+
   it.each([
     ["a masked name", `${macHome("<USER>")}workspace and ${dashed("<USER>")}workspace\n`],
+    ["a shell variable", `${linuxHome("$USER")}notes and ${macHome("${USER}")}notes\n`],
     ["a masked Japanese name", `${linuxHome("<名前>")}notes\n`],
     ["a tilde path", "cd ~/workspace/repo\n"],
     ["a placeholder or runner-image account", `${linuxHome("user")} ${macHome("runner")} ${linuxHome("workflow")}\n`],
