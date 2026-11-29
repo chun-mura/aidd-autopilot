@@ -46,6 +46,7 @@ export function stagedOptions(input: StagedOptionsInput): StagedRunnerOptions {
     modelToken: input.modelToken,
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
     runnerGitHubCredential: async () => ({ token: input.runnerGitHubToken, expires_at: "2099-01-01T00:00:00Z" }),
+    revokeRunnerGitHubCredential: async () => undefined,
     testing: { localPublishRemote: input.fixture.remote },
     ...(input.commandRunner === undefined ? {} : { commandRunner: input.commandRunner }),
     ...(input.environment === undefined ? {} : { environment: input.environment }),

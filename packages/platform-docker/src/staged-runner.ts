@@ -190,6 +190,13 @@ export interface StagedRunnerOptions {
    * goes to the publish stage on stdin only.
    */
   runnerGitHubCredential: (repository: string) => Promise<RunnerGitHubCredential>;
+  /**
+   * Revokes the credential once the publish stage has finished or was refused before it started. A
+   * failed revocation is reported through `warn` without the token and does not change the run outcome.
+   */
+  revokeRunnerGitHubCredential: (credential: RunnerGitHubCredential) => Promise<void>;
+  /** Operator warnings that do not change a run's outcome. Defaults to stderr. */
+  warn?: (message: string) => void;
   /** Shadow runs never publish a branch. */
   shadowMode?: boolean;
   commandRunner?: CommandRunner;
@@ -679,17 +686,25 @@ export class StagedDockerRunner implements RunnerLauncher {
     // runStage checks the stop again; this check keeps a credential from being issued under a stop.
     if (await this.options.emergencyStopRequested?.("publish") === true) throw new EmergencyStopError("publish");
     const credential = await this.issueRunnerCredential(context);
-    const result = await this.withProxy(context, "publish", this.options.egress.publish, (proxy) => this.runStage(
-      context,
-      this.publishSpec(context, proxy, publishDirectory, tip, credential),
-    ));
+    let result: Awaited<ReturnType<StagedDockerRunner["runStage"]>>;
+    try {
+      this.assertCredentialLifetime(credential);
+      result = await this.withProxy(context, "publish", this.options.egress.publish, (proxy) => this.runStage(
+        context,
+        this.publishSpec(context, proxy, publishDirectory, tip, credential),
+      ));
+    } finally {
+      await this.options.revokeRunnerGitHubCredential(credential).catch((error: unknown) => {
+        (this.options.warn ?? warnOnStderr)(`Runner GitHub credential for run ${context.runId} could not be revoked: ${this.causeOf(error, context)}`);
+      });
+    }
     if (result.exitCode !== 0) {
       const outcome = result.outcome === "" ? "" : ` (${result.outcome})`;
       throw new PermanentRunnerError(`Publish stage failed with exit ${result.exitCode}${outcome}`);
     }
   }
 
-  /** Issues the run's credential and refuses one that could expire while the publish stage is still allowed to run. */
+  /** Issues the run's credential and registers its token for argument checks and redaction. */
   private async issueRunnerCredential(context: RunContext): Promise<RunnerGitHubCredential> {
     let credential: RunnerGitHubCredential;
     try {
@@ -698,11 +713,15 @@ export class StagedDockerRunner implements RunnerLauncher {
       throw new PermanentRunnerError(`Runner GitHub credential could not be issued: ${this.causeOf(error, context)}`);
     }
     context.secrets.push(credential.token);
+    return credential;
+  }
+
+  /** Refuses a credential that could expire while the publish stage is still allowed to run. */
+  private assertCredentialLifetime(credential: RunnerGitHubCredential): void {
     const requiredUntil = this.now().getTime() + this.publishTimeoutMs() + CREDENTIAL_EXPIRY_MARGIN_MS;
     if (!(Date.parse(credential.expires_at) > requiredUntil)) {
       throw new PermanentRunnerError("Runner GitHub credential expires before the publish stage could finish");
     }
-    return credential;
   }
 
   private publishTimeoutMs(): number {
@@ -1056,6 +1075,10 @@ function isRetryableBeforeAgent(context: RunContext, error: unknown): boolean {
 function asPermanent(error: unknown): Error {
   if (error instanceof PermanentRunnerError) return error;
   return new PermanentRunnerError(error instanceof Error ? error.message : "Runner pipeline failed");
+}
+
+function warnOnStderr(message: string): void {
+  process.stderr.write(`${message}\n`);
 }
 
 function resourceRunIdFor(runId: string): string {

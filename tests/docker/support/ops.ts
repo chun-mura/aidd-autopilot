@@ -82,6 +82,7 @@ export function drillOptions(input: {
     modelToken: fakeSecret(),
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
     runnerGitHubCredential: async () => ({ token: runnerToken, expires_at: expiresAt }),
+    revokeRunnerGitHubCredential: async () => undefined,
     testing: { localPublishRemote: input.remote },
   };
 }

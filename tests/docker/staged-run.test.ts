@@ -139,6 +139,7 @@ function smokeOptions(image: string, artifactRoot: string, remote: string): Stag
     modelToken: MODEL_SECRET,
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
     runnerGitHubCredential: async () => ({ token: GITHUB_SECRET, expires_at: "2099-01-01T00:00:00Z" }),
+    revokeRunnerGitHubCredential: async () => undefined,
     testing: { localPublishRemote: remote },
   };
 }

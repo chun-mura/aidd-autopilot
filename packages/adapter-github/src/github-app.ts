@@ -6,21 +6,20 @@ export type GitHubPermissions = Readonly<Record<string, GitHubPermissionLevel>>;
 
 /**
  * The controller's own token: labels and comments (issues), pull requests, the default-branch config
- * file (contents read), ruleset bypass actors, which GitHub returns only to a caller with write access
- * to the ruleset (administration write), and CI results for follow-up runs (actions read).
+ * file (contents read), and ruleset bypass actors, which GitHub returns only to a caller with write
+ * access to the ruleset (administration write).
  */
 export const CONTROLLER_PERMISSIONS: GitHubPermissions = Object.freeze({
   issues: "write",
   pull_requests: "write",
   contents: "read",
   administration: "write",
-  actions: "read",
 });
 
 /** The publish stage's token: push to the working branch of the one run repository. */
 export const RUNNER_PERMISSIONS: GitHubPermissions = Object.freeze({ contents: "write" });
 
-/** GitHub adds metadata read to every installation token. */
+/** GitHub grants metadata read to every installation token; a response may or may not list it. */
 const IMPLICIT_PERMISSIONS: GitHubPermissions = Object.freeze({ metadata: "read" });
 
 const API_BASE_URL = "https://api.github.com";
@@ -38,7 +37,12 @@ export interface InstallationCredential {
 
 export interface GitHubAppOptions {
   appId: number;
-  privateKey: KeyObject;
+  /**
+   * Reads and validates the private key. Called on first use, not at construction, so commands that
+   * never talk to GitHub (stop, status, resume, prune, container cleanup) keep working with a bad key file.
+   * A successful read is kept; a failed one is tried again next time.
+   */
+  privateKey: () => Promise<KeyObject>;
   /** Installation id per repository owner (user or organization login). */
   installations: Readonly<Record<string, number>>;
   /** Every repository the controller serves. Tokens are scoped to these and no others. */
@@ -56,17 +60,18 @@ export class GitHubApp {
   private readonly fetch: typeof globalThis.fetch;
   private readonly now: () => Date;
   private readonly controllerTokens = new Map<string, Promise<{ token: string; expiresAtMs: number }>>();
+  private key: Promise<KeyObject> | undefined;
 
   constructor(private readonly options: GitHubAppOptions) {
     if (!Number.isInteger(options.appId) || options.appId < 1) throw new Error("GitHub App id must be a positive integer");
-    if (options.privateKey.type !== "private") throw new Error("GitHub App key must be a private key");
     options.repositories.forEach(parseRepository);
     this.fetch = options.fetch ?? globalThis.fetch;
     this.now = options.now ?? (() => new Date());
   }
 
   /** RS256 JWT for the App itself. Backdated for clock drift and valid for under ten minutes, as GitHub requires. */
-  appJwt(): string {
+  async appJwt(): Promise<string> {
+    const privateKey = await this.privateKey();
     const issuedAt = Math.floor(this.now().getTime() / 1000);
     const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
     const payload = base64url(JSON.stringify({
@@ -74,8 +79,29 @@ export class GitHubApp {
       iat: issuedAt - JWT_BACKDATE_SECONDS,
       exp: issuedAt + JWT_LIFETIME_SECONDS,
     }));
-    const signature = sign("sha256", Buffer.from(`${header}.${payload}`), this.options.privateKey).toString("base64url");
+    const signature = sign("sha256", Buffer.from(`${header}.${payload}`), privateKey).toString("base64url");
     return `${header}.${payload}.${signature}`;
+  }
+
+  /** Revokes an installation token with that token. A refusal is reported by HTTP status only. */
+  async revokeInstallationToken(token: string): Promise<void> {
+    const response = await this.fetch(`${API_BASE_URL}/installation/token`, {
+      method: "DELETE",
+      headers: { accept: "application/vnd.github+json", authorization: `token ${token}`, "x-github-api-version": "2022-11-28" },
+    });
+    if (response.status !== 204) throw new Error(`GitHub installation token revocation failed with HTTP ${response.status}`);
+  }
+
+  private privateKey(): Promise<KeyObject> {
+    if (this.key === undefined) {
+      const loading = this.options.privateKey().then((key) => {
+        if (key.type !== "private") throw new Error("GitHub App key must be a private key");
+        return key;
+      });
+      this.key = loading;
+      loading.catch(() => { if (this.key === loading) this.key = undefined; });
+    }
+    return this.key;
   }
 
   /** The controller's token for `owner`'s installation, from the in-memory cache while it has time left. */
@@ -118,7 +144,7 @@ export class GitHubApp {
       method: "POST",
       headers: {
         accept: "application/vnd.github+json",
-        authorization: `Bearer ${this.appJwt()}`,
+        authorization: `Bearer ${await this.appJwt()}`,
         "content-type": "application/json",
         "x-github-api-version": "2022-11-28",
       },
@@ -138,18 +164,19 @@ export class GitHubApp {
       throw new Error("GitHub App returned an installation token without a valid expiry");
     }
     if (Date.parse(value.expires_at) <= this.now().getTime()) throw new Error("GitHub App returned an installation token that has already expired");
-    const expected = { ...permissions, ...IMPLICIT_PERMISSIONS };
     const granted = isRecord(value.permissions) ? value.permissions : {};
-    const grantedKeys = Object.keys(granted).sort();
-    if (grantedKeys.join() !== Object.keys(expected).sort().join() || grantedKeys.some((key) => granted[key] !== expected[key])) {
-      throw new Error("GitHub App installation token does not carry exactly the requested permissions");
-    }
+    const allowed: Record<string, string> = { ...permissions, ...IMPLICIT_PERMISSIONS };
+    const exact = Object.keys(permissions).every((key) => granted[key] === permissions[key])
+      && Object.keys(granted).every((key) => granted[key] === allowed[key]);
+    if (!exact) throw new Error("GitHub App installation token does not carry exactly the requested permissions");
     const scoped = Array.isArray(value.repositories) ? value.repositories : undefined;
-    const scopedNames = scoped?.map((repository) => isRecord(repository) ? repository.full_name : undefined);
-    const expectedNames = repositories.map((repo) => `${owner}/${repo}`);
+    const scopedNames = scoped?.map((repository) => isRecord(repository) && typeof repository.full_name === "string" ? repository.full_name.toLowerCase() : undefined);
+    const expectedNames = new Set(repositories.map((repo) => `${owner}/${repo}`.toLowerCase()));
+    const scopedSet = new Set(scopedNames);
     if (scopedNames === undefined
-      || scopedNames.length !== expectedNames.length
-      || !scopedNames.every((name) => typeof name === "string" && expectedNames.some((expectedName) => expectedName.toLowerCase() === name.toLowerCase()))) {
+      || scopedSet.size !== scopedNames.length
+      || scopedSet.size !== expectedNames.size
+      || ![...expectedNames].every((name) => scopedSet.has(name))) {
       throw new Error("GitHub App installation token is not scoped to exactly the requested repositories");
     }
     return { token: value.token, expires_at: value.expires_at };

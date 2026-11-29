@@ -13,8 +13,12 @@ export interface EgressAllowlist {
 
 export interface GitHubAppConfig {
   appId: number;
-  /** Read once from the owner-only key file. A KeyObject never serializes its key material. */
-  privateKey: KeyObject;
+  /**
+   * Absolute path of the owner-only key file. Only the path is checked at load: the key is read when a
+   * token is first needed and by the release gate, so stop, status, resume, prune, and container cleanup
+   * keep working while the key file is bad.
+   */
+  privateKeyPath: string;
   /** Installation id per repository owner. */
   installations: Record<string, number>;
 }
@@ -113,7 +117,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   if (repositories.length === 0 || !repositories.every(isRepository)) throw new Error("At least one valid repository is required");
   const repositoryWorkspaces = workspaceMappings(value.repository_workspaces, repositories);
   const repositoryModelDataPolicies = modelDataPolicies(value.repository_model_data_policies, repositories);
-  const githubApp = await githubAppConfig(value.github_app, repositories);
+  const githubApp = githubAppConfig(value.github_app, repositories);
   const runnerModelToken = credential(value.runner_model_token, "runner model credential");
   const runnerModelAuthMode = value.runner_model_auth_mode;
   if (runnerModelAuthMode !== "oauth" && runnerModelAuthMode !== "api_key") {
@@ -220,14 +224,14 @@ function credential(value: unknown, name: string): string {
   return value;
 }
 
-async function githubAppConfig(value: unknown, repositories: readonly string[]): Promise<GitHubAppConfig> {
+function githubAppConfig(value: unknown, repositories: readonly string[]): GitHubAppConfig {
   if (!isRecord(value)) throw new Error("github_app is required: app_id, private_key_path, and installations");
   for (const key of Object.keys(value)) {
     if (!["app_id", "private_key_path", "installations"].includes(key)) throw new Error(`github_app has unknown key: ${key}`);
   }
   const appId = value.app_id;
   if (!Number.isInteger(appId) || (appId as number) < 1) throw new Error("github_app.app_id must be a positive integer");
-  const privateKey = await readPrivateKey(absolutePath(value.private_key_path, "github_app.private_key_path"));
+  const privateKeyPath = absolutePath(value.private_key_path, "github_app.private_key_path");
   if (!isRecord(value.installations)) throw new Error("github_app.installations must map every repository owner to an installation id");
   const owners = [...new Set(repositories.map((repository) => repository.split("/")[0]!))].sort();
   const configured = Object.keys(value.installations).sort();
@@ -240,11 +244,14 @@ async function githubAppConfig(value: unknown, repositories: readonly string[]):
     if (!Number.isInteger(id) || (id as number) < 1) throw new Error(`github_app.installations.${owner} must be a positive integer`);
     installations[owner] = id as number;
   }
-  return { appId: appId as number, privateKey, installations };
+  return { appId: appId as number, privateKeyPath, installations };
 }
 
-/** The key file must be a regular file, not a link, owned by the controller user and closed to group and others. */
-async function readPrivateKey(path: string): Promise<KeyObject> {
+/**
+ * Reads the App private key. The file must be a regular file, not a link, owned by the controller user
+ * and closed to group and others, and hold an RSA key. A KeyObject never serializes its key material.
+ */
+export async function readGitHubAppPrivateKey(path: string): Promise<KeyObject> {
   let text: string;
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);

@@ -129,20 +129,25 @@ artifacts, or logs. They are sent on stdin as a single JSON line to the one stag
 Use distinct least-privilege credentials:
 
 - GitHub App: one App, whose private key file is owner-only (mode 0600 or 0400, owned by the
-  controller user, not a symbolic link) and is read once at config load into a `KeyObject`. The
-  controller signs an RS256 JWT with it and mints installation access tokens itself
+  controller user, not a symbolic link). Config load checks only the path; the key is read and
+  validated into a `KeyObject` by the `release_config` dispatch gate and on the first token mint, so a
+  bad key blocks dispatch while stop, status, resume, prune, reconciliation, and container cleanup keep
+  working (cleanup that writes to GitHub fails until the key is fixed). The controller signs an RS256 JWT with it and mints installation access tokens itself
   (`packages/adapter-github/src/github-app.ts`). No PAT path exists;
 - controller token: an installation token scoped to the configured repositories of that owner with
-  `CONTROLLER_PERMISSIONS` (Issues and pull requests write, Contents read, Administration write,
-  Actions read). Administration write is there because GitHub returns ruleset `bypass_actors` only to
+  `CONTROLLER_PERMISSIONS` (Issues and pull requests write, Contents read, Administration write).
+  Administration write is there because GitHub returns ruleset `bypass_actors` only to
   a caller with write access to the ruleset; Metadata read alone cannot satisfy the production release
-  gate. Rulesets inherited from an organization also need the App's organization Administration
-  permission, which is not requested; without it the gate falls through to classic protection. The
+  gate. Rulesets inherited from an organization may also need the App's organization Administration
+  permission, which is not requested (unverified on real GitHub); either way the gate fails closed. The
   token is cached in memory per owner and refreshed 10 minutes before expiry; it is never written to
   disk, logged, or passed to a container;
 - runner token: minted per run right before the publish stage (after the emergency-stop check), scoped
   with `repositories: [<repo>]` and `permissions: { contents: "write" }` only, and never cached. A
-  response whose permissions or repositories differ from the request is refused. If the token's
+  response whose permissions or repositories differ from the request is refused (metadata read may be
+  listed or omitted). After the publish stage ends, or when it is refused before starting, the token is
+  revoked with `DELETE /installation/token`; a failed revocation is warned without the token and does
+  not change the run outcome. If the token's
   `expires_at` does not cover the publish stage timeout plus a 60-second margin, or minting fails, the
   publish stage does not start; no other credential is tried. Never add the App to a ruleset bypass list;
 - model token: runner-only OAuth token or API key. The claude child process can read it, so use a

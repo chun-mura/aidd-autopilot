@@ -45,8 +45,14 @@ installation access token (有効期限1時間) を自分で発行する。
 - runner の token: publish stage の直前に run ごとに発行する。その run の repository 1つだけ、
   Contents Read+Write だけに絞る (`repositories: [<repo>]`、`permissions: {"contents": "write"}`)。
   publish stage にだけ stdin で渡す。agent stage が長くても、token の寿命はそこで減らない。
-  期限が publish stage の上限 (300秒) と余裕60秒より短ければ、publish stage を起動せずに run を止める
+  期限が publish stage の上限 (300秒) と余裕60秒より短ければ、publish stage を起動せずに run を止める。
+  publish stage が終わったあと (起動しなかった場合も) `DELETE /installation/token` で失効させる。
+  失効に失敗しても run の結果は変えず、token を含まない警告を stderr に出す
 - GitHub が返した token の権限と repository が要求と一致しなければ、その token は使わない
+  (GitHub が暗黙に付ける Metadata Read は、応答にあってもなくてもよい)
+- 秘密鍵は config の読み込み時には読まない。token が最初に要るときと、dispatch 前の release gate で読んで検査する。
+  鍵ファイルが壊れていても dispatch が止まるだけで、`status`・`stop`・`resume`・`prune`、
+  既存 run の reconcile とコンテナの片付けは動く (GitHub への書き込みが要る後始末は、鍵を直すまで失敗する)
 
 App に付与する repository permission (installation token はこの範囲からさらに絞って発行する):
 
@@ -56,12 +62,12 @@ App に付与する repository permission (installation token はこの範囲か
 | Pull requests | Read and write | controller | PR の作成と検索 |
 | Contents | Read and write | controller は Read、runner は Write | `.aidd/autopilot.json` の読み取り、作業 branch の push |
 | Administration | Read and write | controller | ruleset の `bypass_actors` は、ruleset に write できる呼び出し元にだけ返る |
-| Actions | Read | controller | CI 結果の取得 (#23 の follow-up run 用) |
 | Metadata | Read | 両方 | GitHub が必須にする |
 
 Workflows 権限は付けない。runner の token は `.github/workflows/` を変える push ができない。
 org / enterprise から継承した ruleset の `bypass_actors` は、App に Organization の Administration
-権限が無いと見えない。その場合 controller は classic protection の確認に進み、それも無ければ dispatch を拒否する。
+権限が無いと見えない可能性がある (実 GitHub では未確認)。release gate は bypass actor が空だと確かめられない
+ruleset を合格にしない (その場合は classic protection が条件を満たすときだけ通る) ので、どちらでも拒否側に倒れる。
 App を ruleset の bypass actor に入れない (入れると release gate が dispatch を拒否する)。
 
 作り方:
@@ -72,7 +78,7 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 2. 上表の repository permission を付ける。それ以外の権限と event は付けない
 3. 作成後の画面で App ID を控え、"Generate a private key" で秘密鍵 (PEM) をダウンロードする
 4. 秘密鍵を controller の利用者だけが読める場所に置く。controller は symlink、group / other に読める鍵、
-   別の利用者が所有する鍵を拒否する:
+   別の利用者が所有する鍵を release gate で拒否する:
 
    ```bash
    install -m 600 ~/Downloads/<app-name>.*.private-key.pem ~/.aidd-autopilot/github-app.pem
@@ -302,6 +308,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 - runner token は publish の直前に発行する。発行できない、または publish stage が終わる前に切れる token
   しか得られなければ、その run は push せずに止まる。別の credential には切り替えない
 - App の秘密鍵を作り直すと、古い鍵では controller も runner も token を発行できなくなる
+- runner token は publish のあとに失効させる。失効に失敗しても最長1時間で切れる
 
 ## 設定項目 (config.json)
 
@@ -311,7 +318,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | repository_workspaces | (必須) | 各 repository と基準 checkout 絶対パスの対応。origin を照合し、run ごとに固定コピーを作る |
 | repository_model_data_policies | (必須) | 各 repository の `classification`・`approved_by`・`approved_on` (`YYYY-MM-DD`)。repository と過不足なく1対1で対応させる。release gate はこれが無い repository を dispatch しない |
 | github_app.app_id | (必須) | GitHub App の App ID (正の整数)。作り方は [GitHub App](#github-app) |
-| github_app.private_key_path | (必須) | App の秘密鍵 (RSA、PEM) の絶対パス。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可) |
+| github_app.private_key_path | (必須) | App の秘密鍵 (RSA、PEM) の絶対パス。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は release gate と最初の token 発行で検査する |
 | github_app.installations | (必須) | owner ごとの installation id。`repositories` の owner と過不足なく対応させる |
 | runner_model_token | (必須) | runner 専用のモデル credential。agent stage にだけ stdin で渡す |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |

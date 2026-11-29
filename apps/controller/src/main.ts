@@ -32,7 +32,7 @@ import {
   resourceRunId,
   type DockerOptions,
 } from "@aidd-autopilot/platform-docker";
-import { controllerArtifactLimits, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
+import { controllerArtifactLimits, loadConfig, readGitHubAppPrivateKey, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 import { firstRefusedGate, localDispatchGates } from "./dispatch-gates.js";
 import { renderStatusReport } from "./status-report.js";
@@ -235,7 +235,12 @@ export async function prepareBaseBundle(input: {
 
 export function composeController(config: ControllerConfig, shadowMode = false): ControllerSystem {
   // One App: the controller's own token stays in this process; the runner gets a per-run token minted right before publish.
-  const githubApp = new GitHubApp({ ...config.githubApp, repositories: config.repositories });
+  const githubApp = new GitHubApp({
+    appId: config.githubApp.appId,
+    privateKey: () => readGitHubAppPrivateKey(config.githubApp.privateKeyPath),
+    installations: config.githubApp.installations,
+    repositories: config.repositories,
+  });
   const controllerToken = (owner: string) => githubApp.controllerToken(owner);
   const productionIssue = new GitHubIssueSource({ repositories: config.repositories, token: controllerToken });
   const branchProtection = new GitHubBranchProtection({ token: controllerToken });
@@ -277,6 +282,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     modelToken: config.runnerModelToken,
     modelEnvironmentName: config.runnerModelAuthMode === "oauth" ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY",
     runnerGitHubCredential: (repository) => githubApp.mintRunnerCredential(repository),
+    revokeRunnerGitHubCredential: (credential) => githubApp.revokeInstallationToken(credential.token),
     shadowMode,
   });
   const runner = new PreparingRunnerLauncher(staged, workspaceManager);

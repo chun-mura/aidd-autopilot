@@ -1,4 +1,4 @@
-import { generateKeyPairSync, verify } from "node:crypto";
+import { generateKeyPairSync, verify, type KeyObject } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   CONTROLLER_PERMISSIONS,
@@ -25,6 +25,7 @@ class FakeGitHub {
   status = 201;
   override: Record<string, unknown> = {};
   expiresAt = IN_ONE_HOUR;
+  revokeStatus = 204;
 
   readonly fetch: typeof globalThis.fetch = async (input, init) => {
     const url = String(input);
@@ -44,6 +45,7 @@ class FakeGitHub {
         ...this.override,
       }), { status: 201, headers: { "content-type": "application/json" } });
     }
+    if (url === "https://api.github.com/installation/token") return new Response(null, { status: this.revokeStatus });
     if (url.startsWith("https://api.github.com/repos/")) {
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
     }
@@ -51,10 +53,10 @@ class FakeGitHub {
   };
 }
 
-function app(github: FakeGitHub, now: () => Date = () => NOW): GitHubApp {
+function app(github: FakeGitHub, now: () => Date = () => NOW, loadKey: () => Promise<KeyObject> = async () => privateKey): GitHubApp {
   return new GitHubApp({
     appId: 123,
-    privateKey,
+    privateKey: loadKey,
     installations: { acme: 77, other: 88 },
     repositories: ["acme/widgets", "acme/gadgets", "other/tools"],
     fetch: github.fetch,
@@ -67,8 +69,8 @@ function decodeSegment(segment: string): Record<string, unknown> {
 }
 
 describe("GitHubApp", () => {
-  it("signs an RS256 app JWT that GitHub accepts: issuer, backdated iat, and an expiry under ten minutes", () => {
-    const jwt = app(new FakeGitHub()).appJwt();
+  it("signs an RS256 app JWT that GitHub accepts: issuer, backdated iat, and an expiry under ten minutes", async () => {
+    const jwt = await app(new FakeGitHub()).appJwt();
     const [header, payload, signature] = jwt.split(".");
 
     expect(decodeSegment(header!)).toEqual({ alg: "RS256", typ: "JWT" });
@@ -110,12 +112,60 @@ describe("GitHubApp", () => {
     ["another repository", { repositories: [{ name: "gadgets", full_name: "acme/gadgets" }] }],
     ["more than one repository", { repositories: [{ name: "widgets", full_name: "acme/widgets" }, { name: "gadgets", full_name: "acme/gadgets" }] }],
     ["no repository list", { repositories: undefined, repository_selection: "all" }],
+    ["the same repository twice", { repositories: [{ name: "widgets", full_name: "acme/widgets" }, { name: "widgets", full_name: "acme/widgets" }] }],
     ["a malformed token", { token: "has spaces" }],
   ])("refuses a runner token whose response grants %s", async (_, override) => {
     const github = new FakeGitHub();
     github.override = override;
 
     await expect(app(github).mintRunnerCredential("acme/widgets")).rejects.toThrow(/GitHub App/);
+  });
+
+  it("accepts a token whose response omits the implicit metadata read", async () => {
+    const github = new FakeGitHub();
+    github.override = { permissions: { contents: "write" } };
+
+    await expect(app(github).mintRunnerCredential("acme/widgets")).resolves.toMatchObject({ token: "ghs_token1" });
+  });
+
+  it("refuses a controller token whose repositories repeat one name instead of naming each requested one", async () => {
+    const github = new FakeGitHub();
+    github.override = { repositories: [{ name: "widgets", full_name: "acme/widgets" }, { name: "widgets", full_name: "acme/widgets" }] };
+
+    await expect(app(github).controllerToken("acme")).rejects.toThrow("repositories");
+  });
+
+  it("reads the private key only when a token is first needed, keeps it, and tries again after a failed read", async () => {
+    const github = new FakeGitHub();
+    let reads = 0;
+    let broken = true;
+    const subject = app(github, () => NOW, async () => {
+      reads += 1;
+      if (broken) throw new Error("github_app.private_key_path must be owner-only");
+      return privateKey;
+    });
+    expect(reads).toBe(0);
+
+    await expect(subject.mintRunnerCredential("acme/widgets")).rejects.toThrow("owner-only");
+    expect(github.calls).toHaveLength(0);
+    broken = false;
+    await subject.mintRunnerCredential("acme/widgets");
+    await subject.mintRunnerCredential("acme/widgets");
+
+    expect(reads).toBe(2);
+  });
+
+  it("revokes an installation token with that token, and reports a refusal by status only", async () => {
+    const github = new FakeGitHub();
+    const subject = app(github);
+
+    await subject.revokeInstallationToken("ghs_token9");
+
+    expect(github.calls.at(-1)).toMatchObject({ url: "https://api.github.com/installation/token", method: "DELETE", headers: { authorization: "token ghs_token9" } });
+    github.revokeStatus = 401;
+    const error = await subject.revokeInstallationToken("ghs_token9").then(() => new Error("revoked"), (caught: unknown) => caught as Error);
+    expect(error.message).toContain("HTTP 401");
+    expect(error.message).not.toContain("ghs_token9");
   });
 
   it("refuses an installation token that has already expired or has no valid expiry", async () => {
@@ -155,7 +205,6 @@ describe("GitHubApp", () => {
       pull_requests: "write",
       contents: "read",
       administration: "write",
-      actions: "read",
     });
   });
 
