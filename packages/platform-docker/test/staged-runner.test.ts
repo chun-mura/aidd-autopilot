@@ -930,5 +930,5 @@ describe("StagedDockerRunner egress denial record", () => {
 
     expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 0 });
     expect(JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8"))).toMatchObject({ denied_count: 0, destinations: [] });
->  });
+  });
 });
