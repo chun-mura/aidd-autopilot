@@ -11,6 +11,8 @@ export type RunStage = (typeof RUN_STAGES)[number];
 export interface DockerOptions {
   commandRunner?: CommandRunner;
   runtime?: string;
+  /** argv[0] for the runtime. Unset keeps the command name, which is what plain docker expects. */
+  runtimeArgv0?: string | undefined;
   environment?: NodeJS.ProcessEnv;
 }
 
@@ -93,6 +95,7 @@ export async function teardownRun(runId: string, options: DockerOptions = {}): P
 export function runDocker(options: DockerOptions, arguments_: readonly string[], input?: string): Promise<CommandResult> {
   return (options.commandRunner ?? new ExecFileCommandRunner()).run({
     command: options.runtime ?? "docker",
+    argv0: options.runtimeArgv0,
     arguments: arguments_,
     environment: dockerHostEnvironment(options.environment ?? process.env),
     ...(input === undefined ? {} : { input }),

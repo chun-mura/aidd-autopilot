@@ -1,11 +1,22 @@
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { assertImagePins, checkImagePins, digestOf } from "../src/image-pins.js";
 import { runCli } from "../src/main.js";
+
+// Records the spawn options image-pins uses. execFile ignores argv0, so the spy is how the test sees it.
+const spawns = vi.hoisted(() => [] as Array<{ command: string; options: Record<string, unknown> }>);
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  const spawn = ((command: string, arguments_: readonly string[], options: Record<string, unknown>) => {
+    spawns.push({ command, options });
+    return original.spawn(command, [...arguments_], options);
+  }) as typeof original.spawn;
+  return { ...original, spawn };
+});
 
 const temporaryDirectories: string[] = [];
 
@@ -52,6 +63,19 @@ const STANDARD_TABLE = {
 };
 
 describe("image pins", () => {
+  it("starts the runtime with the configured argv0 and leaves argv0 unset when none is given", async () => {
+    const runtime = await fakeRuntime(STANDARD_TABLE);
+    spawns.length = 0;
+
+    await checkImagePins(runtime, [{ role: "runner", ref: RUNNER_ID }], "docker");
+    await checkImagePins(runtime, [{ role: "runner", ref: RUNNER_ID }]);
+
+    expect(spawns.map(({ command, options }) => [command, options.argv0])).toEqual([
+      [runtime, "docker"],
+      [runtime, undefined],
+    ]);
+  });
+
   it("accepts a bare digest that equals the local image ID and a reference with a matching repository digest", async () => {
     const runtime = await fakeRuntime(STANDARD_TABLE);
 

@@ -130,6 +130,8 @@ export interface StagedRunnerOptions {
   proxyImage: string;
   /** Absolute path of the container runtime binary. */
   runtime: string;
+  /** argv[0] for the runtime binary; see DockerOptions.runtimeArgv0. */
+  runtimeArgv0?: string | undefined;
   /** Directory that receives each run's verified artifacts: <artifactRoot>/<run_id>. */
   artifactRoot: string;
   egress: StagedRunnerEgress;
@@ -241,6 +243,7 @@ export class StagedDockerRunner implements RunnerLauncher {
     this.egress = new RunEgress({
       image: options.proxyImage,
       runtime: options.runtime,
+      runtimeArgv0: options.runtimeArgv0,
       commandRunner: this.commandRunner,
       environment: this.environment,
     });
@@ -677,6 +680,7 @@ export class StagedDockerRunner implements RunnerLauncher {
     try {
       exited = await this.commandRunner.run({
         command: this.options.runtime,
+        argv0: this.options.runtimeArgv0,
         arguments: argv,
         environment: this.dockerEnvironment(),
         ...(spec.stdin === undefined ? {} : { input: spec.stdin }),
@@ -850,7 +854,12 @@ export class StagedDockerRunner implements RunnerLauncher {
   }
 
   private dockerOptions() {
-    return { commandRunner: this.commandRunner, runtime: this.options.runtime, environment: this.environment };
+    return {
+      commandRunner: this.commandRunner,
+      runtime: this.options.runtime,
+      runtimeArgv0: this.options.runtimeArgv0,
+      environment: this.environment,
+    };
   }
 
   private docker(arguments_: readonly string[], input?: string): Promise<CommandResult> {

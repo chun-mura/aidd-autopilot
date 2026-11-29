@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   RUN_ID_LABEL,
   resourceRunId,
+  runDocker,
   runResourceNames,
   teardownRun,
   type CommandInvocation,
@@ -67,6 +68,23 @@ describe("runResourceNames", () => {
 
   it("uses the dev.aidd-autopilot.run-id label key", () => {
     expect(RUN_ID_LABEL).toBe("dev.aidd-autopilot.run-id");
+  });
+});
+
+describe("runDocker", () => {
+  it("passes the configured argv0 to the runtime and omits it when none is configured", async () => {
+    const commands = new FakeCommandRunner([
+      { exitCode: 0, stdout: "", stderr: "" },
+      { exitCode: 0, stdout: "", stderr: "" },
+    ]);
+
+    await runDocker({ commandRunner: commands, runtime: "/opt/runtime/xbin/docker-tools", runtimeArgv0: "docker" }, ["ps"]);
+    await runDocker({ commandRunner: commands, runtime: "/opt/runtime/xbin/docker-tools" }, ["ps"]);
+
+    expect(commands.invocations.map(({ command, argv0 }) => [command, argv0])).toEqual([
+      ["/opt/runtime/xbin/docker-tools", "docker"],
+      ["/opt/runtime/xbin/docker-tools", undefined],
+    ]);
   });
 });
 
