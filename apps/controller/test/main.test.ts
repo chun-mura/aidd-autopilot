@@ -243,7 +243,7 @@ describe("shadow execution", () => {
     const task = (await shadow.listQueued())[0]!;
 
     await shadow.markRunning(task);
-    await shadow.publishPullRequest(task, { branch: "aidd/1", title: "T", body: "B", idempotency_key: "run-1" });
+    await shadow.publishPullRequest(task, { branch: "aidd/1", base: "main", title: "T", body: "B", idempotency_key: "run-1" });
     await shadow.markDone(task, "shadow://pull-request/run-1", "run-1");
 
     expect(real.mutations).toEqual([]);

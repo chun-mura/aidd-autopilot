@@ -18,7 +18,7 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GITHUB_PULL_REQUEST_BASE_BRANCH, GitHubBranchProtection, GitHubIssueSource } from "@aidd-autopilot/adapter-github";
+import { GitHubBranchProtection, GitHubIssueSource } from "@aidd-autopilot/adapter-github";
 import {
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,
@@ -547,7 +547,7 @@ async function gatedTick(
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
     repository,
-    GITHUB_PULL_REQUEST_BASE_BRANCH,
+    "main",
   )));
   const beforeDispatch = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));

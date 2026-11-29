@@ -16,7 +16,6 @@ export { GitHubRepositoryConfigSource, REPOSITORY_CONFIG_MAX_BYTES } from "./git
 
 const AGENT_MARKER = "<!-- aidd-autopilot -->";
 const QUESTION_MARKER = "<!-- aidd-autopilot:question -->";
-export const GITHUB_PULL_REQUEST_BASE_BRANCH = "main";
 
 interface GitHubIssue {
   number: number;
@@ -265,7 +264,7 @@ export class GitHubIssueSource implements IssueSource {
         owner,
         repo,
         head: input.branch,
-        base: GITHUB_PULL_REQUEST_BASE_BRANCH,
+        base: input.base,
         title: input.title,
         body: `${input.body}\n\n${marker}`,
       },

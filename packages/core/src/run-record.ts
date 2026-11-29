@@ -45,6 +45,8 @@ export interface RunRecord {
   runner_cleanup_completed?: boolean;
   /** Approval in force when this run was dispatched. Retries keep the original approval. */
   model_data_policy?: ModelDataPolicy;
+  /** The repository config this run was dispatched with. `blob_sha` is null when the repository has no config file. */
+  repository_config?: { blob_sha: string | null; base_branch: string };
   /** A blocked notice GitHub has not accepted yet. The run is terminal only after delivery. */
   pending_notice?: { kind: "blocked"; message: string; origin?: "emergency_stop" };
   /** Set when GitHub permanently rejected the blocked notice; the run is blocked without it. */

@@ -16,6 +16,8 @@ export interface IssueContext {
 
 export interface PullRequestInput {
   branch: string;
+  /** Branch the pull request targets. */
+  base: string;
   title: string;
   body: string;
   idempotency_key: string;
