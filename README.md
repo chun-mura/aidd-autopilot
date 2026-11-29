@@ -228,6 +228,9 @@ action は commit SHA で固定し、末尾のコメントに版を書いてい�
     手元で実行し、結果を `docs/verification/` に記録する。stage container、egress、認証情報の扱いを変える変更では必須
   - 実モデルを呼ぶ経路。CI は model API を呼ばず、認証情報も持たない
   - image のビルドと、ビルドした image の検査 (`build-image.sh`、`controller verify-images`)
+- CI は `TMPDIR` を `$HOME/aidd-tmp` (mode 700) に向ける。controller はデータディレクトリの親が group/other から
+  書き込めると拒否するので、Linux の `/tmp` (1777) の下では controller の試験がこの規則で落ちる。Linux の手元で
+  `npm test` を流すときも、同じように私的な `TMPDIR` を使う
 - 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
 - main で必須にする設定は owner が行う (このリポジトリは repository settings を変更しない)。
   GitHub の Settings → Rules → Rulesets で branch ruleset を作り、対象を `main`、
