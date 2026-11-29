@@ -1,61 +1,72 @@
 # aidd-autopilot
 
-GitHub Issue にラベルを付けると、TypeScript controller が状態と外部通知を一元管理し、
-隔離された Docker の stage 群が triage→設計→実装→検証を実行する。PR 作成と Issue 更新は
-controller だけが行い、マージ判断は人間が行う。
+GitHub Issue に `aidd:run` ラベルを付けると、隔離された Docker の stage 群が
+triage → 設計 → 実装 → 検証を実行し、pull request を作る。マージするかどうかは人間が決める。
 
-設計書: `docs/superpowers/specs/2026-07-12-aidd-autopilot-design.md`
-作業ごとの隔離の設計: `docs/superpowers/specs/2026-11-28-assurance-isolated-runtime-design.md`
-(試験の実行状況は `docs/verification/2026-11-28-assurance-boundary-docker.md`)
+- **controller** (TypeScript): 状態と外部通知を一元管理する。PR 作成と Issue 更新は controller だけが行う
+- **runner**: run ごとに使い捨ての stage コンテナを順に動かす ([実行の境界](#実行の境界-staged-runner))
 
-## 実行の境界 (staged runner)
+関連文書:
 
-1回の run は、用途の違う stage の使い捨てコンテナを順に動かす。run ごとに network・proxy・
-workspace volume・output volume を別に作り、run の終了 (正常・異常・時間切れ) のあとに、
-run の label が付いたものを全部削除して、残数が 0 であることを確かめる。
+- 設計書: `docs/superpowers/specs/2026-07-12-aidd-autopilot-design.md`
+- 作業ごとの隔離の設計: `docs/superpowers/specs/2026-11-28-assurance-isolated-runtime-design.md`
+- 境界試験の実行状況: `docs/verification/2026-11-28-assurance-boundary-docker.md`
 
-| stage | network | 資格情報 | 役割 |
-|---|---|---|---|
-| seed | なし | なし | 準備済みの base bundle (read-only) を workspace に展開する |
-| deps | 依存レジストリだけ (proxy 経由) | なし | lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
-| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
-| ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
-| publish | GitHub だけ (proxy 経由) | runner token (stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
+## 目次
 
-- 各 stage のコンテナは `--read-only`・`--cap-drop ALL`・`no-new-privileges` で動き、CPU・メモリ・
-  pids・nofile の上限を HostConfig に持つ。書けるのは、大きさを決めた tmpfs だけである。
-  実際に効いた HostConfig は `limits.json` に stage ごとに残す。環境変数 (`Config.Env`) は記録しない。
-- 秘密は container の env・引数・label・image に入れず、`docker run -i` の stdin で1行の JSON として渡す。
-- controller の token は、どの container にも渡さない。
-- ingest は network なしで動き、symlink・special file・上限超過・圧縮爆弾・不正な JSON・digest 不一致・
-  自動実行されるパス (`.github/workflows/**` など)・0 commit を拒否する。host は成果物を展開も実行もしない。
-- 成果物 (`data_directory/production/artifacts/<run-id>/`) は、host が O_NOFOLLOW で読み、digest を照合してから使う。
+- [前提](#前提)
+- [セットアップ](#セットアップ)
+- [使い方](#使い方)
+- [運用](#運用) (緊急停止・解除・image の検証・保持期間・認証情報の失効)
+- [設定項目 (config.json)](#設定項目-configjson)
+- [実行の境界 (staged runner)](#実行の境界-staged-runner)
+- [Egress 制限](#egress-制限)
+- [本番 dispatch の検査](#本番-dispatch-の検査)
+- [プラグインの pin を上げる](#プラグインの-pin-を上げる)
+- [テスト](#テスト)
+- [CI](#ci)
 
 ## 前提
 
+### 環境
+
 - macOS + Docker (または OrbStack)
-- `gh` `jq` `python3` (`brew install gh jq`; python3 は scripts/install-launchd.sh が使用)
+- `gh` `jq` `python3` (`brew install gh jq`。python3 は `scripts/install-launchd.sh` が使う)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
-- GitHub: controller 専用の fine-grained PAT (Issues / Pull requests の Read+Write、Contents の Read、
-  Administration の Read+Write) を用意し、`runner_github_token` には runner 専用の別 PAT
-  (作業 branch の Contents Read+Write だけ) を設定する。runner PAT を Issue/PR 操作に使ったり、
-  controller PAT を runner に渡したりしない。controller が repository-level ruleset の `bypass_actors` を
-  取得するには、PAT の発行ユーザーにも repository admin または `edit repository rules` カスタムロールが必要。
-  org / enterprise から継承した ruleset の `bypass_actors` を取得するには、その親 ruleset への write access も
-  必要になる。repository admin と `edit repository rules` が対象とするのは repository-level ruleset だけであり、
-  親 ruleset の権限を付与しない。Metadata Read だけではこのフィールドを確認できない。
-  runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339 で書く。期限が切れている、
-  または1 run が終わる前に切れる場合、production dispatch は拒否される
-- 対象リポジトリの main に pull request を必須とするブランチ保護 (直 push 禁止) を設定しておくこと
-  (ruleset の bypass actor は空、classic protection は管理者にも適用し、PR bypass allowance は空にする)
+
+### GitHub token
+
+controller と runner には、別々の PAT を用意する。runner PAT を Issue/PR 操作に使ったり、
+controller PAT を runner に渡したりしない。
+
+| 設定キー | 種類 | 付与する権限 |
+|---|---|---|
+| `controller_github_token` | controller 専用の fine-grained PAT | Issues / Pull requests の Read+Write、Contents の Read、Administration の Read+Write |
+| `runner_github_token` | runner 専用の別 PAT | 作業 branch の Contents Read+Write だけ |
+
+controller は main の保護を確かめるために ruleset の `bypass_actors` を取得する。
+Metadata Read だけではこのフィールドを確認できず、PAT の権限に加えて発行ユーザーにも次の権限が要る。
+
+- repository-level ruleset: repository admin、または `edit repository rules` カスタムロール
+- org / enterprise から継承した ruleset: その親 ruleset への write access も必要。
+  repository admin と `edit repository rules` が対象とするのは repository-level ruleset だけであり、
+  親 ruleset の権限を付与しない
+
+runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339 で書く。期限が切れている、
+または1 run が終わる前に切れる場合、production dispatch は拒否される。
+
+### 対象リポジトリ
+
+- main に、pull request を必須とするブランチ保護 (直 push 禁止) を設定しておく。
+  ruleset の bypass actor は空、classic protection は管理者にも適用し、PR bypass allowance は空にする
 - 各リポジトリには `repository_model_data_policies` で、モデル API へ送るデータの分類・承認者・承認日
   (`YYYY-MM-DD`) を必ず設定する。ソースと Issue の本文は、モデル API への外部送信として扱う
-- Issue title/body は不信データとして明示的な delimiter 内に渡される。コメントは
+- Issue title/body は不信データとして、明示的な delimiter 内に渡される。コメントは
   OWNER/MEMBER/COLLABORATOR の投稿だけを context に採用し、needs-info の再開にも同じ信頼条件を使う
 
 ## セットアップ
 
-1. 設定ファイルを作る:
+1. 設定ファイルを作る (各キーの意味は [設定項目](#設定項目-configjson)):
 
    ```bash
    mkdir -p ~/.aidd-autopilot
@@ -95,146 +106,137 @@ run の label が付いたものを全部削除して、残数が 0 であるこ
    chmod 600 ~/.aidd-autopilot/config.json
    ```
 
-2. runner / proxy イメージをビルドし、controller 設定を更新:
+2. runner / proxy イメージをビルドし、controller 設定を更新する:
 
    ```bash
    AP_CONTROLLER_CONFIG="$HOME/.aidd-autopilot/config.json" scripts/build-image.sh
    ```
 
-3. controller をビルド: `npm --prefix apps/controller run build`
+3. controller をビルドする: `npm --prefix apps/controller run build`
 4. Watcher を常駐させる: `scripts/install-launchd.sh`
 
 ## 使い方
 
-- Issue に `aidd:run` ラベルを付けると自動で着手される
-- 規模を指定したい場合は `aidd:size-S/M/L` ラベルを1つだけ併用（大小文字は正規化）。指定値は
-  model の triage より優先され、S の場合は設計フェーズを省略する。競合する size ラベルは fail closed になる
-- エージェントが質問した場合 (`aidd:needs-info`) はリポジトリメンバーがコメントで回答すると自動再開
-- 詰まった場合 (`aidd:blocked`) は報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、
-  対処後に `aidd:run` を付け直す
-- Claude のレート上限だけはセッション内で自動再試行する (1回・既定60秒待機)。
+### Issue のラベル
+
+| ラベル | 意味 |
+|---|---|
+| `aidd:run` | 付けると自動で着手される |
+| `aidd:size-S` / `-M` / `-L` | 規模の指定。1つだけ併用する (大小文字は正規化)。model の triage より優先され、S の場合は設計フェーズを省略する。競合する size ラベルは fail closed になる |
+| `aidd:needs-info` | エージェントが質問した。リポジトリメンバーがコメントで回答すると自動で再開する |
+| `aidd:blocked` | 詰まった。報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、対処後に `aidd:run` を付け直す |
+
+### 実行時の挙動
+
+- Claude のレート上限だけは、セッション内で自動再試行する (1回・既定60秒待機)。
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
-- 各 Claude 呼び出しには残予算を `--max-budget-usd` として渡す。残予算が0なら呼び出さず、
-  明示的な allowed/disallowed tools と `acceptEdits` permission mode で実行する
-- 1回実行: `bin/aidd-autopilot controller tick`
-- 状況確認: `bin/aidd-autopilot controller status`
-- 外部更新を抑止する shadow 実行: `bin/aidd-autopilot controller dry-run`
-- 緊急停止: `bin/aidd-autopilot controller stop --reason "<理由>"`
-  - 最初に `data_directory/emergency-stop.json` (owner-only, 一意な `id` つき) を書く。既にあれば書き換えず、最初の理由と時刻を残す。以後 `tick` と `dry-run` は新規 dispatch を拒否する
-  - tick lock は待たない。tick が lock を持っていれば、未完了 run の stage container を `docker rm -f` で消す (label で絞る。冪等で lock を取らない)。消された stage は失敗し、その run を持つ tick 側が cleanup のうえ `aidd:blocked` にする
-  - 途中の stage は、起動前に停止 marker を確かめる。停止中なら次の stage (publish を含む) を起動せず、run は publish せずに終わる
-  - tick が lock を離した後、stop は lock を取り、残りの未完了 run を自分で cleanup して理由つきで blocked にする。lock を取った時点で marker を読み直して出力する (`marker_read_under_lock`)
-  - 最大30秒 (`lock` の待ち時間) 待っても lock を取れなければ、終了コード1で未完了 run を `pending_runs` に出す。marker は残るので、その後の dispatch も止まる
-  - 出力 JSON: `runs` (停止対象の state、`branch`、`pull_request_url`)、`pending_runs`、`container_removal_errors`
-  - 停止が publish の後に始まった場合、branch (`aidd/...-<run_id>`) が remote に残ることがある。runbook では `runs[].branch` を確かめ、残っていれば削除し、`pull_request_url` があればその PR を閉じる
-  - 同じ理由での再実行は安全。marker は残し、未完了 run だけを止める
-  - 停止中は `tick` と `dry-run` が新規 dispatch を拒否する。reconcile と cleanup は動く。launchd は止めない
-  - `status` は停止中であることを stderr に出す
-- 停止の解除: `bin/aidd-autopilot controller resume`。未完了の run と labeled Docker resource が残っている間は拒否する。tick lock を取り、検査したあとも同じ marker (`id`) であることを確かめてから削除する。検査の途中で別の停止が書かれた場合は拒否する
-- 停止と解除は tick lock を取る。停止は待ち時間を超えると pending を報告して終わる (上記)。解除は tick lock を最大30秒待ち、取れなければ失敗する
-- image の検証: `bin/aidd-autopilot controller verify-images`
-  - `runner_image` と `proxy_image` が、ローカルに存在し、固定した digest と一致するかを確かめる。
-    digest 形式の `sha256:<image ID>` は image ID と一致すること、`name@sha256:<digest>` は
-    ローカルの repository digest に含まれること (ローカルでビルドしただけの image は後者では通らない)。
-    比較は repository 名の正規化の後で行う。tag 付きの `name:tag@sha256:<digest>` は tag を捨てて比べ、
-    `docker.io/` と `index.docker.io/` の接頭辞、Docker Hub の名前空間なし (`busybox`) の `library/` を補って比べる。
-    registry が違う、または repository 名が違う参照は一致しない
-  - 不一致・不在は非0終了。出力は image ごとの判定 JSON
-  - dispatch (`tick` / `dry-run`) も同じ検査を、container を起動する前に行う。不一致なら拒否する
-  - rollback: 設定の `runner_image` / `proxy_image` を、以前に固定した digest に戻し、`verify-images` が通ることを確かめる。
-    設定を戻すだけで、コードは戻さない
-- 保持期間: `bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]`
-  - 終了済み (`succeeded` / `needs_info` / `blocked` / `failed`) で、最後の状態変更が日数より古い run について、
-    全 execution (retry を含む) の artifact と workspace の directory を削除し、最後に RunRecord を削除する。
-    途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
-  - 未完了の run、pending notice のある run、停止 marker、読めない RunRecord は残す
-  - 件数を JSON で出す。`--dry-run` は削除せず候補を出す。2回目の実行は何も削除しない
-- 認証情報の失効 (drill): モデル token を回転しても、起動済みの run は止まらない (token は起動時に
-  1回だけ渡されるため)。進行中の run を遮断するには `controller stop` を使う。runner token の期限が
-  publish 時点で切れていれば、その run は push せず blocked になり、別の credential には切り替えない
+- 各 Claude 呼び出しには残予算を `--max-budget-usd` として渡す。残予算が0なら呼び出さない。
+  呼び出しは明示的な allowed/disallowed tools と `acceptEdits` permission mode で行う
 
-shadow 実行は request、event、予測 result を owner-only artifact directory に残すが、ラベル変更、
-branch push、PR 作成は行わない。本番実行経路は `controller tick` のみであり、移行時の比較経路は
-削除済みである。移行判断と未実施の private smoke に伴う残存リスクは
-`docs/verification/2026-07-31-modular-core-cutover.md` に記録している。
+### コマンド
 
-## プラグインの pin を上げる
+| コマンド | 用途 |
+|---|---|
+| `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
+| `bin/aidd-autopilot controller status` | 状況を確認する |
+| `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
 
-runner image に入る aidd と superpowers は、固定 commit を `image/vendor/` に vendoring している。
-Dockerfile の marketplace pull は使わない。pin は `image/vendor/LOCK.json` が持つ。
+shadow 実行は request、event、予測 result を owner-only の artifact directory に残すが、ラベル変更、
+branch push、PR 作成は行わない。移行時の比較経路は削除済みである。移行判断と、未実施の private smoke に
+伴う残存リスクは `docs/verification/2026-07-31-modular-core-cutover.md` に記録している。
+
+運用のためのコマンド (`stop`・`resume`・`verify-images`・`prune`) は次の節にある。
+
+## 運用
+
+### 緊急停止 (`controller stop`)
 
 ```bash
-scripts/update-vendor.sh <name> <40桁の commit SHA>   # name は aidd または superpowers
-scripts/build-image.sh                                # LOCK.json と vendor の検査を通し、image を再ビルド
+bin/aidd-autopilot controller stop --reason "<理由>"
 ```
 
-- 指定できるのは完全な commit SHA だけ。tag、branch、短い SHA は拒否する。repository は LOCK.json の
-  URL を使い、引数では変えられない
-- 更新スクリプトは clone した commit を raw blob のまま書き出し、Git tree を `build-image.sh` と同じ方法で
-  計算する。commit object (`image/vendor/provenance/<name>.commit`) と LOCK.json (commit / git_tree / version)
-  を、tree が一致した後にだけ差し替える。どこかが一致しなければ前の状態に戻して終了コード1
-- 上げる前に確認すること:
-  - 新しい版の `.claude-plugin/plugin.json` の `dependencies`。依存する superpowers の版が上がったら、
-    superpowers も同じ手順で上げる
-  - `packages/workflow-aidd` (prompts、src、test) が参照する `aidd:<name>` と `superpowers:<name>` が、
-    新しい vendor tree の skill / command / agent に存在すること。これは
-    `tests/e2e/workflow-references.test.ts` が検査する (`npm run test:e2e`)。
-    参照を直したら、このテストが通ることを確かめる
-  - 実 Docker の境界試験 (`npm run test:docker`) を、再ビルドした image で通すこと
-- `image/vendor` と LOCK.json を手で編集しない。手で直すと `build-image.sh` が不一致で止まる
-- 更新が強制終了 (SIGKILL など trap できない終了) で途中で止まると、`image/vendor` と LOCK.json が
-  新旧混在になることがある。`build-image.sh` は不一致で止まる (中断状態の各段階が拒否されることと、
-  次の復旧で元の pin に戻ることは `tests/e2e/update-vendor-interrupt.test.ts` が検査する)。その場合は次で作業前の状態に戻す
-  (`image/vendor` 以外の未コミット変更は触らない):
+停止は次の順で進む。
 
-  ```bash
-  git restore --source=HEAD --staged --worktree -- image/vendor
-  git clean -fd -- image/vendor
-  rm -rf image/.update-vendor.*
-  ```
+1. 最初に `data_directory/emergency-stop.json` (owner-only、一意な `id` つき) を書く。既にあれば書き換えず、
+   最初の理由と時刻を残す。以後 `tick` と `dry-run` は新規 dispatch を拒否する
+2. tick lock は待たない。tick が lock を持っていれば、未完了 run の stage container を `docker rm -f` で消す
+   (label で絞る。冪等で、lock を取らない)。消された stage は失敗し、その run を持つ tick 側が cleanup のうえ
+   `aidd:blocked` にする
+3. 途中の stage は、起動前に停止 marker を確かめる。停止中なら次の stage (publish を含む) を起動せず、
+   run は publish せずに終わる
+4. tick が lock を離した後、stop が lock を取り、残りの未完了 run を自分で cleanup して、理由つきで blocked にする。
+   lock を取った時点で marker を読み直し、出力する (`marker_read_under_lock`)
+5. 最大30秒 (lock の待ち時間) 待っても lock を取れなければ、終了コード1で、未完了 run を `pending_runs` に出す。
+   marker は残るので、その後の dispatch も止まる
 
-## テスト
+出力 JSON:
 
-- 通常の試験 (モック、実 git、ローカル): `npm test`、`npm run typecheck`、`npm run test:e2e`
-- 運用試験 (controller の停止・解除・image 検査・データ監査): `tests/docker/ops-stop.test.ts`、
-  `tests/docker/ops-revoke.test.ts`、`tests/docker/ops-verify-images.test.ts`。
-  実行の記録は `docs/verification/2026-11-28-assurance-operations-drill.md`
-- 実 Docker の境界試験: `npm run test:docker` (`AIDD_DOCKER_TESTS=1` を立てて実行する)。
-  先に `scripts/build-image.sh` で runner / proxy image をビルドしておく。
-  試験は架空の秘密 (`AIDD_FAKE_SECRET_<乱数>`) と架空のリポジトリだけを使い、実モデルは呼ばない
-  (claude は `tests/docker/fixtures/fake-claude` の偽の実行ファイルに差し替える)。
-  試験は全部が label の付いたオブジェクトを作り、`afterAll` で残数 0 を確かめる。
-  緊急停止の試験は `tests/docker/ops-stop.test.ts` (同一プロセス) と `tests/docker/ops-stop-two-process.test.ts` (tick を持つ別プロセスを止める)、認証情報失効の試験は `tests/docker/ops-revoke.test.ts`。
-  試験の内容と主張 ID の対応、実行の記録は `docs/verification/2026-11-28-assurance-boundary-docker.md` に残す。
-- `npm run test:docker` は `--no-file-parallelism` で実行し、試験ファイルを1つずつ直列に走らせる。
-  各 run は Docker の既定 address pool から /24 の network を1つずつ使うため、並列に走らせると
-  pool が枯渇し、`all predefined address pools have been fully subnetted` で失敗する
-  (2026-11-28 の記録。vitest 2 では workspace の `fileParallelism: false` は効かない)。
-  ホストには、空いている pool を十分に残すこと。Docker の `default-address-pools` を広げるか、
-  他の project の network を整理して、同時に使う network 数の余裕を確保する。
+| フィールド | 内容 |
+|---|---|
+| `runs` | 停止対象の state、`branch`、`pull_request_url` |
+| `pending_runs` | 終了時点で未完了のまま残った run |
+| `container_removal_errors` | stage container の削除に失敗した run とそのエラー |
 
-## CI
+停止中の挙動:
 
-`.github/workflows/ci.yml` は `pull_request` と `main` への `push` で動く (`workflow_dispatch` で手動実行も可)。
-macos-latest (arm64。controller の対象と同じ macOS で、tick のロックに BSD の `lockf` を使うため)、Node 22、`permissions: contents: read`。secret は使わず、`pull_request_target` も使わない。
-action は commit SHA で固定し、末尾のコメントに版を書いている。checkout は `persist-credentials: false`。
+- `tick` と `dry-run` は新規 dispatch を拒否する。reconcile と cleanup は動く。launchd は止めない
+- `status` は停止中であることを stderr に出す
+- 同じ理由での再実行は安全。marker は残し、未完了 run だけを止める
 
-- CI が確かめること: `npm run typecheck`、`npm test` (e2e を含む。`tests/docker` だけを除く)、
-  `shellcheck scripts/*.sh scripts/lib/*.sh`、`scripts/check-vendor.sh` (fresh checkout の vendor の検査)。
-  `check-vendor.sh` は `build-image.sh` と同じ実装で、vendor のファイルの削除・追加・変更はすべて失敗になる
-  (`tests/e2e/check-vendor.test.ts`)
-- CI が確かめないこと:
-  - 実 Docker の境界試験 (`npm run test:docker`)。前提は arm64 macOS + OrbStack (ADR 0002) で、
-    手元で実行し、結果を `docs/verification/` に記録する。stage container、egress、認証情報の扱いを変える変更では必須
-  - 実モデルを呼ぶ経路。CI は model API を呼ばず、認証情報も持たない
-  - image のビルドと、ビルドした image の検査 (`build-image.sh`、`controller verify-images`)
-- controller の試験は Linux では動かない。`/usr/bin/lockf` が無く、また Linux の `/tmp` (1777) の下ではデータディレクトリの親が
-  group/other から書き込めるという規則で拒否される
-- 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
-- main には repository ruleset「main: PR and CI required」がある (2026-11-29 に設定)。main への直接の push・force push・削除はできず、
-  変更は PR を通す。マージには job の `checks` の成功が要る。承認者の数は 0 (ひとりでの運用のため)、bypass は無い。
-  変えるときは Settings → Rules → Rulesets で行い、この節も直す
-- このリポジトリは public なので、GitHub-hosted runner (macOS を含む) の実行時間はかからない
+停止後の確認: 停止が publish の後に始まった場合、branch (`aidd/...-<run_id>`) が remote に残ることがある。
+`runs[].branch` を確かめ、残っていれば削除する。`pull_request_url` があれば、その PR を閉じる。
+
+### 停止の解除 (`controller resume`)
+
+```bash
+bin/aidd-autopilot controller resume
+```
+
+- 未完了の run と、label の付いた Docker resource が残っている間は拒否する
+- tick lock を最大30秒待ち、取れなければ失敗する
+- lock を取って検査したあと、同じ marker (`id`) であることを確かめてから削除する。
+  検査の途中で別の停止が書かれた場合は拒否する
+
+### image の検証 (`controller verify-images`)
+
+```bash
+bin/aidd-autopilot controller verify-images
+```
+
+`runner_image` と `proxy_image` が、ローカルに存在し、固定した digest と一致するかを確かめる。
+出力は image ごとの判定 JSON で、不一致・不在なら非0で終了する。
+dispatch (`tick` / `dry-run`) も、container を起動する前に同じ検査を行い、不一致なら拒否する。
+
+一致の判定:
+
+- `sha256:<image ID>` 形式: image ID と一致すること
+- `name@sha256:<digest>` 形式: ローカルの repository digest に含まれること
+  (ローカルでビルドしただけの image は、こちらの形式では通らない)
+- repository 名は正規化してから比べる。tag 付きの `name:tag@sha256:<digest>` は tag を捨てて比べ、
+  `docker.io/` と `index.docker.io/` の接頭辞、Docker Hub の名前空間なし (`busybox`) の `library/` を補って比べる
+- registry が違う、または repository 名が違う参照は一致しない
+
+rollback: 設定の `runner_image` / `proxy_image` を以前に固定した digest に戻し、`verify-images` が通ることを
+確かめる。設定を戻すだけで、コードは戻さない。
+
+### 保持期間 (`controller prune`)
+
+```bash
+bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
+```
+
+- 対象: 終了済み (`succeeded` / `needs_info` / `blocked` / `failed`) で、最後の状態変更が日数より古い run
+- 全 execution (retry を含む) の artifact と workspace の directory を削除し、最後に RunRecord を削除する。
+  途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
+- 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord
+- 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
+
+### 認証情報の失効 (drill)
+
+- モデル token を回転しても、起動済みの run は止まらない (token は起動時に1回だけ渡されるため)。
+  進行中の run を遮断するには `controller stop` を使う
+- runner token の期限が publish 時点で切れていれば、その run は push せずに blocked になる。
+  別の credential には切り替えない
 
 ## 設定項目 (config.json)
 
@@ -243,7 +245,7 @@ action は commit SHA で固定し、末尾のコメントに版を書いてい�
 | repositories | (必須) | 監視対象リポジトリの配列 |
 | repository_workspaces | (必須) | 各 repository と基準 checkout 絶対パスの対応。origin を照合し、run ごとに固定コピーを作る |
 | repository_model_data_policies | (必須) | 各 repository の `classification`・`approved_by`・`approved_on` (`YYYY-MM-DD`)。repository と過不足なく1対1で対応させる。release gate はこれが無い repository を dispatch しない |
-| controller_github_token | (必須) | controller 専用の Issue / PR credential。fine-grained PAT には Issues / Pull requests の Read+Write、Contents Read、Administration Read+Write が必要。repository-level ruleset の `bypass_actors` を取得するには、発行ユーザーにも repository admin または `edit repository rules` カスタムロールが必要。継承した org / enterprise ruleset には、その親 ruleset への write access も必要。repository admin と `edit repository rules` が対象とするのは repository-level ruleset だけであり、Metadata Read だけでも不十分 |
+| controller_github_token | (必須) | controller 専用の Issue / PR credential。必要な権限は [GitHub token](#github-token) |
 | runner_github_token | (必須) | runner 専用の作業 branch credential。publish stage にだけ stdin で渡す。Contents Read+Write だけを付与する。controller token と同じ値は不可 |
 | runner_github_token_expires_at | (必須) | runner token の期限 (RFC 3339、offset 必須)。期限切れ、または1 run が終わる前に切れる場合は dispatch を拒否する。publish が失敗しても、別の token には切り替えない |
 | runner_model_token | (必須) | runner 専用のモデル credential。agent stage にだけ stdin で渡す |
@@ -268,11 +270,42 @@ action は commit SHA で固定し、末尾のコメントに版を書いてい�
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 
+## 実行の境界 (staged runner)
+
+1回の run は、用途の違う stage の使い捨てコンテナを順に動かす。run ごとに network・proxy・
+workspace volume・output volume を別に作る。run の終了 (正常・異常・時間切れ) のあとに、
+run の label が付いたものを全部削除し、残数が 0 であることを確かめる。
+
+| stage | network | 資格情報 | 役割 |
+|---|---|---|---|
+| seed | なし | なし | 準備済みの base bundle (read-only) を workspace に展開する |
+| deps | 依存レジストリだけ (proxy 経由) | なし | lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
+| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
+| ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
+| publish | GitHub だけ (proxy 経由) | runner token (stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
+
+コンテナの制限:
+
+- 各 stage のコンテナは `--read-only`・`--cap-drop ALL`・`no-new-privileges` で動き、CPU・メモリ・
+  pids・nofile の上限を HostConfig に持つ。書けるのは、大きさを決めた tmpfs だけである
+- 実際に効いた HostConfig は `limits.json` に stage ごとに残す。環境変数 (`Config.Env`) は記録しない
+
+秘密の扱い:
+
+- 秘密は container の env・引数・label・image に入れず、`docker run -i` の stdin で1行の JSON として渡す
+- controller の token は、どの container にも渡さない
+
+成果物の検査:
+
+- ingest は network なしで動き、symlink・special file・上限超過・圧縮爆弾・不正な JSON・digest 不一致・
+  自動実行されるパス (`.github/workflows/**` など)・0 commit を拒否する。host は成果物を展開も実行もしない
+- 成果物 (`data_directory/production/artifacts/<run-id>/`) は、host が O_NOFOLLOW で読み、digest を照合してから使う
+
 ## Egress 制限
 
 各 stage は、独自の squid proxy を経由してだけ外部と通信できる。proxy は run ごと・stage ごとに作り直し、
 stage の終了後に削除する。許可リストは proxy の起動時に決まり、別の stage や別の run と混ざらない。
-stage の network は `--internal` で、外部への直接の経路は無く、DNS は Docker の内部 DNS だけで外の名前は引けない。
+stage の network は `--internal` で、外部への直接の経路は無い。DNS は Docker の内部 DNS だけで、外の名前は引けない。
 
 | stage | 既定の許可先 (`config/egress/`) |
 |---|---|
@@ -280,18 +313,124 @@ stage の network は `--internal` で、外部への直接の経路は無く、
 | agent | api.anthropic.com |
 | publish | github.com、api.github.com |
 
-- 許可は CONNECT の 443 番だけ。平文の HTTP は拒否する。IP を直接指定した宛先 (IPv4・IPv6・10進などの省略形を含む)、
-  私設網・loopback・link-local (metadata の 169.254.169.254 を含む)・CGNAT は拒否する
-- 拒否ログは stage 中の proxy の stdout に出るが、stage の終了後は proxy を削除するため、後から `docker logs` では読めない
+- 許可は CONNECT の 443 番だけ。平文の HTTP は拒否する
+- IP を直接指定した宛先 (IPv4・IPv6・10進などの省略形を含む) は拒否する。私設網・loopback・
+  link-local (metadata の 169.254.169.254 を含む)・CGNAT も拒否する
+- 拒否ログは stage 中の proxy の stdout に出る。stage の終了後は proxy を削除するため、後から `docker logs` では読めない
   (run の中で拒否ログを残す仕組みは未実装)
 - ドメインの制限だけでは、許可したドメインへの持ち出しは防げない。`api.anthropic.com` には、プロンプトとして
   workspace の内容と Issue 本文が送られる。これはモデル API への外部送信として扱い、
   `repository_model_data_policies` で承認を記録する
 
-production の `controller tick` は、新規 dispatch と `retry_wait` 再試行の直前に、PR の target
-branch である `main` を GitHub から照会する。適用中の active ruleset に `pull_request` rule があるか、
-classic branch protection の `required_pull_request_reviews` が有効な場合だけ処理を続ける。ruleset
-の bypass actor が空でない場合、または classic protection が管理者に適用されない・PR bypass
-allowance が空でない場合は拒否する。target branch や rule が無い場合、または API を
-権限不足・通信障害などで確認できない場合は fail closed で dispatch を止める。既存 run の
-reconciliation と terminal runner cleanup は、この gate より前に引き続き実行する。
+## 本番 dispatch の検査
+
+production の `controller tick` は、新規 dispatch と `retry_wait` 再試行の直前に、PR の target branch である
+`main` を GitHub から照会する。
+
+- 処理を続ける条件: 適用中の active ruleset に `pull_request` rule がある、または classic branch protection の
+  `required_pull_request_reviews` が有効である
+- 拒否する条件:
+  - ruleset の bypass actor が空でない
+  - classic protection が管理者に適用されない、または PR bypass allowance が空でない
+  - target branch や rule が無い
+  - API を権限不足・通信障害などで確認できない (fail closed で dispatch を止める)
+
+既存 run の reconciliation と terminal runner cleanup は、この gate より前に引き続き実行する。
+
+## プラグインの pin を上げる
+
+runner image に入る aidd と superpowers は、固定 commit を `image/vendor/` に vendoring している。
+Dockerfile の marketplace pull は使わない。pin は `image/vendor/LOCK.json` が持つ。
+
+```bash
+scripts/update-vendor.sh <name> <40桁の commit SHA>   # name は aidd または superpowers
+scripts/build-image.sh                                # LOCK.json と vendor の検査を通し、image を再ビルド
+```
+
+- 指定できるのは完全な commit SHA だけ。tag、branch、短い SHA は拒否する。repository は LOCK.json の
+  URL を使い、引数では変えられない
+- 更新スクリプトは clone した commit を raw blob のまま書き出し、Git tree を `build-image.sh` と同じ方法で
+  計算する。commit object (`image/vendor/provenance/<name>.commit`) と LOCK.json (commit / git_tree / version)
+  を、tree が一致した後にだけ差し替える。どこかが一致しなければ前の状態に戻して終了コード1
+- `image/vendor` と LOCK.json を手で編集しない。手で直すと `build-image.sh` が不一致で止まる
+
+上げる前に確認すること:
+
+- 新しい版の `.claude-plugin/plugin.json` の `dependencies`。依存する superpowers の版が上がったら、
+  superpowers も同じ手順で上げる
+- `packages/workflow-aidd` (prompts、src、test) が参照する `aidd:<name>` と `superpowers:<name>` が、
+  新しい vendor tree の skill / command / agent に存在すること。これは
+  `tests/e2e/workflow-references.test.ts` が検査する (`npm run test:e2e`)。
+  参照を直したら、このテストが通ることを確かめる
+- 実 Docker の境界試験 (`npm run test:docker`) を、再ビルドした image で通すこと
+
+### 中断した更新の復旧
+
+更新が強制終了 (SIGKILL など trap できない終了) で途中で止まると、`image/vendor` と LOCK.json が
+新旧混在になることがある。この状態では `build-image.sh` が不一致で止まる (中断状態の各段階が拒否されることと、
+次の復旧で元の pin に戻ることは `tests/e2e/update-vendor-interrupt.test.ts` が検査する)。
+次のコマンドで作業前の状態に戻す (`image/vendor` 以外の未コミット変更は触らない):
+
+```bash
+git restore --source=HEAD --staged --worktree -- image/vendor
+git clean -fd -- image/vendor
+rm -rf image/.update-vendor.*
+```
+
+## テスト
+
+| 種類 | コマンド・ファイル | 備考 |
+|---|---|---|
+| 通常の試験 (モック、実 git、ローカル) | `npm test`、`npm run typecheck`、`npm run test:e2e` | CI でも動く |
+| 実 Docker の境界試験 | `npm run test:docker` | `AIDD_DOCKER_TESTS=1` を立てて実行する。先に `scripts/build-image.sh` で image をビルドしておく |
+| 運用試験 (停止・解除・image 検査・データ監査) | `tests/docker/ops-stop.test.ts`、`tests/docker/ops-revoke.test.ts`、`tests/docker/ops-verify-images.test.ts` | 実行の記録は `docs/verification/2026-11-28-assurance-operations-drill.md` |
+
+### 実 Docker の境界試験
+
+- 架空の秘密 (`AIDD_FAKE_SECRET_<乱数>`) と架空のリポジトリだけを使い、実モデルは呼ばない
+  (claude は `tests/docker/fixtures/fake-claude` の偽の実行ファイルに差し替える)
+- 試験は全部が label の付いたオブジェクトを作り、`afterAll` で残数 0 を確かめる
+- 緊急停止の試験は `tests/docker/ops-stop.test.ts` (同一プロセス) と `tests/docker/ops-stop-two-process.test.ts`
+  (tick を持つ別プロセスを止める)。認証情報失効の試験は `tests/docker/ops-revoke.test.ts`
+- 試験の内容と主張 ID の対応、実行の記録は `docs/verification/2026-11-28-assurance-boundary-docker.md` に残す
+
+`npm run test:docker` は `--no-file-parallelism` で実行し、試験ファイルを1つずつ直列に走らせる。
+各 run は Docker の既定 address pool から /24 の network を1つずつ使うため、並列に走らせると pool が枯渇し、
+`all predefined address pools have been fully subnetted` で失敗する
+(2026-11-28 の記録。vitest 2 では workspace の `fileParallelism: false` は効かない)。
+
+ホストには、空いている pool を十分に残すこと。Docker の `default-address-pools` を広げるか、
+他の project の network を整理して、同時に使う network 数の余裕を確保する。
+
+## CI
+
+`.github/workflows/ci.yml` は `pull_request` と `main` への `push` で動く (`workflow_dispatch` で手動実行も可)。
+
+- 実行環境: macos-latest (arm64。controller の対象と同じ macOS で、tick のロックに BSD の `lockf` を使うため)、Node 22
+- 権限: `permissions: contents: read`。secret は使わず、`pull_request_target` も使わない
+- action は commit SHA で固定し、末尾のコメントに版を書いている。checkout は `persist-credentials: false`
+
+CI が確かめること:
+
+- `npm run typecheck`
+- `npm test` (e2e を含む。`tests/docker` だけを除く)
+- `shellcheck scripts/*.sh scripts/lib/*.sh`
+- `scripts/check-vendor.sh` (fresh checkout の vendor の検査)。`build-image.sh` と同じ実装で、vendor のファイルの
+  削除・追加・変更はすべて失敗になる (`tests/e2e/check-vendor.test.ts`)
+
+CI が確かめないこと:
+
+- 実 Docker の境界試験 (`npm run test:docker`)。前提は arm64 macOS + OrbStack (ADR 0002) で、
+  手元で実行し、結果を `docs/verification/` に記録する。stage container、egress、認証情報の扱いを変える変更では必須
+- 実モデルを呼ぶ経路。CI は model API を呼ばず、認証情報も持たない
+- image のビルドと、ビルドした image の検査 (`build-image.sh`、`controller verify-images`)
+
+注意:
+
+- controller の試験は Linux では動かない。`/usr/bin/lockf` が無く、また Linux の `/tmp` (1777) の下では、
+  データディレクトリの親が group/other から書き込めるという規則で拒否される
+- 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
+- main には repository ruleset「main: PR and CI required」がある (2026-11-29 に設定)。main への直接の push・
+  force push・削除はできず、変更は PR を通す。マージには job の `checks` の成功が要る。承認者の数は 0
+  (ひとりでの運用のため)、bypass は無い。変えるときは Settings → Rules → Rulesets で行い、この節も直す
+- このリポジトリは public なので、GitHub-hosted runner (macOS を含む) の実行時間はかからない
