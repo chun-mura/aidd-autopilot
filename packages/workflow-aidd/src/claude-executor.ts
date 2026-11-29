@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { cliResultSubtypes, cliStopReasons, type ExecutionMetadata } from "@aidd-autopilot/contracts";
-import type { ModelExecution, ModelExecutor } from "./model-executor.js";
+import type { ModelExecution, ModelExecutionInput, ModelExecutor } from "./model-executor.js";
+import type { JsonSchema } from "./phase-schemas.js";
 
 export interface ModelCredential {
   /** Environment variable the claude process reads, e.g. CLAUDE_CODE_OAUTH_TOKEN. */
@@ -9,17 +10,17 @@ export interface ModelCredential {
 }
 
 export class ClaudeCodeExecutor implements ModelExecutor {
-  private readonly run: (input: { prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }) => Promise<ProcessResult>;
+  private readonly run: (input: ModelExecutionInput) => Promise<ProcessResult>;
 
   constructor(options: {
-    run?: (input: { prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }) => Promise<ProcessResult>;
+    run?: (input: ModelExecutionInput) => Promise<ProcessResult>;
     /** Passed only to the claude child process. It is never placed in the workflow's own environment. */
     modelCredential?: ModelCredential;
   } = {}) {
     this.run = options.run ?? ((input) => runClaude(input, options.modelCredential));
   }
 
-  async execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }): Promise<ModelExecution> {
+  async execute(input: ModelExecutionInput): Promise<ModelExecution> {
     let completed: ProcessResult;
     try {
       completed = await this.run(input);
@@ -45,7 +46,8 @@ export class ClaudeCodeExecutor implements ModelExecutor {
     } catch {
       return failure("execution", `Claude emitted invalid JSON during ${input.phase}`);
     }
-    if (!isRecord(response) || typeof response.result !== "string") {
+    const output = isRecord(response) ? outputText(response) : undefined;
+    if (!isRecord(response) || output === undefined) {
       return failure("execution", `Claude emitted no result text during ${input.phase}`);
     }
     if (typeof response.total_cost_usd !== "number" || !Number.isFinite(response.total_cost_usd) || response.total_cost_usd < 0) {
@@ -53,7 +55,7 @@ export class ClaudeCodeExecutor implements ModelExecutor {
     }
     return {
       kind: "success",
-      output: response.result,
+      output,
       costUsd: response.total_cost_usd,
       ...(metadata === undefined ? {} : { metadata }),
     };
@@ -100,7 +102,7 @@ const WORKFLOW_MODEL_TOKEN = "AIDD_WORKFLOW_MODEL_TOKEN";
 const WORKFLOW_MODEL_ENV = "AIDD_WORKFLOW_MODEL_ENV";
 
 function runClaude(
-  input: { prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number },
+  input: ModelExecutionInput,
   modelCredential?: ModelCredential,
 ): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
@@ -124,12 +126,14 @@ function runClaude(
   });
 }
 
-export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number }): string[] {
+export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number; jsonSchema: JsonSchema }): string[] {
   if (!Number.isFinite(input.maxBudgetUsd) || input.maxBudgetUsd <= 0) {
     throw new Error("Claude max budget must be positive");
   }
   return [
     "-p", "--output-format", "json",
+    // The schema is one argv element, never shell-split. The artifact comes back as structured_output.
+    "--json-schema", JSON.stringify(input.jsonSchema),
     "--max-turns", String(input.maxTurns),
     "--max-budget-usd", String(input.maxBudgetUsd),
     "--permission-mode", "acceptEdits",
@@ -139,6 +143,15 @@ export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: nu
     "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
     "--no-session-persistence",
   ];
+}
+
+/**
+ * Prefers the schema-conforming object the CLI returns in structured_output, serialized for the
+ * workflow's parser. Falls back to the result text when structured_output is not an object.
+ */
+function outputText(response: Record<string, unknown>): string | undefined {
+  if (isRecord(response.structured_output)) return JSON.stringify(response.structured_output);
+  return typeof response.result === "string" ? response.result : undefined;
 }
 
 function isClaudeError(stdout: string): boolean {
