@@ -61,6 +61,30 @@ describe("GitHubRepositoryConfigSource", () => {
       .rejects.toThrow("Cannot read .aidd/autopilot.json from acme/widgets");
   });
 
+  it("treats the 403 too_large answer for files over 1 MB as an invalid config", async () => {
+    const http = new ContentsTransport();
+    http.contentsError = Object.assign(new Error("HTTP 403"), {
+      status: 403,
+      response: { data: { errors: [{ code: "too_large", field: "data", resource: "Blob" }] } },
+    });
+
+    await expect(new GitHubRepositoryConfigSource({ transport: http }).read("acme/widgets")).resolves.toEqual({
+      default_branch: "trunk",
+      file: { kind: "invalid", blob_sha: null, reason: ".aidd/autopilot.json is larger than 65536 bytes" },
+    });
+  });
+
+  it.each([
+    ["without sha", fileContents("{}", { sha: undefined })],
+    ["with encoding none", fileContents("{}", { encoding: "none" })],
+    ["without size", fileContents("{}", { size: undefined })],
+  ])("fails on a contents response %s", async (_name, contents) => {
+    const http = new ContentsTransport();
+    http.contents = contents;
+
+    await expect(new GitHubRepositoryConfigSource({ transport: http }).read("acme/widgets")).rejects.toThrow("GitHub returned");
+  });
+
   it("fails when the repository has no default branch", async () => {
     const http = new ContentsTransport();
     http.defaultBranch = "";

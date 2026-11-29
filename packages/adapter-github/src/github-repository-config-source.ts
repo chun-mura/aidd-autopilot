@@ -43,17 +43,29 @@ export class GitHubRepositoryConfigSource implements RepositoryConfigSource {
       });
     } catch (error: unknown) {
       if (isRecord(error) && error.status === 404) return { default_branch: info.default_branch, file: { kind: "absent" } };
+      // The default media type answers a file over 1 MB with 403 too_large; that is an oversized config, not an outage.
+      if (isTooLarge(error)) return { default_branch: info.default_branch, file: { kind: "invalid", blob_sha: null, reason: tooLargeReason() } };
       throw new Error(`Cannot read ${REPOSITORY_CONFIG_PATH} from ${repository}`, { cause: error });
     }
     return { default_branch: info.default_branch, file: decodeContents(contents) };
   }
 }
 
+function tooLargeReason(): string {
+  return `${REPOSITORY_CONFIG_PATH} is larger than ${REPOSITORY_CONFIG_MAX_BYTES} bytes`;
+}
+
+function isTooLarge(error: unknown): boolean {
+  if (!isRecord(error) || error.status !== 403 || !isRecord(error.response) || !isRecord(error.response.data)) return false;
+  const errors = error.response.data.errors;
+  return Array.isArray(errors) && errors.some((entry) => isRecord(entry) && entry.code === "too_large");
+}
+
 function decodeContents(contents: unknown): RepositoryConfigFile {
   if (Array.isArray(contents)) {
     return { kind: "invalid", blob_sha: null, reason: `${REPOSITORY_CONFIG_PATH} is a directory, not a file` };
   }
-  if (!isRecord(contents) || typeof contents.sha !== "string") {
+  if (!isRecord(contents) || typeof contents.sha !== "string" || typeof contents.size !== "number") {
     throw new Error(`GitHub returned an invalid contents response for ${REPOSITORY_CONFIG_PATH}`);
   }
   const blobSha = contents.sha;
@@ -61,9 +73,9 @@ function decodeContents(contents: unknown): RepositoryConfigFile {
     return { kind: "invalid", blob_sha: blobSha, reason: `${REPOSITORY_CONFIG_PATH} is a ${String(contents.type)}, not a regular file` };
   }
   const tooLarge: RepositoryConfigFile = {
-    kind: "invalid", blob_sha: blobSha, reason: `${REPOSITORY_CONFIG_PATH} is larger than ${REPOSITORY_CONFIG_MAX_BYTES} bytes`,
+    kind: "invalid", blob_sha: blobSha, reason: tooLargeReason(),
   };
-  if (typeof contents.size !== "number" || contents.size > REPOSITORY_CONFIG_MAX_BYTES) return tooLarge;
+  if (contents.size > REPOSITORY_CONFIG_MAX_BYTES) return tooLarge;
   if (contents.encoding !== "base64" || typeof contents.content !== "string") {
     throw new Error(`GitHub returned ${REPOSITORY_CONFIG_PATH} without base64 content`);
   }
