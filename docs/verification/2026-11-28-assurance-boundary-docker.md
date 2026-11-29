@@ -194,3 +194,9 @@ OOM・pids・deny の応答時間は各 1 回の測定であり、ばらつき�
 - `scripts/build-image.sh` で再ビルドした: runner `sha256:4ba18022cfa4e1fa4ad51b8953b18a782e8b4ee53bcdeef9c588502e62ec73f3` (前回と同じ) / proxy `sha256:8fca5888024e904c8846ec66dbcef7a392a582f15c9d1ad2a66c3c12dd34e826`。新しい proxy image に `AP_EGRESS_DOMAINS="api.github.com github.com"` を渡すと、acl は `.github.com` の1行になり、squid が待ち受けを始める。変更前の image は同じ入力で exit 1。
 - `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。skip と todo は前回から変わらない。実行後、`dev.aidd-autopilot.run-id` の label が付いた container・volume・network は 0 件。
 - 本番の経路: 検証用リポジトリで `controller tick` を実行し、publish stage を通って `develop` 向けの PR ができた (run `c8bfd24f-fa69-42ca-b1e4-9bc94000c1dd`、$0.83)。Issue は `aidd:done` になり、PR のリンクがコメントされた。この run は needs-info の回答から再開したもので、質問の投稿・回答からの再開の経路も通った。
+
+## 追補: proxy の起動直後の終了の検知 (#47) の再実行 (2026-11-29)
+
+- 変更: `RunEgress` の起動待ちで、squid のポートに届かなかったときに `docker inspect` でコンテナの状態を見る。終了していれば期限を待たずに `Egress proxy exited during startup (exit <code>)` で失敗し、コンテナが無ければ `Egress proxy is no longer present during startup` で失敗する。起動中なら今までどおり期限まで待つ。image は変わらない。
+- 実 Docker での確認: 変更前の proxy image (`sha256:d783756…`、#46 の不具合がある版) に `github.com api.github.com` を渡すと、0.7秒で `Egress proxy exited during startup (exit 1)` になった (変更前は15秒後に `did not become ready`)。後片付けのあと、label の付いたリソースは 0 件。
+- `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。skip と todo は前回から変わらない。実行後、`dev.aidd-autopilot.run-id` の label が付いた container・volume・network は 0 件。

@@ -7,6 +7,7 @@ const NETWORK = "aap-run-1-net";
 const PROXY = "aap-run-1-proxy";
 const OK: CommandResult = { exitCode: 0, stdout: "", stderr: "" };
 const FAIL: CommandResult = { exitCode: 1, stdout: "", stderr: "no such object" };
+const RUNNING: CommandResult = { exitCode: 0, stdout: "running 0\n", stderr: "" };
 
 function egress(commands: FakeCommandRunner, overrides: Partial<ConstructorParameters<typeof RunEgress>[0]> = {}) {
   return new RunEgress({
@@ -132,15 +133,31 @@ describe("RunEgress.startProxy", () => {
   });
 
   it("waits for squid to accept connections before returning", async () => {
-    const commands = new FakeCommandRunner([OK, OK, OK, FAIL, FAIL, OK]);
+    const commands = new FakeCommandRunner([OK, OK, OK, FAIL, RUNNING, FAIL, RUNNING, OK]);
 
     await egress(commands, { readinessTimeoutMs: 60_000 }).startProxy(RUN, "agent", ["api.anthropic.com"]);
 
     expect(commands.invocations.filter(({ arguments: args }) => args[0] === "exec")).toHaveLength(3);
+    expect(commands.invocations[4]?.arguments).toEqual(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", PROXY]);
+  });
+
+  it("fails at once with the exit code when the proxy exits during startup, instead of waiting out the timeout", async () => {
+    const commands = new FakeCommandRunner([OK, OK, OK, FAIL, { exitCode: 0, stdout: "exited 1\n", stderr: "" }]);
+
+    await expect(egress(commands, { readinessTimeoutMs: 60_000 }).startProxy(RUN, "publish", ["github.com"]))
+      .rejects.toThrow("Egress proxy exited during startup (exit 1)");
+    expect(commands.invocations.filter(({ arguments: args }) => args[0] === "exec")).toHaveLength(1);
+  });
+
+  it("fails at once when the proxy container is gone during startup", async () => {
+    const commands = new FakeCommandRunner([OK, OK, OK, FAIL, FAIL]);
+
+    await expect(egress(commands, { readinessTimeoutMs: 60_000 }).startProxy(RUN, "publish", ["github.com"]))
+      .rejects.toThrow("Egress proxy is no longer present during startup");
   });
 
   it("fails with a bounded timeout when squid never accepts connections", async () => {
-    const commands = new FakeCommandRunner([OK, OK, OK, FAIL]);
+    const commands = new FakeCommandRunner([OK, OK, OK, FAIL, RUNNING]);
 
     await expect(egress(commands).startProxy(RUN, "agent", ["api.anthropic.com"]))
       .rejects.toThrow("did not become ready");
