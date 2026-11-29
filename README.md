@@ -142,7 +142,8 @@ run の label が付いたものを全部削除して、残数が 0 であるこ
   - 不一致・不在は非0終了。出力は image ごとの判定 JSON
   - dispatch (`tick` / `dry-run`) も同じ検査を、container を起動する前に行う。不一致なら拒否する
   - rollback: 設定の `runner_image` / `proxy_image` を、以前に固定した digest に戻し、`verify-images` が通ることを確かめる。
-    設定を戻すだけで、コードは戻さない
+    設定を戻すだけで、コードは戻さない。ただし `workspace.base_branch` が入る前に build した runner image は
+    新しい request を拒否するため、runner の digest をこの変更より前へ戻すときは controller も戻す
 - 保持期間: `bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]`
   - 終了済み (`succeeded` / `needs_info` / `blocked` / `failed`) で、最後の状態変更が日数より古い run について、
     全 execution (retry を含む) の artifact と workspace の directory を削除し、最後に RunRecord を削除する。
@@ -310,7 +311,8 @@ stage の network は `--internal` で、外部への直接の経路は無く、
   `repository_model_data_policies` で承認を記録する
 
 production の `controller tick` は、新規 dispatch と `retry_wait` 再試行の直前に、PR の target
-branch である `main` を GitHub から照会する。適用中の active ruleset に `pull_request` rule があるか、
+branch (各 repository の解決済み base branch と、各 `retry_wait` run に固定された base branch。
+この変更より前に記録された run は `main`) を GitHub から照会する。適用中の active ruleset に `pull_request` rule があるか、
 classic branch protection の `required_pull_request_reviews` が有効な場合だけ処理を続ける。ruleset
 の bypass actor が空でない場合、または classic protection が管理者に適用されない・PR bypass
 allowance が空でない場合は拒否する。target branch や rule が無い場合、または API を
