@@ -87,5 +87,17 @@ hostile-claude の agent stage で 1 つの run を実行した。架空のホ�
 - 要約の todo 1 件。どの試験か特定していない。
 - 平文 HTTP の拒否は記録しない (設計上の制限。README に明記)。
 - 拒否行は stage 終了の直後に読む。squid がまだ書いていない行が漏れる可能性は、この試験では観測されなかった。
-- 永続的な stage 失敗の run は `failed` の結果になり、controller は blocked として Issue に出す (`77aee31`)。
-  この挙動の変化は運用で確認する必要がある。
+- 永続的な stage 失敗は、従来も `PermanentRunnerError` として即 blocked だった (再試行はしない)。`77aee31` で変わったのは、
+  結果が `failed` (`runner_stage_failed`) として拒否の記録を残すことと、Issue に出す文面が redact された原因になったこと。
+  この文面の変化は運用で確認する必要がある。
+
+## この記録の後の変更 (再実行が必要)
+
+この記録の試験 (`npm run test:docker`、commit `e693487`) の後に、次の変更を入れた。これらは実 Docker では**未実行**である。
+
+- 拒否ログの読み取りが stage の結果を変えないようにした。読めない・上限で切れた場合は、stage ごとの `logs` の状態 (`unavailable` / `truncated`) で記録する。
+- agent の出力の検査上限から、記録の予約分 (1 ファイル・64 KiB) を引いた。記録の追加と検証は publish の前と後に行う。
+- 想定外のエラーは `PermanentRunnerError` に包み、Issue の文面からは絶対パスを `[path]` に置き換える。
+- 成果物ディレクトリに途中まで書かれたファイルがあれば、終了結果を書く前に消す。
+- 上の変更の単体試験は `npm test` で通した (50 files、791 tests)。`test:docker` の再実行は coordinator が行う。
+- 改ざん・切り詰め・publish 拒否・期限切れ token の試験は、`e693487` の時点では実行済みで成功している。この変更の後の結果は、再実行の記録で確認する。

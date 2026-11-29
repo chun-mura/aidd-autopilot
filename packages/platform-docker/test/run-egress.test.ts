@@ -204,14 +204,16 @@ describe("RunEgress.readAccessLog", () => {
 
     const log = await egress(commands).readAccessLog(RUN);
 
-    expect(log).toBe("1.000 TCP_DENIED/403 evil.example:443\n");
+    expect(log).toEqual({ exitCode: 0, stdout: "1.000 TCP_DENIED/403 evil.example:443\n" });
     expect(commands.invocations.map(({ arguments: args }) => args)).toEqual([["logs", PROXY]]);
   });
 
-  it("fails when the log cannot be read, so a run never loses its denial record silently", async () => {
-    const commands = new FakeCommandRunner([{ exitCode: 1, stdout: "", stderr: "no such container" }]);
+  it("returns a non-zero exit with the output it has, so the caller can keep a capped read", async () => {
+    const commands = new FakeCommandRunner([{ exitCode: 1, stdout: "1.000 TCP_DENIED/403 evil.example:443\n", stderr: "" }]);
 
-    await expect(egress(commands).readAccessLog(RUN)).rejects.toThrow("Failed to read egress proxy log");
+    const log = await egress(commands).readAccessLog(RUN);
+
+    expect(log).toEqual({ exitCode: 1, stdout: "1.000 TCP_DENIED/403 evil.example:443\n" });
   });
 });
 

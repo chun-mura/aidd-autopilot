@@ -367,11 +367,15 @@ stage の network は `--internal` で、外部への直接の経路は無い。
   記録するのは宛先の host:port、件数、初回と最終の時刻だけ。URL のパス・クエリ・ヘッダーは残さない。
   平文 HTTP の拒否はログに含めない (ログは CONNECT に限る)。宛先の列挙は 50 件まで、件数は全数を数える
 - 拒否の件数は `result.json` の `egress_denied_count` と RunRecord の `egress_denied_count` に出る。`controller status` の出力にも含まれる。
+- 各 proxy の記録の状態は `logs` に出る: `complete` (全部を読んだ)、`truncated` (読み取りの上限で切れた。読めた部分だけを数えた)、
+  `unavailable` (読めなかった)。ログの読み取りが失敗しても stage の結果は変わらない。
+- agent の出力は、上限から記録の予約分 (1 ファイル・64 KiB) を引いた値で検査する。記録は必ず成果物に収まる。
+  `maxArtifactFiles` が 1 以下、または `maxArtifactBytes` が 64 KiB 以下の設定では runner を作れない。
 - stage が失敗した run は、後述の例外を除き `result.json` と denial の記録を残す。失敗の扱いは次のとおり:
   - agent の起動前の失敗 (deps など): `runner_infrastructure` / `retryable_external`。従来どおり再試行の対象になる
-  - agent の起動後の永続的な失敗 (ingest・publish など、検証済みの成果物が無いものを含む): `failed` の結果
-    (`failure_code` は `runner_stage_failed`、`message` に原因)。controller はこの run を blocked として Issue に出す。
-    従来は reconcile の失敗が繰り返された後に blocked になっていた
+  - agent の起動後の永続的な失敗 (ingest・publish など、検証済みの成果物が無いものを含む): 従来どおり即 blocked になる。
+    変わったのは 2 点: 結果が `failed` (`failure_code` は `runner_stage_failed`) として残り、拒否の記録も残ること。
+    Issue に出る文面は、生の例外ではなく、絶対パスを `[path]` に置き換えた原因 (`Runner stage failed before a result was produced: ...`)
   - 停止 (emergency stop) と container runtime の不在は結果を書かず、従来どおり例外になる
 - ドメインの制限だけでは、許可したドメインへの持ち出しは防げない。`api.anthropic.com` には、プロンプトとして
   workspace の内容と Issue 本文が送られる。これはモデル API への外部送信として扱い、
