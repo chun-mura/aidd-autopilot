@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Work only in `/Users/nakamurakohki/workspace/private_dev/aidd-ecosystem/aidd-autopilot/.worktrees/modular-autopilot-core`.
+- Work only in `.worktrees/modular-autopilot-core`.
 - Write every regression test first, run it against the old code, and confirm the expected RED before implementation.
 - Legacy launches must validate the legacy driver entrypoint and must never invoke the modular `--request` entrypoint.
 - Production `controller tick` must fail closed without an approval covering all four fixtures and the configured modular image.

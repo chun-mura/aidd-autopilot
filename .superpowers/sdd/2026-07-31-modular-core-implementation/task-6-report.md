@@ -97,10 +97,10 @@ Every production fix above followed an observed failing regression.
 
 ### Verification
 
-- `/Users/nakamurakohki/.volta/bin/npm test -- --run` — 11 files, 120 tests passed.
+- `npm test -- --run` — 11 files, 120 tests passed.
 - `bats tests/*.bats` — 97 tests passed.
-- `/Users/nakamurakohki/.volta/bin/npm run typecheck` — passed for all packages.
-- Isolated `/Users/nakamurakohki/.volta/bin/npm ci --ignore-scripts --offline` — passed; `npm ls @octokit/core --workspace @aidd-autopilot/adapter-github` resolved `@octokit/core@7.0.6`.
+- `npm run typecheck` — passed for all packages.
+- Isolated `npm ci --ignore-scripts --offline` — passed; `npm ls @octokit/core --workspace @aidd-autopilot/adapter-github` resolved `@octokit/core@7.0.6`.
 - `./scripts/build-image.sh` — passed vendor provenance verification, runner/proxy builds, and in-image plugin load verification. Runner digest: `sha256:2e57bffbe5f16787b1e3e010d53caac60b6c748e3eeef52718c5269ac0e70425`.
 - `git diff --check` — passed.
 
@@ -145,9 +145,9 @@ Implementation commit: `cdc0eeae6f2a1dfee4bf49c55bcd15728be78ce9` (`fix: harden 
 
 ### Verification
 
-- `/Users/nakamurakohki/.volta/bin/npm test -- --run` — 11 files, 131 tests passed.
+- `npm test -- --run` — 11 files, 131 tests passed.
 - `bats tests/*.bats` — 97 tests passed.
-- `/Users/nakamurakohki/.volta/bin/npm run typecheck` — passed for all packages.
+- `npm run typecheck` — passed for all packages.
 - `./scripts/build-image.sh` — passed with the canonical default build context, vendor provenance verification, runner/proxy builds, and in-image plugin load check. Runner digest: `sha256:2e57bffbe5f16787b1e3e010d53caac60b6c748e3eeef52718c5269ac0e70425`.
 - `git diff --check` — passed.
 
@@ -182,6 +182,6 @@ The new tagged-image rebuild regression failed against the old implementation af
 
 ### Verification
 
-- `/Users/nakamurakohki/.volta/bin/npm test -- --run packages/platform-docker/test/docker-launcher.test.ts` — 1 file, 21 tests passed.
-- `/Users/nakamurakohki/.volta/bin/npm test -- --run` — 11 files, 132 tests passed.
-- `/Users/nakamurakohki/.volta/bin/npm run typecheck` — passed for all packages.
+- `npm test -- --run packages/platform-docker/test/docker-launcher.test.ts` — 1 file, 21 tests passed.
+- `npm test -- --run` — 11 files, 132 tests passed.
+- `npm run typecheck` — passed for all packages.
