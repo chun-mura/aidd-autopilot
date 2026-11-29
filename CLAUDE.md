@@ -33,6 +33,7 @@ npm run test:e2e
 npm run test:docker          # real Docker; sets AIDD_DOCKER_TESTS=1; needs images built first; not run in CI
 scripts/build-image.sh
 scripts/check-vendor.sh      # vendor check against LOCK.json on the working tree; also run by build-image.sh and CI
+scripts/check-home-paths.sh  # no /Users/<name>/, /home/<name>/ or -Users-<name>- in tracked files; also run by CI
 scripts/update-vendor.sh <name> <commit>   # raise a vendored plugin pin (aidd, superpowers); README "プラグインの pin を上げる"
 npm --prefix apps/controller run build
 bin/aidd-autopilot controller tick
@@ -48,8 +49,8 @@ scripts/install-launchd.sh
 `npm test` excludes `tests/docker/**`. The docker project skips every test unless
 `AIDD_DOCKER_TESTS=1` is set, so a plain `vitest` run does not touch Docker.
 
-`.github/workflows/ci.yml` runs typecheck, `npm test`, `npm run test:e2e`, shellcheck and
-`scripts/check-vendor.sh` on pull requests and main. It does not run `npm run test:docker` or any real
+`.github/workflows/ci.yml` runs typecheck, `npm test`, `npm run test:e2e`, shellcheck,
+`scripts/check-vendor.sh` and `scripts/check-home-paths.sh` on pull requests and main. It does not run `npm run test:docker` or any real
 model call, so the Docker-boundary run recorded in the verification document stays a required local
 step (see the last paragraph below). README "CI" lists the same split.
 
