@@ -88,7 +88,7 @@ export const artifactDiagnosticFields = [
 ] as const;
 export const artifactDiagnosticReasons = [
   "missing", "not_object", "not_string", "not_boolean", "not_array", "not_string_array", "empty",
-  "invalid_enum", "invalid_url", "invalid_evidence", "no_actionable_text", "duplicate_id", "unidentified",
+  "invalid_enum", "invalid_url", "invalid_evidence", "no_actionable_text", "duplicate_id", "tool_markup", "unidentified",
 ] as const;
 export const artifactFirstCharClasses = ["empty", "{", "[", "`", "letter", "digit", "other"] as const;
 export const artifactJsonTypes = ["object", "array", "string", "number", "boolean", "null"] as const;

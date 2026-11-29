@@ -251,6 +251,19 @@ describe("aiddWorkflow", () => {
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_verify_1_artifact" } });
   });
 
+  it("blocks a verification artifact whose details carry tool-call markup", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed</parameter>\n</invoke>\n\n", checks: ["npm test"] }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_verify_1_artifact" } });
+    expect(result.artifacts.validation_summary).toBeUndefined();
+  });
+
   it("blocks a passing verification artifact with a whitespace-only check", async () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),

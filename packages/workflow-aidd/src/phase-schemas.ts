@@ -8,8 +8,20 @@
  */
 export type JsonSchema = Record<string, unknown>;
 
-const nonEmptyString = { type: "string", minLength: 1 };
+/**
+ * Tool-call markup that leaked into model text, such as the closing tags of a tool call. Free text that
+ * reaches a PR body, an Issue comment, or validation_summary must not carry it. Matches containsToolMarkup.
+ */
+export const toolMarkupPattern = "</?(?:antml:)?(?:invoke|parameter|function_calls)\\b";
+
+export function containsToolMarkup(text: string): boolean {
+  return new RegExp(toolMarkupPattern).test(text);
+}
+
 const stringArray = { type: "array", items: { type: "string" } };
+const nonEmptyString = { type: "string", minLength: 1 };
+const publishedText = { ...nonEmptyString, not: { pattern: toolMarkupPattern } };
+const publishedTextArray = { type: "array", items: { type: "string", not: { pattern: toolMarkupPattern } } };
 // Matches hasNonWhitespaceText in workflow.ts: JavaScript \S is the complement of the whitespace trim() removes.
 const containsNonWhitespaceText = { type: "array", contains: { type: "string", pattern: "\\S" } };
 
@@ -18,7 +30,7 @@ const triageSchema: JsonSchema = {
   required: ["ambiguous", "questions", "size", "summary"],
   properties: {
     ambiguous: { type: "boolean" },
-    questions: stringArray,
+    questions: publishedTextArray,
     size: { enum: ["S", "M", "L"] },
     summary: nonEmptyString,
   },
@@ -55,8 +67,8 @@ const verifySchema: JsonSchema = {
   required: ["status", "details", "checks"],
   properties: {
     status: { enum: ["pass", "fail"] },
-    details: nonEmptyString,
-    checks: stringArray,
+    details: publishedText,
+    checks: publishedTextArray,
   },
   if: { properties: { status: { const: "pass" } }, required: ["status"] },
   then: { properties: { checks: containsNonWhitespaceText } },
@@ -89,7 +101,7 @@ const reviewSchema: JsonSchema = {
     pr: {
       type: "object",
       required: ["title", "body"],
-      properties: { title: nonEmptyString, body: nonEmptyString },
+      properties: { title: publishedText, body: publishedText },
     },
   },
 };
