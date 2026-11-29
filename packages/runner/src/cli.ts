@@ -19,6 +19,8 @@ const WORKFLOW_PASSTHROUGH = [
   "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
   "http_proxy", "https_proxy", "no_proxy",
   "AIDD_AUTOPILOT_SHADOW",
+  // Set only for a repository with a declared setup: where the deps stage left the Go and pip caches.
+  "GOPATH", "GOMODCACHE", "GOCACHE", "GOTMPDIR", "GOPROXY", "PIP_CACHE_DIR",
 ] as const;
 const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
 const ENVELOPE_MAX_BYTES = 16 * 1024;

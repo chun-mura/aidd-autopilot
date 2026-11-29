@@ -98,10 +98,29 @@ function npmDefaultScript(ignoreScripts: boolean): string {
   ].join("\n");
 }
 
+/**
+ * Caches and the venv live on the workspace volume but outside the repository's tree or excluded from
+ * it, so no commit can carry them. The deps stage fills them, and the agent stage (no package network)
+ * reads them. Only a repository that declares a setup gets them; without one nothing changes.
+ */
+const CONTAINER_CACHE = "/workspace/cache";
+const SETUP_VENV_EXCLUDE = "/.venv/";
+const SETUP_PATH = `${CONTAINER_PATH}:/workspace/repo/.venv/bin`;
+const SHARED_SETUP_ENVIRONMENT: Record<string, string> = {
+  GOPATH: `${CONTAINER_CACHE}/go`,
+  GOMODCACHE: `${CONTAINER_CACHE}/go/pkg/mod`,
+  GOCACHE: `${CONTAINER_CACHE}/go-build`,
+  GOTMPDIR: `${CONTAINER_CACHE}/go-tmp`,
+  PIP_CACHE_DIR: `${CONTAINER_CACHE}/pip`,
+  PATH: SETUP_PATH,
+};
+
 /** Runs each declared command in its own shell, in the repository. The first failure stops the stage. */
 const SETUP_COMMANDS_SCRIPT = [
   "set -eu",
   `cd ${CONTAINER_REPO}`,
+  `mkdir -p .git/info && printf '%s\\n' '${SETUP_VENV_EXCLUDE}' >> .git/info/exclude`,
+  `mkdir -p ${CONTAINER_CACHE}/go-tmp ${CONTAINER_CACHE}/pip`,
   'for cmd in "$@"; do sh -c "$cmd"; done',
 ].join("\n");
 
@@ -469,7 +488,13 @@ export class StagedDockerRunner implements RunnerLauncher {
       user: `${WORKFLOW_UID}:${WORKFLOW_UID}`,
       entrypoint: "/bin/sh",
       arguments: scriptArguments,
-      environment: { ...proxyEnvironment(proxyUrl), ...npmEnvironment, PATH: CONTAINER_PATH, HOME: CONTAINER_WORKFLOW_HOME },
+      environment: {
+        ...proxyEnvironment(proxyUrl),
+        ...npmEnvironment,
+        PATH: CONTAINER_PATH,
+        HOME: CONTAINER_WORKFLOW_HOME,
+        ...(setup === undefined ? {} : SHARED_SETUP_ENVIRONMENT),
+      },
       mounts: [],
       volumesFrom: [context.names.workspaceHolder],
       tmpfs: [tmpMount(this.options.limits.tmpSize), workflowHomeMount(this.options.limits.tmpSize)],
@@ -491,6 +516,9 @@ export class StagedDockerRunner implements RunnerLauncher {
         ...proxyEnvironment(proxyUrl),
         PATH: CONTAINER_PATH,
         HOME: CONTAINER_WORKFLOW_HOME,
+        // Modules and wheels were fetched by the deps stage. The agent stage has no package network,
+        // so Go fails fast on a missing module instead of trying the proxy.
+        ...(context.setup === undefined ? {} : { ...SHARED_SETUP_ENVIRONMENT, GOPROXY: "off" }),
         CLAUDE_CONFIG_DIR: CONTAINER_CLAUDE_CONFIG,
         AIDD_RUNNER_CONFIG_SEED: CONTAINER_CLAUDE_SEED,
         AIDD_RUNNER_ARTIFACT_DIR: CONTAINER_OUTPUT,

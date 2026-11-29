@@ -645,12 +645,51 @@ describe("StagedDockerRunner deps setup", () => {
 
     expect(deps.slice(-5)).toEqual([
       "-c",
-      "set -eu\ncd /workspace/repo\nfor cmd in \"$@\"; do sh -c \"$cmd\"; done",
+      [
+        "set -eu",
+        "cd /workspace/repo",
+        "mkdir -p .git/info && printf '%s\\n' '/.venv/' >> .git/info/exclude",
+        "mkdir -p /workspace/cache/go-tmp /workspace/cache/pip",
+        'for cmd in "$@"; do sh -c "$cmd"; done',
+      ].join("\n"),
       "sh",
       "python3 -m venv .venv",
       ".venv/bin/pip install -r requirements.txt",
     ]);
     expect(deps).toEqual(expect.arrayContaining(["-e", "npm_config_ignore_scripts=true"]));
+  });
+
+  it("points the deps and agent stages at the shared caches and venv, and only for a declared setup", async () => {
+    const { launcher, docker, requestPath, request } = await fixture();
+    await writeFile(requestPath, `${JSON.stringify({ ...request, setup: { commands: ["true"], allow_install_scripts: false, timeout_seconds: 600 } })}\n`);
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    const shared = [
+      "-e", "GOPATH=/workspace/cache/go",
+      "-e", "GOMODCACHE=/workspace/cache/go/pkg/mod",
+      "-e", "GOCACHE=/workspace/cache/go-build",
+      "-e", "GOTMPDIR=/workspace/cache/go-tmp",
+      "-e", "PIP_CACHE_DIR=/workspace/cache/pip",
+      "-e", "PATH=/usr/local/bin:/usr/bin:/bin:/workspace/repo/.venv/bin",
+    ];
+    expect(docker.stageRuns("deps")[0]!.arguments).toEqual(expect.arrayContaining(shared));
+    const agent = docker.stageRuns("agent")[0]!.arguments;
+    expect(agent).toEqual(expect.arrayContaining([...shared, "-e", "GOPROXY=off"]));
+    expect(agent).not.toContain("PATH=/usr/local/bin:/usr/bin:/bin");
+  });
+
+  it("leaves the shared caches out of the deps and agent stages when no setup is declared", async () => {
+    const { launcher, docker, requestPath } = await fixture();
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    for (const stage of ["deps", "agent"]) {
+      const arguments_ = docker.stageRuns(stage)[0]!.arguments;
+      expect(arguments_.join("\n")).not.toContain("GOMODCACHE");
+      expect(arguments_.join("\n")).not.toContain("PIP_CACHE_DIR");
+      expect(arguments_.join("\n")).not.toContain("GOPROXY");
+    }
   });
 
   it("drops the lockfile default when commands are declared", async () => {

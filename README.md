@@ -292,7 +292,15 @@ config.json の値で動く。
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
-  `setup.commands` で Python・Go などを使う場合、runner image に python3・pip・venv・Go (`GOTOOLCHAIN=local`) が入っている
+  runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
+- 依存は deps stage で取得し、agent stage (パッケージの network なし) はそれを使う。`setup` を書いたリポジトリにだけ、次の環境変数が両 stage に入る
+  (workspace volume 上、リポジトリの外。`/workspace/cache` は `workspace_size` を消費する)
+  - `GOPATH=/workspace/cache/go`、`GOMODCACHE=/workspace/cache/go/pkg/mod`、`GOCACHE=/workspace/cache/go-build`、`GOTMPDIR=/workspace/cache/go-tmp`
+  - `PIP_CACHE_DIR=/workspace/cache/pip`
+  - `PATH` の末尾に `/workspace/repo/.venv/bin`。Python の venv は **リポジトリ直下の `.venv`** に作る (`python3 -m venv .venv`)
+  - agent stage だけ `GOPROXY=off`。足りない module は proxy に出ず、すぐ失敗する
+- `.venv/` は deps stage が `.git/info/exclude` に書くため、agent の commit に入らない。ほかの生成物は commit されうる
+- 注意: Go の test バイナリは `GOTMPDIR` (workspace 上) で実行される。`/tmp` は noexec のため。workspace volume の exec 可否は実 Docker で未確認
 - `setup.commands` は任意のコードを動かす。default branch の版だけを読み、PR からは変えられないが、
   書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
   pip の sdist の build は止まらない

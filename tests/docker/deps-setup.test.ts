@@ -9,11 +9,11 @@ import type { RunRequest } from "@aidd-autopilot/contracts";
 import { prepareBaseBundle } from "../../apps/controller/src/main.js";
 import { runDocker, StagedDockerRunner, type StagedRunnerOptions } from "../../packages/platform-docker/src/index.js";
 
-// Real-Docker run for a Python repository with no npm lockfile. The repository declares its
-// dependencies as a setup command, so the deps stage must install them through the pypi allowlist
-// and the run must still reach the agent and publish stages. The model is the stub claude from
-// tests/docker/fixtures/fake-claude, the remote is a local bare repository, and the secrets are fake.
-// Excluded from `npm test`; runs with `npm run test:docker`.
+// Real-Docker runs for repositories with no npm lockfile. Each declares its dependencies as a setup
+// command, so the deps stage must fetch them through its allowlist and the run must still reach the
+// agent and publish stages. The model is the stub claude from tests/docker/fixtures/fake-claude, the
+// remote is a local bare repository, and the secrets are fake. Excluded from `npm test`; runs with
+// `npm run test:docker`.
 
 const enabled = process.env.AIDD_DOCKER_TESTS === "1";
 const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -22,10 +22,26 @@ const PROXY_IMAGE = "aidd-autopilot-proxy:latest";
 const FAKE_IMAGE = "aidd-autopilot-runner:fake-claude-test";
 const MODEL_SECRET = `AIDD_FAKE_SECRET_${randomBytes(8).toString("hex")}`;
 const GITHUB_SECRET = `AIDD_FAKE_SECRET_${randomBytes(8).toString("hex")}`;
-const REPOSITORY = "owner/python-repo";
 const RUNTIME = execFileSync("sh", ["-c", "command -v docker"], { encoding: "utf8" }).trim();
 
-describe.skipIf(!enabled)("deps setup for a Python repository on real Docker", () => {
+const cases = [
+  {
+    name: "Python",
+    fixture: "python-setup",
+    repository: "owner/python-repo",
+    commands: ["python3 -m venv .venv", ".venv/bin/pip install -r requirements.txt"],
+    depsEgress: ["pypi.org", "files.pythonhosted.org"],
+  },
+  {
+    name: "Go",
+    fixture: "go-setup",
+    repository: "owner/go-repo",
+    commands: ["go mod download"],
+    depsEgress: ["proxy.golang.org", "sum.golang.org"],
+  },
+] as const;
+
+describe.skipIf(!enabled).each(cases)("deps setup for a $name repository on real Docker", (testCase) => {
   const runId = randomUUID();
   const scratch: string[] = [];
   let root = "";
@@ -35,7 +51,7 @@ describe.skipIf(!enabled)("deps setup for a Python repository on real Docker", (
   let baseSha = "";
 
   beforeAll(async () => {
-    root = await mkdtemp(join(tmpdir(), "aidd-python-setup-"));
+    root = await mkdtemp(join(tmpdir(), "aidd-deps-setup-"));
     scratch.push(root);
     const built = await runDocker({}, [
       "build", "-q", "-t", FAKE_IMAGE,
@@ -49,9 +65,9 @@ describe.skipIf(!enabled)("deps setup for a Python repository on real Docker", (
     artifactRoot = join(root, "artifacts");
     await mkdir(artifactRoot, { recursive: true });
     git(root, ["init", "-q", "--bare", "-b", "main", remote]);
-    await cp(join(repositoryRoot, "tests/docker/fixtures/python-setup"), source, { recursive: true });
+    await cp(join(repositoryRoot, "tests/docker/fixtures", testCase.fixture), source, { recursive: true });
     git(source, ["init", "-q", "-b", "main"]);
-    git(source, ["add", "requirements.txt", "app.py"]);
+    git(source, ["add", "."]);
     git(source, ["-c", "user.email=smoke@example.invalid", "-c", "user.name=Smoke", "commit", "-q", "-m", "base"]);
     git(source, ["push", "-q", remote, "main"]);
     baseSha = git(source, ["rev-parse", "HEAD"]);
@@ -61,29 +77,25 @@ describe.skipIf(!enabled)("deps setup for a Python repository on real Docker", (
     await Promise.all(scratch.splice(0).map((path) => rm(path, { recursive: true, force: true })));
   }, 300_000);
 
-  it("installs the declared Python dependencies in the deps stage, then completes the run", async () => {
-    const branch = `aidd/owner-python-repo-1-${runId}`;
-    const prepared = await prepareBaseBundle({ repositoryDirectory: source, remote, repository: REPOSITORY, target: join(root, "prepared", runId) });
+  it("runs the declared setup in the deps stage, then completes the run", async () => {
+    const branch = `aidd/${testCase.fixture}-1-${runId}`;
+    const prepared = await prepareBaseBundle({ repositoryDirectory: source, remote, repository: testCase.repository, target: join(root, "prepared", runId) });
     expect(prepared.baseSha).toBe(baseSha);
     const artifactDirectory = join(artifactRoot, runId);
     await mkdir(artifactDirectory, { recursive: true });
     const request: RunRequest = {
       schema_version: 1,
       run_id: runId,
-      task: { provider: "github", repository: REPOSITORY, issue_number: 1 },
-      issue_context: { title: "Python smoke", body: "Python setup run", comments: [] },
+      task: { provider: "github", repository: testCase.repository, issue_number: 1 },
+      issue_context: { title: `${testCase.name} smoke`, body: "Deps setup run", comments: [] },
       workflow: { id: "aidd", version: "1" },
       limits: { max_usd: 5, max_wall_clock_seconds: 300, max_attempts: 1 },
       workspace: { branch, artifact_dir: artifactDirectory, working_dir: prepared.directory },
-      setup: {
-        commands: ["python3 -m venv .venv", ".venv/bin/pip install -r requirements.txt"],
-        allow_install_scripts: false,
-        timeout_seconds: 600,
-      },
+      setup: { commands: [...testCase.commands], allow_install_scripts: false, timeout_seconds: 600 },
     };
     const requestPath = join(artifactDirectory, "request.json");
     await writeFile(requestPath, `${JSON.stringify(request)}\n`);
-    const launcher = new StagedDockerRunner(pythonOptions(FAKE_IMAGE, artifactRoot, remote));
+    const launcher = new StagedDockerRunner(setupOptions(FAKE_IMAGE, artifactRoot, remote, testCase.depsEgress));
 
     const launched = await launcher.launch(requestPath);
     const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
@@ -99,22 +111,18 @@ describe.skipIf(!enabled)("deps setup for a Python repository on real Docker", (
   }, 900_000);
 });
 
-function pythonOptions(image: string, artifactRoot: string, remote: string): StagedRunnerOptions {
+function setupOptions(image: string, artifactRoot: string, remote: string, depsEgress: readonly string[]): StagedRunnerOptions {
   return {
     image,
     proxyImage: PROXY_IMAGE,
     runtime: RUNTIME,
     artifactRoot,
-    egress: {
-      deps: ["pypi.org", "files.pythonhosted.org"],
-      agent: ["api.anthropic.com"],
-      publish: ["github.com"],
-    },
+    egress: { deps: depsEgress, agent: ["api.anthropic.com"], publish: ["github.com"] },
     limits: {
       cpus: 1,
       memory: "1g",
       pidsLimit: 256,
-      workspaceSize: "256m",
+      workspaceSize: "1g",
       tmpSize: "64m",
       outputSize: "768m",
       maxArtifactBytes: 16 * 1024 * 1024,
