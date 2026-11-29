@@ -64,6 +64,8 @@ vendor_verify_source() {
   }
   actual_commit="$(git hash-object -t commit "$commit_path")"
   recorded_tree="$(awk 'NR == 1 && $1 == "tree" { print $2 }' "$commit_path")"
+  # The || branch must run when either comparison fails, which is the intent of this A && B || C form.
+  # shellcheck disable=SC2015
   [ "$actual_commit" = "$expected_commit" ] && [ "$recorded_tree" = "$expected_tree" ] || {
     echo "vendor check: vendor commit provenance does not match LOCK.json: $directory" >&2
     return 1
