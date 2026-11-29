@@ -10,7 +10,9 @@ import {
   Controller,
   FileRunArtifacts,
   FileRunStore,
+  RepositoryConfigTable,
   type PullRequestPolicySource,
+  type RepositoryConfigLoader,
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
@@ -18,7 +20,7 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GitHubBranchProtection, GitHubIssueSource } from "@aidd-autopilot/adapter-github";
+import { GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource } from "@aidd-autopilot/adapter-github";
 import {
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,
@@ -104,6 +106,8 @@ export class ShadowIssueSource implements IssueSource {
 interface ControllerSystem {
   controller: Controller;
   pullRequestPolicy: PullRequestPolicySource;
+  /** Loaded once per tick by the dispatch gate; the controller dispatches with the same resolutions. */
+  repositoryConfigs: RepositoryConfigLoader;
   stateDirectory: string;
   shadow?: ShadowIssueSource;
 }
@@ -131,6 +135,7 @@ export class PreparingRunnerLauncher implements RunnerLauncher {
       repository: request.task.repository,
       runId: request.run_id,
       branch: request.workspace.branch,
+      baseBranch: request.workspace.base_branch,
     });
     return this.staged.launch(requestPath);
   }
@@ -160,23 +165,23 @@ export class GitWorkspaceManager {
   }
 
   /**
-   * Fetches the repository's default branch from origin into a throwaway bare repository, then
+   * Fetches the run's base branch (the repository's default branch for requests written before #16) from origin into a throwaway bare repository, then
    * writes that base commit as one bundle under the run's directory. Only the bundle and a record
    * with its digest leave this function. The source tree is read, never checked out or written.
    */
-  async prepare(input: { repository: string; runId: string; branch: string }): Promise<PreparedRun> {
+  async prepare(input: { repository: string; runId: string; branch: string; baseBranch?: string | undefined }): Promise<PreparedRun> {
     const source = this.sourceWorkspaces[input.repository];
     if (source === undefined) throw new Error(`No workspace mapping for repository ${input.repository}`);
     await verifyWorkspaceRepository(source, input.repository);
     const target = this.pathForRun(input.runId);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     await chmod(this.root, 0o700);
-    return prepareBaseBundle({ repositoryDirectory: source, remote: "origin", repository: input.repository, target });
+    return prepareBaseBundle({ repositoryDirectory: source, remote: "origin", repository: input.repository, target, baseBranch: input.baseBranch });
   }
 }
 
 /**
- * Fetches a remote's default branch into a throwaway bare repository and writes that base commit
+ * Fetches a remote's base branch (its default branch when none is given) into a throwaway bare repository and writes that base commit
  * as one bundle, plus a record with its digest, under `target`. The repository directory is only
  * read. Nothing in the source tree is checked out or written.
  */
@@ -185,15 +190,16 @@ export async function prepareBaseBundle(input: {
   remote: string;
   repository: string;
   target: string;
+  baseBranch?: string | undefined;
 }): Promise<PreparedRun> {
   const { repositoryDirectory: source, remote, target } = input;
   await rm(target, { recursive: true, force: true });
   await mkdir(join(target, PREPARED_INPUT_DIRECTORY), { recursive: true, mode: 0o700 });
   try {
-    const defaultBranch = await defaultBranchOf(source, remote);
-    await executeFile("git", ["-C", source, "fetch", "--quiet", "--no-tags", remote, defaultBranch]);
+    const baseBranch = input.baseBranch ?? await defaultBranchOf(source, remote);
+    await executeFile("git", ["-C", source, "fetch", "--quiet", "--no-tags", remote, `refs/heads/${baseBranch}`]);
     const baseSha = (await executeFile("git", ["-C", source, "rev-parse", "--verify", "FETCH_HEAD^{commit}"])).trim();
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) throw new Error("Default branch did not resolve to a commit");
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) throw new Error("Base branch did not resolve to a commit");
 
     const baseRepository = join(target, "base.git");
     await executeFile("git", ["init", "--quiet", "--bare", "--template=", baseRepository]);
@@ -271,6 +277,11 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     shadowMode,
   });
   const runner = new PreparingRunnerLauncher(staged, workspaceManager);
+  const repositoryConfigs = new RepositoryConfigTable(
+    new GitHubRepositoryConfigSource({ token: config.controllerGithubToken }),
+    config.repositories,
+    config.limits,
+  );
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
     issue,
@@ -288,9 +299,10 @@ export function composeController(config: ControllerConfig, shadowMode = false):
       artifact_dir: join(artifactRoot, runId),
     }),
     modelDataPolicy: (repository) => config.repositoryModelDataPolicies[repository],
+    repositoryConfig: (repository) => repositoryConfigs.get(repository),
     createRunId: randomUUID,
   });
-  return { controller, pullRequestPolicy: branchProtection, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
+  return { controller, pullRequestPolicy: branchProtection, repositoryConfigs, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
 }
 
 export interface CliDependencies {
@@ -545,10 +557,14 @@ async function gatedTick(
   await assertContainerRuntimeAvailable(config.containerRuntime);
   await verifyImages(config);
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
-  await Promise.all(config.repositories.map((repository) => system.pullRequestPolicy.assertPullRequestRequired(
-    repository,
-    "main",
-  )));
+  const repositoryConfigs = await system.repositoryConfigs.load();
+  await Promise.all(config.repositories.map(async (repository) => {
+    const resolution = repositoryConfigs.get(repository);
+    if (resolution === undefined) throw new Error(`Dispatch refused: no repository configuration was loaded for ${repository}`);
+    // An invalid config blocks that repository's Issues at dispatch; its ruleset is not checked here.
+    if (!resolution.ok) return;
+    await system.pullRequestPolicy.assertPullRequestRequired(repository, resolution.base_branch);
+  }));
   const beforeDispatch = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));
   runFailures.push(...(await resumeRetryWaitRuns(system.controller, beforeDispatch.records)).map(describeRunFailure));

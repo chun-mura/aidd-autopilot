@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
+import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RepositoryConfigResolution, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { loadConfig, type ControllerConfig } from "../src/config.js";
 import { readPreparedBase } from "@aidd-autopilot/platform-docker";
 import { composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
@@ -328,6 +329,7 @@ describe("shadow execution", () => {
       load: async () => config, verifyImages: imagesPinned,
       compose: () => ({
         controller,
+        repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
         stateDirectory,
         shadow,
@@ -353,6 +355,7 @@ describe("production command gate", () => {
     const config = { ...controllerConfigAt(directory), outputSize: "256m" };
 
     expect(() => composeController(config)).not.toThrow();
+    expect(composeController(config).repositoryConfigs).toBeDefined();
     const status = captureStream();
     await expect(runCli(["status"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
     expect(JSON.parse(status.text())).toEqual([]);
@@ -390,6 +393,7 @@ describe("production command gate", () => {
           retry: async (runId: string) => { calls.push(`retry:${runId}`); },
           tick: async () => { calls.push("tick"); },
         } as never,
+        repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
         stateDirectory,
       }),
@@ -435,6 +439,7 @@ describe("production command gate", () => {
           retry: async (runId: string) => { calls.push(`retry:${runId}`); },
           tick: async () => { calls.push("tick"); },
         } as never,
+        repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: {
           assertPullRequestRequired: async (repository: string, branch: string) => {
             calls.push(`protect:${repository}:${branch}`);
@@ -474,6 +479,7 @@ describe("production command gate", () => {
         retry: async (runId: string) => { calls.push(`retry:${runId}`); },
         tick: async () => { calls.push("tick"); },
       } as never,
+      repositoryConfigs: fixedRepositoryConfigs(config.repositories),
       pullRequestPolicy: {
         assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
       },
@@ -494,6 +500,52 @@ describe("production command gate", () => {
     const statusExitCode = await runCli(["status"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream });
     expect(statusExitCode).toBe(0);
     expect(JSON.parse(status.text()).map((record: { run_id: string }) => record.run_id)).toEqual(["run-healthy"]);
+  });
+
+  it("checks the ruleset on each repository's resolved base branch and skips invalid configs", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-config-")));
+    temporaryDirectories.push(directory);
+    const base = controllerConfigAt(directory);
+    const brokenWorkspace = join(directory, "source-broken");
+    const config: ControllerConfig = {
+      ...base,
+      repositories: ["owner/repo", "owner/broken"],
+      repositoryWorkspaces: { ...base.repositoryWorkspaces, "owner/broken": brokenWorkspace },
+      repositoryModelDataPolicies: { ...base.repositoryModelDataPolicies, "owner/broken": modelDataPolicy() },
+    };
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await initializeMappedRepository(base.repositoryWorkspaces["owner/repo"]!);
+    await mkdir(brokenWorkspace, { recursive: true });
+    await run("git", ["init", "-q", "-b", "main", brokenWorkspace]);
+    await run("git", ["-C", brokenWorkspace, "remote", "add", "origin", "git@github.com:owner/broken.git"]);
+    const calls: string[] = [];
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => config, verifyImages: imagesPinned,
+      compose: () => ({
+        controller: {
+          reconcile: async () => undefined,
+          retry: async () => undefined,
+          tick: async () => { calls.push("tick"); },
+        } as never,
+        pullRequestPolicy: {
+          assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
+        },
+        repositoryConfigs: {
+          load: async () => new Map<string, RepositoryConfigResolution>([
+            ["owner/repo", { ok: true, base_branch: "develop", limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 }, blob_sha: "b1" }],
+            ["owner/broken", { ok: false, errors: ["bad"], blob_sha: "b2" }],
+          ]),
+        },
+        stateDirectory,
+      }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(calls).toEqual(["protect:owner/repo:develop", "tick"]);
   });
 
   it("refuses a RunRecord that lacks state_changed_at instead of crashing the ordering", async () => {
@@ -521,6 +573,7 @@ describe("production command gate", () => {
           retry: async () => undefined,
           tick: async () => { calls.push("tick"); },
         } as never,
+        repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
         stateDirectory,
       }),
@@ -621,6 +674,7 @@ async function runGate(
         retry: async (runId: string) => { calls.push(`retry:${runId}`); },
         tick: async () => { calls.push("tick"); },
       } as never,
+      repositoryConfigs: fixedRepositoryConfigs(config.repositories),
       pullRequestPolicy: {
         assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
       },
@@ -884,6 +938,7 @@ describe("per-run failure isolation", () => {
           retry: async () => undefined,
           tick: async () => { calls.push("tick"); },
         } as never,
+        repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: {
           assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
         },
@@ -920,6 +975,25 @@ describe("filesystem and repository boundaries", () => {
 
     await expect(verifyWorkspaceRepository(repository, "owner/repo")).rejects.toThrow("does not match");
     await expect(verifyWorkspaceRepository(repository, "other/repo")).resolves.toBeUndefined();
+  });
+
+  it("prepares the base bundle from the requested base branch instead of the default branch", async () => {
+    const remote = await mkdtemp(join(tmpdir(), "aidd-controller-remote-"));
+    const repository = await mkdtemp(join(tmpdir(), "aidd-controller-source-"));
+    const worktreeRoot = await mkdtemp(join(tmpdir(), "aidd-controller-worktrees-"));
+    temporaryDirectories.push(remote, repository, worktreeRoot);
+    await run("git", ["init", "-b", "main", remote]);
+    await run("git", ["-C", remote, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "base"]);
+    await run("git", ["-C", remote, "switch", "-c", "develop"]);
+    await run("git", ["-C", remote, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "develop"]);
+    const developSha = (await execText("git", ["-C", remote, "rev-parse", "HEAD"])).trim();
+    await run("git", ["-C", remote, "switch", "main"]);
+    await run("git", ["init", "-b", "main", repository]);
+    const target = join(worktreeRoot, "run-1");
+
+    const prepared = await prepareBaseBundle({ repositoryDirectory: repository, remote, repository: "owner/repo", target, baseBranch: "develop" });
+
+    expect(prepared).toEqual({ directory: target, baseSha: developSha });
   });
 
   it("prepares a fixed base bundle of the default branch without writing into the source tree", async () => {

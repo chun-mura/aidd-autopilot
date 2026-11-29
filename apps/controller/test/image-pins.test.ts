@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
+import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { assertImagePins, checkImagePins, digestOf } from "../src/image-pins.js";
 import { runCli } from "../src/main.js";
 
@@ -136,7 +137,7 @@ describe("controller verify-images", () => {
     const stderr: string[] = [];
     const exitCode = await runCli(["verify-images"], {
       load: async () => config,
-      compose: () => ({ controller: {} as never, pullRequestPolicy: {} as never, stateDirectory: config.dataDirectory }),
+      compose: () => ({ controller: {} as never, repositoryConfigs: fixedRepositoryConfigs(["owner/repo"]), pullRequestPolicy: {} as never, stateDirectory: config.dataDirectory }),
       stdout: { write: (chunk: string) => { stdout.push(String(chunk)); return true; } } as unknown as NodeJS.WritableStream,
       stderr: { write: (chunk: string) => { stderr.push(String(chunk)); return true; } } as unknown as NodeJS.WritableStream,
     });
@@ -201,6 +202,7 @@ describe("dispatch image gate", () => {
       load: async () => config,
       compose: () => ({
         controller: { reconcile: async () => undefined, retry: async () => undefined, tick: async () => { calls.push("tick"); } } as never,
+        repositoryConfigs: fixedRepositoryConfigs(["owner/repo"]),
         pullRequestPolicy: { assertPullRequestRequired: async () => { calls.push("protect"); } },
         stateDirectory: join(directory, "production", "runs"),
       }),
