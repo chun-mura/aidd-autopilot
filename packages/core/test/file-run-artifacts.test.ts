@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts } from "../src/file-run-artifacts.js";
+import { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts, readVerifiedRunArtifact } from "../src/file-run-artifacts.js";
 
 const roots: string[] = [];
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
@@ -93,6 +93,39 @@ describe("FileRunArtifacts", () => {
   it("keeps the default limits when none are given", () => {
     expect(DEFAULT_RUN_ARTIFACT_LIMITS.maxResultBytes).toBeGreaterThan(0);
     expect(DEFAULT_RUN_ARTIFACT_LIMITS.maxArtifactCount).toBeGreaterThan(0);
+  });
+});
+
+describe("readVerifiedRunArtifact", () => {
+  it("returns the bytes of a manifested artifact from the same verified read", async () => {
+    const root = await temporaryRoot();
+    const directory = join(root, "run-1");
+    await new FileRunArtifacts(root).writeRequest(request(directory));
+    await writeBundle(directory);
+
+    const bytes = await readVerifiedRunArtifact(directory, "run-1", "events.ndjson");
+
+    expect(bytes?.toString("utf8")).toBe("event\n");
+  });
+
+  it("returns undefined for a name the manifest does not list", async () => {
+    const root = await temporaryRoot();
+    const directory = join(root, "run-1");
+    await new FileRunArtifacts(root).writeRequest(request(directory));
+    await writeBundle(directory);
+
+    await expect(readVerifiedRunArtifact(directory, "run-1", "missing.ndjson")).resolves.toBeUndefined();
+  });
+
+  it("refuses a directory whose artifact no longer matches the manifest", async () => {
+    const root = await temporaryRoot();
+    const directory = join(root, "run-1");
+    await new FileRunArtifacts(root).writeRequest(request(directory));
+    await writeBundle(directory);
+    await chmod(join(directory, "events.ndjson"), 0o600);
+    await writeFile(join(directory, "events.ndjson"), "tampered\n");
+
+    await expect(readVerifiedRunArtifact(directory, "run-1", "events.ndjson")).rejects.toThrow("digest");
   });
 });
 

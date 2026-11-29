@@ -42,6 +42,7 @@ bin/aidd-autopilot controller dry-run
 bin/aidd-autopilot controller stop --reason "<reason>"   # emergency stop: block dispatch, end in-flight runs as blocked
 bin/aidd-autopilot controller resume                      # only after no unfinished run and no labeled resource remains
 bin/aidd-autopilot controller verify-images               # runner/proxy digests exist locally and match; dispatch runs the same check
+bin/aidd-autopilot controller report --since <date|7d> [--until <date>] [--format markdown|json]   # aggregate runs (numbers/codes only); run before prune
 bin/aidd-autopilot controller prune --older-than <days> [--dry-run]   # delete terminal runs' records, artifacts, and workspaces
 scripts/install-launchd.sh     # macOS; scripts/install-systemd.sh on Linux
 ```
