@@ -1,0 +1,151 @@
+import { Ajv } from "ajv";
+import { describe, expect, it } from "vitest";
+import { schemaForPhase } from "../src/phase-schemas.js";
+import {
+  isDesignDocumentArtifact,
+  isDesignFixArtifact,
+  isDesignReviewArtifact,
+  isImplementationArtifact,
+  isReviewArtifact,
+  isTriageArtifact,
+  isVerificationArtifact,
+} from "../src/workflow.js";
+
+const ajv = new Ajv({ allErrors: true });
+
+const review = (findings: unknown) => ({ findings, pr: { title: "変更する (#7)", body: "PR本文" } });
+
+const phaseCases: Array<{ phase: string; guard: (value: unknown) => boolean; valid: unknown[]; invalid: unknown[] }> = [
+  {
+    phase: "triage",
+    guard: isTriageArtifact,
+    valid: [
+      { ambiguous: false, questions: [], size: "S", summary: "変更する" },
+      { ambiguous: false, questions: ["   "], size: "M", summary: "x" },
+      { ambiguous: true, questions: ["確認事項"], size: "L", summary: "要約" },
+    ],
+    invalid: [
+      { ambiguous: true, questions: [], size: "S", summary: "x" },
+      { ambiguous: true, questions: ["  \n"], size: "S", summary: "x" },
+      { ambiguous: "yes", questions: [], size: "S", summary: "x" },
+      { ambiguous: false, questions: [], size: "XL", summary: "x" },
+      { ambiguous: false, questions: [], size: "S", summary: "" },
+      { ambiguous: false, questions: [1], size: "S", summary: "x" },
+      { ambiguous: false, questions: [], size: "S" },
+    ],
+  },
+  {
+    phase: "design-generate",
+    guard: isDesignDocumentArtifact,
+    valid: [{ doc_path: "docs/design/example.md" }],
+    invalid: [{ doc_path: "" }, { doc_path: 3 }, {}],
+  },
+  {
+    phase: "design-review",
+    guard: isDesignReviewArtifact,
+    valid: [{ critical: false, findings: [] }, { critical: true, findings: ["指摘"] }],
+    invalid: [{ critical: "no", findings: [] }, { critical: false }, { critical: false, findings: [1] }, { critical: false, findings: "none" }],
+  },
+  {
+    phase: "design-fix",
+    guard: isDesignFixArtifact,
+    valid: [{ fixed: true }, { fixed: false }],
+    invalid: [{ fixed: "true" }, {}],
+  },
+  {
+    phase: "implement",
+    guard: isImplementationArtifact,
+    valid: [{ summary: "要約" }],
+    invalid: [{ summary: "" }, { summary: 1 }, {}],
+  },
+  {
+    phase: "verify",
+    guard: isVerificationArtifact,
+    valid: [
+      { status: "pass", details: "ok", checks: ["npm test"] },
+      { status: "fail", details: "failed", checks: [] },
+      { status: "fail", details: "failed", checks: ["   "] },
+    ],
+    invalid: [
+      { status: "pass", details: "ok", checks: [] },
+      { status: "pass", details: "ok", checks: [" "] },
+      { status: "maybe", details: "ok", checks: ["npm test"] },
+      { status: "pass", details: "", checks: ["npm test"] },
+      { status: "fail", details: "failed" },
+      { status: "pass", details: "ok", checks: "npm test" },
+    ],
+  },
+  {
+    phase: "review",
+    guard: isReviewArtifact,
+    valid: [
+      review([{ finding_id: "r1", status: "fixed", evidence: ["npm test"], rationale: "修正済み" }]),
+      review([{ finding_id: "r1", status: "fixed", evidence: ["npm test"] }]),
+      review([{ finding_id: "r2", status: "deferred", rationale: "後続で対応", tracking_url: "https://example.com/issues/1" }]),
+      review([{ finding_id: "r3", status: "rejected", rationale: "対象外" }]),
+      review([]),
+    ],
+    invalid: [
+      review([{ finding_id: "r1", status: "fixed" }]),
+      review([{ finding_id: "r1", status: "fixed", evidence: [] }]),
+      review([{ finding_id: "r1", status: "fixed", evidence: [""] }]),
+      review([{ finding_id: "r2", status: "deferred", rationale: "later" }]),
+      review([{ finding_id: "r2", status: "deferred", tracking_url: "https://example.com/1" }]),
+      review([{ finding_id: "r2", status: "deferred", rationale: "later", tracking_url: "ftp://example.com/1" }]),
+      review([{ finding_id: "r3", status: "rejected" }]),
+      review([{ finding_id: "r3", status: "rejected", rationale: "" }]),
+      review([{ finding_id: "", status: "rejected", rationale: "x" }]),
+      review([{ finding_id: "r4", status: "done", rationale: "x" }]),
+      review([{ finding_id: "r4", status: "rejected", rationale: "x", evidence: [] }]),
+      review("none"),
+      { findings: [] },
+      { findings: [], pr: { title: "変更する (#7)" } },
+      { findings: [], pr: { title: "変更する (#7)", body: "" } },
+    ],
+  },
+];
+
+describe.each(phaseCases)("$phase output schema", ({ phase, guard, valid, invalid }) => {
+  const validate = ajv.compile(schemaForPhase(phase));
+
+  it.each(valid)("accepts %j in both the schema and the guard", (value) => {
+    expect(validate(value)).toBe(true);
+    expect(guard(value)).toBe(true);
+  });
+
+  it.each(invalid)("rejects %j in both the schema and the guard", (value) => {
+    expect(validate(value)).toBe(false);
+    expect(guard(value)).toBe(false);
+  });
+});
+
+describe("rules JSON Schema cannot express stay with the guard", () => {
+  it("accepts duplicate review finding ids in the schema but the guard rejects them", () => {
+    const duplicated = review([
+      { finding_id: "r1", status: "rejected", rationale: "対象外" },
+      { finding_id: "r1", status: "rejected", rationale: "重複" },
+    ]);
+
+    expect(ajv.compile(schemaForPhase("review"))(duplicated)).toBe(true);
+    expect(isReviewArtifact(duplicated)).toBe(false);
+  });
+
+  it("accepts an unparseable tracking URL in the schema but the guard rejects it", () => {
+    const malformed = review([{ finding_id: "r2", status: "deferred", rationale: "later", tracking_url: "https://[bad" }]);
+
+    expect(ajv.compile(schemaForPhase("review"))(malformed)).toBe(true);
+    expect(isReviewArtifact(malformed)).toBe(false);
+  });
+});
+
+describe("schemaForPhase", () => {
+  it("maps every verification and design attempt onto its phase schema", () => {
+    expect(schemaForPhase("verify-3")).toBe(schemaForPhase("verify"));
+    expect(schemaForPhase("design-review-3")).toBe(schemaForPhase("design-review"));
+    expect(schemaForPhase("design-fix-2")).toBe(schemaForPhase("design-fix"));
+  });
+
+  it("refuses a phase that has no output schema", () => {
+    expect(() => schemaForPhase("unknown")).toThrow("No output schema");
+  });
+});

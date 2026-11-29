@@ -22,6 +22,7 @@ import {
   validateFailureDiagnostics,
 } from "./artifact-diagnostics.js";
 import type { ModelExecutor } from "./model-executor.js";
+import { schemaForPhase } from "./phase-schemas.js";
 import { type ReviewDisposition, validateDisposition, validateDispositions } from "./review-disposition.js";
 import type { WorkspaceVerifier } from "./workspace-verifier.js";
 
@@ -188,6 +189,7 @@ function phaseExecutor(
       cwd: request.workspace.working_dir ?? process.cwd(),
       maxTurns,
       maxBudgetUsd: remainingBudget,
+      jsonSchema: schemaForPhase(phase),
     });
     if (execution.kind === "failure") {
       if (execution.costUsd !== undefined) {
@@ -373,20 +375,20 @@ interface ImplementationArtifact { summary: string; }
 interface VerificationArtifact { status: "pass" | "fail"; details: string; checks: string[]; }
 interface ReviewArtifact { findings: ReviewDisposition[]; pr: { title: string; body: string }; }
 
-function isTriageArtifact(value: unknown): value is TriageArtifact {
+export function isTriageArtifact(value: unknown): value is TriageArtifact {
   return isRecord(value) && typeof value.ambiguous === "boolean" && isStringArray(value.questions)
     && (!value.ambiguous || value.questions.some(hasNonWhitespaceText))
     && (value.size === "S" || value.size === "M" || value.size === "L") && isString(value.summary);
 }
-function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
-function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact { return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings); }
-function isDesignFixArtifact(value: unknown): value is DesignFixArtifact { return isRecord(value) && typeof value.fixed === "boolean"; }
-function isImplementationArtifact(value: unknown): value is ImplementationArtifact { return isRecord(value) && isString(value.summary); }
-function isVerificationArtifact(value: unknown): value is VerificationArtifact {
+export function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
+export function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact { return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings); }
+export function isDesignFixArtifact(value: unknown): value is DesignFixArtifact { return isRecord(value) && typeof value.fixed === "boolean"; }
+export function isImplementationArtifact(value: unknown): value is ImplementationArtifact { return isRecord(value) && isString(value.summary); }
+export function isVerificationArtifact(value: unknown): value is VerificationArtifact {
   return isRecord(value) && (value.status === "pass" || value.status === "fail") && isString(value.details) && isStringArray(value.checks)
     && (value.status !== "pass" || value.checks.some(hasNonWhitespaceText));
 }
-function isReviewArtifact(value: unknown): value is ReviewArtifact {
+export function isReviewArtifact(value: unknown): value is ReviewArtifact {
   if (!isRecord(value) || !Array.isArray(value.findings) || !value.findings.every(validateDisposition)) return false;
   const findingIds = value.findings.map((finding) => (finding as ReviewDisposition).finding_id);
   return validateDispositions(findingIds, value.findings)

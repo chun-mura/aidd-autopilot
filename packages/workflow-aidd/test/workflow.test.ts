@@ -6,18 +6,28 @@ import {
   type WorkspaceVerifier,
   type WorkflowRequest,
 } from "../src/index.js";
+import { schemaForPhase } from "../src/phase-schemas.js";
 
 class ScriptedExecutor implements ModelExecutor {
   readonly phases: string[] = [];
   readonly budgetCaps: number[] = [];
   readonly prompts: string[] = [];
+  readonly jsonSchemas: Record<string, unknown> = {};
 
   constructor(private readonly responses: Record<string, ModelExecution>) {}
 
-  async execute(input: { phase: string; prompt: string; cwd: string; maxTurns: number; maxBudgetUsd: number }): Promise<ModelExecution> {
+  async execute(input: {
+    phase: string;
+    prompt: string;
+    cwd: string;
+    maxTurns: number;
+    maxBudgetUsd: number;
+    jsonSchema: Record<string, unknown>;
+  }): Promise<ModelExecution> {
     this.phases.push(input.phase);
     this.budgetCaps.push(input.maxBudgetUsd);
     this.prompts.push(input.prompt);
+    this.jsonSchemas[input.phase] = input.jsonSchema;
     const response = this.responses[input.phase];
     if (response === undefined) throw new Error(`Unexpected phase: ${input.phase}`);
     return response;
@@ -310,6 +320,48 @@ describe("aiddWorkflow", () => {
 
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_design_document_path" } });
     expect(executor.phases).toEqual(["triage", "design-generate"]);
+  });
+});
+
+describe("phase output schemas", () => {
+  it("passes each phase's output schema, including every verification attempt", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "fail", details: "failed", checks: ["npm test"] }),
+      "verify-2": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({ findings: [], pr: { title: "変更する (#7)", body: "PR本文" } }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.status).toBe("succeeded");
+    expect(executor.phases).toEqual(["triage", "implement", "verify-1", "verify-2", "review"]);
+    expect(executor.jsonSchemas.triage).toBe(schemaForPhase("triage"));
+    expect(executor.jsonSchemas.implement).toBe(schemaForPhase("implement"));
+    expect(executor.jsonSchemas["verify-1"]).toBe(schemaForPhase("verify"));
+    expect(executor.jsonSchemas["verify-2"]).toBe(schemaForPhase("verify"));
+    expect(executor.jsonSchemas.review).toBe(schemaForPhase("review"));
+  });
+
+  it("passes the design phase schemas for generation, review, and fix attempts", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      "design-generate": json({ doc_path: "docs/design/example.md" }),
+      "design-review-1": json({ critical: true, findings: ["指摘"] }),
+      "design-fix-1": json({ fixed: true }),
+      "design-review-2": json({ critical: false, findings: [] }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({ findings: [], pr: { title: "変更する (#7)", body: "PR本文" } }),
+    });
+
+    await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(executor.jsonSchemas["design-generate"]).toBe(schemaForPhase("design-generate"));
+    expect(executor.jsonSchemas["design-review-1"]).toBe(schemaForPhase("design-review"));
+    expect(executor.jsonSchemas["design-fix-1"]).toBe(schemaForPhase("design-fix"));
+    expect(executor.jsonSchemas["design-review-2"]).toBe(schemaForPhase("design-review"));
   });
 });
 
