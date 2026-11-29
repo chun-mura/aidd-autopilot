@@ -4,10 +4,11 @@ import { isAbsolute, normalize, relative, resolve } from "node:path";
 import type { WorkspaceVerifier } from "./workspace-verifier.js";
 
 export class GitWorkspaceVerifier implements WorkspaceVerifier {
-  async inspectLocal(input: { cwd: string; branch: string }): Promise<{ branch: string; clean: boolean }> {
+  async inspectLocal(input: { cwd: string; branch: string }): Promise<{ branch: string; clean: boolean; head: string }> {
     const branch = (await git(input.cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
     const clean = (await git(input.cwd, ["status", "--porcelain"])).trim().length === 0;
-    return { branch, clean };
+    const head = (await git(input.cwd, ["rev-parse", "HEAD"])).trim();
+    return { branch, clean, head };
   }
 
   async verifyDesignDocument(input: { cwd: string; branch: string; path: string }): Promise<boolean> {

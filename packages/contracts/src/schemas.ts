@@ -14,6 +14,9 @@ const maxUsdBySize = {
 /** One deps-stage command. Control characters are refused: each command is passed as one argv entry. */
 const setupCommand = { type: "string", minLength: 1, maxLength: 1000, pattern: "^[^\\u0000-\\u001f\\u007f]+$" } as const;
 const MAX_SETUP_COMMANDS = 20;
+/** One harness verification command, bounded like a setup command: it is run as `sh -c <command>`. */
+const verifyCommand = setupCommand;
+const MAX_VERIFY_COMMANDS = 20;
 
 export const runRequestSchema = {
   $id: "https://aidd.dev/autopilot/run-request-1.json",
@@ -78,6 +81,19 @@ export const runRequestSchema = {
       properties: {
         commands: { type: "array", maxItems: MAX_SETUP_COMMANDS, items: setupCommand },
         allow_install_scripts: { type: "boolean" },
+        timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+    /**
+     * Resolved harness verification: commands the workflow runs itself, in order, after implementation.
+     * Absent when the repository declares none, which keeps the model-judged verify phase.
+     */
+    verify: {
+      type: "object", additionalProperties: false,
+      required: ["commands", "timeout_seconds"],
+      properties: {
+        commands: { type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS, items: verifyCommand },
+        /** Per-command timeout. The remaining wall-clock limit can make it shorter. */
         timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
@@ -197,10 +213,56 @@ export const repositoryConfigSchema = {
         timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
+    verify: {
+      type: "object", additionalProperties: false,
+      required: ["commands"],
+      properties: {
+        commands: { type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS, items: verifyCommand },
+        timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+} as const;
+
+/**
+ * The `harness_verification` result artifact: what the workflow observed when it ran the declared verify
+ * commands itself. One run per attempt, commands in declared order up to the first failure. Command output
+ * is never carried here; it goes only to the model's fix phase.
+ */
+export const harnessVerificationSchema = {
+  $id: "https://aidd.dev/autopilot/harness-verification-1.json",
+  type: "object", additionalProperties: false,
+  required: ["runs"],
+  properties: {
+    runs: {
+      type: "array", minItems: 1, maxItems: 10,
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["attempt", "commands"],
+        properties: {
+          attempt: { type: "integer", minimum: 1 },
+          commands: {
+            type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS,
+            items: {
+              type: "object", additionalProperties: false,
+              required: ["command", "exit_code", "timed_out", "duration_ms"],
+              properties: {
+                command: verifyCommand,
+                /** null when the command ended on a signal, including the timeout kill. */
+                exit_code: { type: ["integer", "null"] },
+                timed_out: { type: "boolean" },
+                duration_ms: { type: "integer", minimum: 0 },
+              },
+            },
+          },
+        },
+      },
+    },
   },
 } as const;
 
 export type RunRequest = FromSchema<typeof runRequestSchema>;
+export type HarnessVerification = FromSchema<typeof harnessVerificationSchema>;
 export type RunResult = FromSchema<typeof runResultSchema>;
 export type RunEvent = FromSchema<typeof runEventSchema>;
 export type RepositoryConfig = FromSchema<typeof repositoryConfigSchema>;
