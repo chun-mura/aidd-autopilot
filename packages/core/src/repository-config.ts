@@ -52,6 +52,21 @@ export function resolveRepositoryConfig(input: {
   hostLimits: RunRequest["limits"];
   snapshot: RepositoryConfigSnapshot;
 }): RepositoryConfigResolution {
+  const resolution = resolveUnbounded(input);
+  return resolution.ok ? resolution : { ...resolution, errors: resolution.errors.map(truncateError) };
+}
+
+/** Errors quote repository-supplied text, and they end up in an Issue comment with a size limit. */
+const MAX_ERROR_CHARACTERS = 200;
+
+function truncateError(error: string): string {
+  return error.length <= MAX_ERROR_CHARACTERS ? error : `${error.slice(0, MAX_ERROR_CHARACTERS - 1)}…`;
+}
+
+function resolveUnbounded(input: {
+  hostLimits: RunRequest["limits"];
+  snapshot: RepositoryConfigSnapshot;
+}): RepositoryConfigResolution {
   const { hostLimits, snapshot } = input;
   const file = snapshot.file;
   if (file.kind === "absent") {
