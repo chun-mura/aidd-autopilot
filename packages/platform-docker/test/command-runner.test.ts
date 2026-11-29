@@ -29,4 +29,43 @@ describe("ExecFileCommandRunner", () => {
     expect(echoed).toEqual({ exitCode: 0, stdout: "one-line-envelope\n", stderr: "" });
     expect(failed.exitCode).toBe(7);
   });
+
+  it("passes argv0 to the child, which multi-call runtimes dispatch on", async () => {
+    const runner = new ExecFileCommandRunner();
+
+    const result = await runner.run({
+      command: process.execPath,
+      argv0: "docker",
+      arguments: ["-e", "process.stdout.write(process.argv0)"],
+      environment: {},
+    });
+
+    expect(result).toEqual({ exitCode: 0, stdout: "docker", stderr: "" });
+  });
+
+  it("keeps the command as argv0 when no argv0 is given", async () => {
+    const runner = new ExecFileCommandRunner();
+
+    const result = await runner.run({
+      command: process.execPath,
+      arguments: ["-e", "process.stdout.write(process.argv0)"],
+      environment: {},
+    });
+
+    expect(result.stdout).toBe(process.execPath);
+  });
+
+  it("stops a child whose output exceeds the cap and reports it as a failure exit", async () => {
+    const runner = new ExecFileCommandRunner();
+    const cap = 16 * 1024 * 1024;
+
+    const result = await runner.run({
+      command: process.execPath,
+      arguments: ["-e", `process.stdout.write(Buffer.alloc(${cap + 1024 * 1024}, 97))`],
+      environment: {},
+    });
+
+    expect(result.exitCode).toBe(1);
+    expect(Buffer.byteLength(result.stdout)).toBe(cap);
+  });
 });

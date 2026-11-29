@@ -252,7 +252,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | runner_github_token_expires_at | (必須) | runner token の期限 (RFC 3339、offset 必須)。期限切れ、または1 run が終わる前に切れる場合は dispatch を拒否する。publish が失敗しても、別の token には切り替えない |
 | runner_model_token | (必須) | runner 専用のモデル credential。agent stage にだけ stdin で渡す |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |
-| container_runtime | (必須) | 実行可能ファイルの絶対パス。起動時に symlink を解決し、canonical path を固定する |
+| container_runtime | (必須) | 実行可能ファイルの絶対パス。起動時に symlink を解決し、canonical path を固定する。実行は canonical path で行い、argv0 には宣言したパスの basename（例: `docker`）を渡す（OrbStack の `docker-tools` は argv0 で動作を分岐するため） |
 | runner_image | (必須) | `sha256:<64 hex>` のローカル immutable image ID、または `name@sha256:<64 hex>` の registry digest |
 | proxy_image | (必須) | `sha256:<64 hex>` のローカル immutable image ID、または `name@sha256:<64 hex>` の registry digest |
 | data_directory | (必須) | controller state / artifact の絶対パス。owner-only |

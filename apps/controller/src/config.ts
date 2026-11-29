@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import type { ModelDataPolicy } from "@aidd-autopilot/core";
 import { parseDockerSize } from "@aidd-autopilot/platform-docker";
 
@@ -24,7 +24,10 @@ export interface ControllerConfig {
   egress: "allowlist" | "open";
   egressAllowlist: EgressAllowlist;
   proxyImage: string;
+  /** Canonical runtime path, pinned at load and executed as-is. */
   containerRuntime: string;
+  /** basename of the declared runtime path. Passed as argv0 so multi-call binaries (OrbStack docker-tools) dispatch correctly. */
+  containerRuntimeArgv0: string;
   containerCpus: number;
   containerMemory: string;
   containerPidsLimit: number;
@@ -122,6 +125,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   const proxyImage = string(value.proxy_image, "proxy_image");
   if (!DIGEST_PINNED_IMAGE.test(proxyImage)) throw new Error("proxy_image must use an immutable sha256 digest");
   const containerRuntime = await executablePath(value.container_runtime, "container_runtime");
+  const containerRuntimeArgv0 = basename(absolutePath(value.container_runtime, "container_runtime"));
   const egress = value.egress ?? "allowlist";
   if (egress !== "allowlist" && egress !== "open") throw new Error("egress must be allowlist or open");
   if (egress === "open" && value.allow_open_egress !== true) {
@@ -144,6 +148,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     egressAllowlist,
     proxyImage,
     containerRuntime,
+    containerRuntimeArgv0,
     containerCpus: optionalPositiveNumber(value.container_cpus, 2, "container_cpus"),
     containerMemory: dockerSize(value.container_memory, "4g", "container_memory"),
     containerPidsLimit: optionalPositiveInteger(value.container_pids_limit, 512, "container_pids_limit"),

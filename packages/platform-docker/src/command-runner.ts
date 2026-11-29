@@ -1,4 +1,5 @@
-import { execFile, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
+import type { Readable } from "node:stream";
 import { PermanentRunnerError } from "@aidd-autopilot/core";
 
 export interface CommandResult {
@@ -9,6 +10,8 @@ export interface CommandResult {
 
 export interface CommandInvocation {
   command: string;
+  /** The child's argv[0]. OrbStack's docker-tools dispatches on it, so the runtime must see the name it was declared by. */
+  argv0?: string | undefined;
   arguments: readonly string[];
   environment?: Readonly<Record<string, string>>;
   workingDirectory?: string;
@@ -34,22 +37,33 @@ export class RuntimeUnavailableError extends PermanentRunnerError {
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export class ExecFileCommandRunner implements CommandRunner {
+  // spawn rather than execFile: execFile ignores the argv0 option.
   run(invocation: CommandInvocation): Promise<CommandResult> {
     return new Promise((resolveResult, rejectResult) => {
-      const child: ChildProcess = execFile(invocation.command, [...invocation.arguments], {
+      const child = spawn(invocation.command, [...invocation.arguments], {
+        ...(invocation.argv0 === undefined ? {} : { argv0: invocation.argv0 }),
         env: invocation.environment === undefined ? undefined : { ...invocation.environment },
         cwd: invocation.workingDirectory,
-        maxBuffer: MAX_OUTPUT_BYTES,
-      }, (error, stdout, stderr) => {
-        if (error !== null && typeof error.code === "string" && error.syscall?.startsWith("spawn") === true) {
-          rejectResult(new RuntimeUnavailableError(invocation.command));
-          return;
-        }
-        resolveResult({
-          exitCode: exitCodeOf(error),
-          stdout,
-          stderr,
-        });
+      });
+      let overflowed = false;
+      const onOverflow = () => {
+        overflowed = true;
+        child.kill();
+      };
+      const stdout = collectOutput(child.stdout, onOverflow);
+      const stderr = collectOutput(child.stderr, onOverflow);
+      let settled = false;
+      child.once("error", (error) => {
+        if (settled) return;
+        settled = true;
+        if (isSpawnFailure(error)) rejectResult(new RuntimeUnavailableError(invocation.command));
+        else resolveResult({ exitCode: 1, stdout: stdout(), stderr: stderr() });
+      });
+      child.once("close", (code, signal) => {
+        if (settled) return;
+        settled = true;
+        // An output overflow is a failure whatever the child then exits with, as it was under execFile.
+        resolveResult({ exitCode: overflowed ? 1 : exitCodeOf(code, signal), stdout: stdout(), stderr: stderr() });
       });
       // The secret envelope is the only stdin content. A child that exits early closes the pipe;
       // the resulting EPIPE is not an error for the caller, because the exit code reports it.
@@ -60,12 +74,39 @@ export class ExecFileCommandRunner implements CommandRunner {
   }
 }
 
-function exitCodeOf(error: Error | null): number {
-  if (error === null) return 0;
-  const { code, signal } = error as { code?: unknown; signal?: unknown };
-  if (typeof code === "number") return code;
+function isSpawnFailure(error: Error): boolean {
+  const { code, syscall } = error as { code?: unknown; syscall?: unknown };
+  return typeof code === "string" && typeof syscall === "string" && syscall.startsWith("spawn");
+}
+
+/**
+ * Keeps at most MAX_OUTPUT_BYTES of a stream and reports the first overflow once, so the caller can stop
+ * the child. Returns a reader for the kept text.
+ */
+function collectOutput(stream: Readable | null, onOverflow: () => void): () => string {
+  const chunks: Buffer[] = [];
+  let length = 0;
+  let overflowed = false;
+  stream?.on("data", (chunk: Buffer) => {
+    if (overflowed) return;
+    const room = MAX_OUTPUT_BYTES - length;
+    if (chunk.length <= room) {
+      chunks.push(chunk);
+      length += chunk.length;
+      return;
+    }
+    chunks.push(chunk.subarray(0, room));
+    length = MAX_OUTPUT_BYTES;
+    overflowed = true;
+    onOverflow();
+  });
+  return () => Buffer.concat(chunks).toString("utf8");
+}
+
+function exitCodeOf(code: number | null, signal: NodeJS.Signals | null): number {
+  if (code !== null) return code;
   // Killed by a signal: report a failure code that cannot be mistaken for success.
-  return signal === undefined || signal === null ? 1 : 128;
+  return signal === null ? 1 : 128;
 }
 
 /** Only the variables the Docker CLI needs to find its daemon. Everything else stays out. */

@@ -179,3 +179,10 @@ OOM・pids・deny の応答時間は各 1 回の測定であり、ばらつき�
 - `scripts/build-image.sh` で runner image を再ビルドした (commit `2942e9c`): runner `sha256:0bc8e57e9b3f5eb16f13e070b8b3771655b813bbd889bf62e2e5ad6243d9c53b` / proxy `sha256:d783756d3d92dd6ed583fe60bdf1700613479c61e96362f820d70a192b2e8140` (proxy は前回と同じ)。
 - `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。skip は実モデルを使う試験 (`boundary-injection.test.ts` の [未確認] の項目)、todo は HTTP リダイレクトの試験 (`network.test.ts`) で、どちらも前回から変わらない。実行後、`dev.aidd-autopilot.run-id` の label が付いた container・volume・network は 0 件。
 - 未確認: docker 試験の controller は `repositoryConfig` を持たず、`workspace.base_branch` の無い request を送る。新しい runner image が `base_branch` を含む request を受け付けることは、実 Docker では確かめていない (単体試験と契約の試験では確認済み)。実リポジトリでの `controller dry-run` も未実施。
+
+## 追補: container runtime の argv0 (#38) の再実行 (2026-11-29)
+
+- 変更: controller は `container_runtime` の canonical path をそのまま実行し、argv0 には宣言したパスの basename を渡す。`execFile` は argv0 を無視するので、`ExecFileCommandRunner` と `image-pins` を `spawn` に置き換えた (出力上限・終了コード・stdin の扱いは変えていない)。runner image には影響しないので再ビルドしていない (runner `sha256:0bc8e57e9b3f5eb16f13e070b8b3771655b813bbd889bf62e2e5ad6243d9c53b` / proxy `sha256:d783756d3d92dd6ed583fe60bdf1700613479c61e96362f820d70a192b2e8140`)。
+- `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。skip と todo は前回から変わらない。実行後、`dev.aidd-autopilot.run` の label が付いた container・volume・network は 0 件。
+- docker 試験は、宣言したパス (`command -v docker`) を argv0 なしで使う。`spawn` への置き換えはこの試験で通るが、argv0 の経路は通らない。
+- argv0 の経路は手で確かめた: OrbStack (Docker 29.8.2 arm64) で `container_runtime` を `/usr/local/bin/docker` (canonical path は `docker-tools`) にし、`controller verify-images` が runner・proxy とも `ok: true` になった。同じ設定で変更前の controller は `docker image inspect failed` になる。

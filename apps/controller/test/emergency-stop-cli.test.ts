@@ -42,6 +42,7 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
     egressAllowlist: { deps: [], agent: [], publish: [] },
     proxyImage: `proxy@sha256:${"b".repeat(64)}`,
     containerRuntime: process.execPath,
+    containerRuntimeArgv0: "node",
     containerCpus: 2,
     containerMemory: "1g",
     containerPidsLimit: 64,

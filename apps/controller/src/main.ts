@@ -254,6 +254,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     image: config.runnerImage,
     proxyImage: config.proxyImage,
     runtime: config.containerRuntime,
+    runtimeArgv0: config.containerRuntimeArgv0,
     artifactRoot,
     egress: {
       deps: [...DEFAULT_EGRESS.deps, ...config.egressAllowlist.deps],
@@ -356,7 +357,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         reason: reason!,
         now: dependencies.now ?? (() => new Date()),
         wait: waitOptions,
-        docker: { runtime: config.containerRuntime },
+        docker: { runtime: config.containerRuntime, runtimeArgv0: config.containerRuntimeArgv0 },
         hooks: dependencies.stopHooks ?? {},
       });
       for (const failure of outcome.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
@@ -376,7 +377,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       }
       if (outcome.markerWriteError !== undefined || outcome.failures.length > 0 || outcome.pending.length > 0) return 1;
     } else if (command === "resume") {
-      const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime }));
+      const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime, runtimeArgv0: config.containerRuntimeArgv0 }));
       const { resumed, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
         const scan = await readStatuses(system.stateDirectory);
         return {
@@ -395,7 +396,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       }));
       stdout.write(`${JSON.stringify(result)}\n`);
     } else if (command === "verify-images") {
-      const checks = await checkImagePins(config.containerRuntime, pinnedImages(config));
+      const checks = await checkImagePins(config.containerRuntime, pinnedImages(config), config.containerRuntimeArgv0);
       stdout.write(`${JSON.stringify(checks)}\n`);
       for (const check of checks.filter((candidate) => !candidate.ok)) stderr.write(`${check.role} image ${check.ref}: ${check.problem}\n`);
       if (checks.some((check) => !check.ok)) return 1;
@@ -771,7 +772,7 @@ function pinnedImages(config: ControllerConfig): Array<{ role: "runner" | "proxy
 }
 
 function defaultVerifyImages(config: ControllerConfig): Promise<void> {
-  return assertImagePins(config.containerRuntime, pinnedImages(config));
+  return assertImagePins(config.containerRuntime, pinnedImages(config), config.containerRuntimeArgv0);
 }
 
 export interface StatusScan {
