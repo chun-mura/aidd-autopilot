@@ -388,7 +388,14 @@ export class StagedDockerRunner implements RunnerLauncher {
           message: `Runner infrastructure failed before the agent stage started: ${this.causeOf(primary)}`,
         });
       }
-      throw asPermanent(primary);
+      // A stop decides the run's outcome in the controller, and a missing runtime is an operator fault that
+      // is not a run outcome, so both keep throwing. Any other stage failure ends the run as a failed result,
+      // so the egress denials each proxy logged before the failure reach the run's artifacts.
+      if (primary instanceof EmergencyStopError || primary instanceof RuntimeUnavailableError) throw asPermanent(primary);
+      return this.writeTerminalResult(context, "failed", {
+        failure_code: "runner_stage_failed",
+        message: `Runner stage failed before a result was produced: ${this.causeOf(primary)}`,
+      });
     }
     if (teardownFailed) throw new PermanentRunnerError(`Run teardown failed: ${context.runId}`);
     if (leftovers === undefined || leftoverCount(leftovers) > 0) {

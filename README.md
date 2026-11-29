@@ -367,7 +367,12 @@ stage の network は `--internal` で、外部への直接の経路は無い。
   記録するのは宛先の host:port、件数、初回と最終の時刻だけ。URL のパス・クエリ・ヘッダーは残さない。
   平文 HTTP の拒否はログに含めない (ログは CONNECT に限る)。宛先の列挙は 50 件まで、件数は全数を数える
 - 拒否の件数は `result.json` の `egress_denied_count` と RunRecord の `egress_denied_count` に出る。`controller status` の出力にも含まれる。
-  stage が例外で終わった run は結果を書かないため、この記録も残らない (例: deps の registry 拒否で run が失敗した場合)
+- stage が失敗した run は、後述の例外を除き `result.json` と denial の記録を残す。失敗の扱いは次のとおり:
+  - agent の起動前の失敗 (deps など): `runner_infrastructure` / `retryable_external`。従来どおり再試行の対象になる
+  - agent の起動後の永続的な失敗 (ingest・publish など、検証済みの成果物が無いものを含む): `failed` の結果
+    (`failure_code` は `runner_stage_failed`、`message` に原因)。controller はこの run を blocked として Issue に出す。
+    従来は reconcile の失敗が繰り返された後に blocked になっていた
+  - 停止 (emergency stop) と container runtime の不在は結果を書かず、従来どおり例外になる
 - ドメインの制限だけでは、許可したドメインへの持ち出しは防げない。`api.anthropic.com` には、プロンプトとして
   workspace の内容と Issue 本文が送られる。これはモデル API への外部送信として扱い、
   `repository_model_data_policies` で承認を記録する
