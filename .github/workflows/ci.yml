@@ -1,0 +1,53 @@
+# Pull request and main checks. It runs on macOS arm64, the platform the controller targets (it uses the
+# BSD lockf for the tick lock and launchd). The real-Docker boundary tests (npm run test:docker) and any
+# real model call stay local, as CLAUDE.md and README "CI" describe.
+# It uses no secrets and no pull_request_target, so a fork or a branch cannot reach credentials.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # npm test runs every project except tests/docker, the e2e project included.
+      - name: Unit and end-to-end tests
+        run: npm test
+
+      - name: Shellcheck
+        run: |
+          command -v shellcheck >/dev/null || brew install shellcheck
+          shellcheck --version | sed -n 2p
+          shellcheck scripts/*.sh scripts/lib/*.sh
+
+      - name: Vendor check on the fresh checkout
+        run: scripts/check-vendor.sh

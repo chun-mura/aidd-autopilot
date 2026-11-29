@@ -110,7 +110,7 @@ ignore_root="$work/ignore-check"
 mkdir -p "$ignore_root/image/vendor"
 cp "$SCRIPT_ROOT/.gitignore" "$ignore_root/.gitignore"
 cp -R "$export_path" "$ignore_root/image/vendor/$directory"
-git init -q "$ignore_root"
+git init -q --template= "$ignore_root"
 (cd "$ignore_root" && find "image/vendor/$directory" -type f) > "$work/ignore-paths"
 ignored="$(git -C "$ignore_root" check-ignore --no-index --stdin < "$work/ignore-paths" || true)"
 [ -z "$ignored" ] \

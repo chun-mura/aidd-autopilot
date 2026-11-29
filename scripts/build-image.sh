@@ -4,17 +4,7 @@ SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AP_ROOT="$(cd "${AP_BUILD_CONTEXT:-$SCRIPT_ROOT}" && pwd)"
 VENDOR_ROOT="$AP_ROOT/image/vendor"
 LOCK_PATH="$VENDOR_ROOT/LOCK.json"
-# shellcheck source=scripts/lib/vendor.sh
-source "$SCRIPT_ROOT/scripts/lib/vendor.sh"
-
-vendor_check_lock "$LOCK_PATH"
-
-while IFS=$'\t' read -r directory expected_commit expected_tree commit_object; do
-  vendor_verify_source "$VENDOR_ROOT" "$directory" "$expected_commit" "$expected_tree" "$commit_object" || {
-    echo "build-image: vendor check failed; see the reason above" >&2
-    exit 1
-  }
-done < <(jq -r '.sources[] | [.directory, .commit, .git_tree, .commit_object] | @tsv' "$LOCK_PATH")
+"$SCRIPT_ROOT/scripts/check-vendor.sh"
 
 lock_digest="$(shasum -a 256 "$LOCK_PATH" | awk '{print $1}')"
 lock_tag="aidd-autopilot-runner:lock-$lock_digest"
