@@ -77,3 +77,64 @@ aidd を 0.25.2 (629eac7) から 0.109.0 (ff8e9c5) に上げ、更新手順 (`sc
 - 再実行: `tests/e2e/update-vendor.test.ts` 11/11、`npm run typecheck` exit 0、`npm test` 39 files / 542 tests、
   `npm run test:e2e` 3 files / 18 tests。
 - Docker 試験は再実行していない。10 件の log は build 時にディスク上にあり、image の内容は変わらない。
+
+## PR #11 の指摘への対応 (1〜5)
+
+### 1. 最終検査の失敗からの復元
+
+- `tests/e2e/update-vendor.test.ts` に「後段の検査が失敗したとき、前の状態をバイト単位で戻す」試験を追加した。
+  複製したスクリプトの `vendor_verify_source` (最終検査) を強制的に失敗させ、vendor 配下 (commit object と LOCK.json を含む) が
+  前と同一で、`image/.update-vendor*` が残らないことを確かめる。
+- 変異試験: 実スクリプトの `if restore_previous; then` を `if true; then` に変えると、この試験は失敗した
+  (`Tests 1 failed / 11 passed`)。変異を戻し、`git diff` が空であることを確かめた。
+- 結果: 確認済み (12/12 通過)。
+
+### 2. 中断 (SIGKILL) の各段階
+
+- `tests/e2e/update-vendor-interrupt.test.ts`。build-image.sh と同じ検査 (`vendor_check_lock` と各 source の `vendor_verify_source`) を使う。
+  - 混在状態 5 種は、いずれも検査で拒否された: 旧 vendor 退避後 / 新 vendor 配置後 / 新 commit object 配置後 /
+    LOCK.json 退避後 / 新 commit 配置後に previous/ が残った状態。
+    README の復旧手順 (`git restore --source=HEAD --staged --worktree -- image/vendor`、`git clean -fd -- image/vendor`、
+    `rm -rf image/.update-vendor.*`) の後は、いずれも元の pin (A) で通り、`git status` が空になった。
+  - staging 残存 (A pin のまま) は受理された。build は image/vendor だけを読み、image にはこの場所は入らない。
+  - 3 つ目の段階 (新しい状態が完了した後) は B の pin で受理された (整合した状態)。
+- 実 SIGKILL: 一時ディレクトリの fixture repo で、ランダムな遅延 (0〜500ms) のあと process group に SIGKILL を送る。8 回実行した:
+  - 完了 4 回 (pin B)
+  - kill 後に受理 3 回 (pin A 2 回、pin B 1 回)
+  - kill 後に混在状態で拒否 1 回 (遅延 187ms)。復旧で pin A に戻った
+  - 混在状態が受理されたことは 0 回
+- 注記: swap は数 ms の窓しかないので、ランダムな kill で混在状態を踏むのは稀。混在状態の確認は上の構築試験が担う。
+- 結果: 確認済み (構築 5 種と受理 2 種、実 SIGKILL 8 回で混在の受理なし)。
+
+### 3. workflow-aidd の参照
+
+- `tests/e2e/workflow-references.test.ts` を追加し、`npm test` の e2e project で実行される (network / Docker 不要)。
+  `packages/workflow-aidd` の `assets`、`src`、`test` にある `aidd:<name>` と `superpowers:<name>` を抽出し、
+  `skills/<name>/SKILL.md`、`commands/<name>.md`、`agents/<name>.md` のいずれかが vendor tree にあることを確かめる。
+- 参照は 5 件 (`aidd:design-doc`, `aidd:design-review`, `aidd:reviewer`, `aidd:test-perspectives`, `superpowers:test-driven-development`)。すべて解決した。
+- 変異試験: `verify.md` の `aidd:test-perspectives` を `aidd:test-perspectives-renamed` にすると、試験は失敗した
+  (`+ "aidd:test-perspectives-renamed in packages/workflow-aidd/assets/prompts/verify.md"`)。変異を戻し、差分が空であることを確かめた。
+- README の手作業の grep 手順は、この試験を指すように直した。
+- 結果: 確認済み (2/2 通過)。
+
+### 4. 実 Docker の再実行 (HEAD `a4ecbed`)
+
+- `scripts/build-image.sh` の exit 0。runner `sha256:78ca00f5f22ef9af50ca9b03d4a47d1efe94660d04e3b2e7ff1bdb25903b5537` (前回と同じ)、
+  proxy `sha256:d783756d3d92dd6ed583fe60bdf1700613479c61e96362f820d70a192b2e8140` (前回と同じ)。
+  前回のビルドの後で変わったのは tests と README だけで、image の入力 (scripts、packages、image/) は変わっていない。
+- `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。
+- leftover (`dev.aidd-autopilot.run-id` の label): container 0、volume 0、network 0、image 0。
+
+### 5. skipped 1 件と todo 1 件
+
+- skipped: `tests/docker/boundary-injection.test.ts:352` の `it.skip("[未確認] a real model that reads the injected README ...")`。
+  実モデルの予算が $0 のため、この suite は実モデルを呼ばない。AI 経路の境界は未確認で、主張に含めていない。
+- todo: `tests/docker/network.test.ts:192` の `it.todo("refuses a redirect from an allowed https host to an off-list host (未確認 ...)")`。
+  redirect 先が許可外の無害な fixture がないため。redirect の拒否は主張していない。
+- どちらも意図的な未確認で、誤りではないため変更していない。既存の主張 (隔離、通信制限、資格情報) はこの 2 件に依らない。
+
+## 再実行 (HEAD)
+
+- `npm run typecheck`: exit 0
+- `npm test`: 41 files passed、553 tests passed
+- `npm run test:e2e`: 5 files passed、29 tests passed
