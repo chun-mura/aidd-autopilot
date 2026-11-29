@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
+import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { writeEmergencyStop } from "../src/emergency-stop.js";
 import { runCli } from "../src/main.js";
 import { pruneTerminalRuns } from "../src/prune.js";
@@ -245,7 +246,7 @@ describe("controller prune command", () => {
     const config = { dataDirectory: root, containerRuntime: process.execPath } as unknown as ControllerConfig;
     const exitCode = await runCli(arguments_, {
       load: async () => config,
-      compose: () => ({ controller: {} as never, pullRequestPolicy: {} as never, stateDirectory: join(root, "production", "runs") }),
+      compose: () => ({ controller: {} as never, repositoryConfigs: fixedRepositoryConfigs(["owner/repo"]), pullRequestPolicy: {} as never, stateDirectory: join(root, "production", "runs") }),
       stdout: stdout.stream,
       stderr: stderr.stream,
       now: () => NOW,

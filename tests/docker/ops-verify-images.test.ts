@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../../apps/controller/src/config.js";
+import { fixedRepositoryConfigs } from "../../fixtures/repository-configs.js";
 import { runCli } from "../../apps/controller/src/main.js";
 import { DOCKER_ENABLED, RUNTIME, RUNNER_IMAGE, dockerOk, repositoryRoot, testRunId } from "./support/harness.js";
 import { REPOSITORY, DRILL_POLICY, scratchDirectory, removeDirectory } from "./support/ops.js";
@@ -73,7 +74,7 @@ describe.skipIf(!DOCKER_ENABLED)("image pin verification on real Docker", () => 
     const stderr: string[] = [];
     const exitCode = await runCli(["verify-images"], {
       load: async () => settings,
-      compose: () => ({ controller: {} as never, pullRequestPolicy: {} as never, stateDirectory: join(dataDirectory, "production", "runs") }),
+      compose: () => ({ controller: {} as never, repositoryConfigs: fixedRepositoryConfigs([REPOSITORY]), pullRequestPolicy: {} as never, stateDirectory: join(dataDirectory, "production", "runs") }),
       stdout: { write: (chunk: string) => { stdout.push(String(chunk)); return true; } } as unknown as NodeJS.WritableStream,
       stderr: { write: (chunk: string) => { stderr.push(String(chunk)); return true; } } as unknown as NodeJS.WritableStream,
     });
@@ -122,6 +123,7 @@ describe.skipIf(!DOCKER_ENABLED)("image pin verification on real Docker", () => 
           retry: async () => { calls.push("retry"); },
           tick: async () => { calls.push("tick"); },
         } as never,
+        repositoryConfigs: fixedRepositoryConfigs([REPOSITORY]),
         pullRequestPolicy: { assertPullRequestRequired: async () => { calls.push("protect"); } },
         stateDirectory: join(dataDirectory, "production", "runs"),
       }),

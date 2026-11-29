@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Controller, FileRunArtifacts, FileRunStore } from "../../../packages/core/src/index.js";
 import { prepareBaseBundle, runCli } from "../../../apps/controller/src/main.js";
 import { activeEmergencyStopMessage } from "../../../apps/controller/src/emergency-stop.js";
+import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { StagedDockerRunner } from "../../../packages/platform-docker/src/index.js";
 import { DrillIssueSource, DRILL_POLICY, drillConfig, drillOptions, REPOSITORY, type DrillRepository } from "./ops.js";
 
@@ -57,6 +58,7 @@ const exitCode = await runCli(["tick"], {
   load: async () => ({ ...drillConfig(config.dataDirectory, config.repository, config.runnerImage), proxyImage: config.proxyImage }),
   compose: () => ({
     controller,
+    repositoryConfigs: fixedRepositoryConfigs([REPOSITORY]),
     pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
     stateDirectory,
   }),
