@@ -73,6 +73,7 @@ function elapsedOf(record: RunRecord, now: Date): string {
 
 function reasonOf(record: RunRecord): string {
   if (record.pending_notice !== undefined) return record.pending_notice.message;
+  if (record.block_reason !== undefined) return record.block_reason;
   if (record.notification_error !== undefined) return record.notification_error;
   if (record.state === "blocked") return "(記録なし。Issue のコメントを参照)";
   return NOT_RECORDED;

@@ -112,6 +112,12 @@ describe("renderStatusReport rows", () => {
     expect(text).toContain("Emergency stop: token leak");
   });
 
+  it("shows the block message kept on a delivered block", () => {
+    const text = render([record({ run_id: "run-kept", state: "blocked", block_reason: "Runner launch failed: timeout", ...withTask("owner/repo", 8) })]);
+    expect(text).toContain("Runner launch failed: timeout");
+    expect(text).not.toContain("Issue のコメントを参照");
+  });
+
   it("falls back to the notification error when the block notice was rejected", () => {
     const text = render([
       record({ run_id: "run-rejected", state: "blocked", notification_error: "GitHub rejected the blocked notice", ...withTask("owner/repo", 4) }),
