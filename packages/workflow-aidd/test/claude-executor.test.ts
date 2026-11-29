@@ -112,6 +112,7 @@ describe("ClaudeCodeExecutor cost accounting", () => {
       "--max-turns", "7",
       "--max-budget-usd", "1.25",
       "--permission-mode", "acceptEdits",
+      "--tools", "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent",
       "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash",
       "--disallowedTools", "WebFetch,WebSearch",
       "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
