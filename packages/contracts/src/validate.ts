@@ -1,7 +1,7 @@
 import { Ajv, type ErrorObject, type ValidateFunction } from "ajv";
 import addFormatsPlugin from "ajv-formats";
-import type { RunEvent, RunRequest, RunResult } from "./schemas.js";
-import { runEventSchema, runRequestSchema, runResultSchema } from "./schemas.js";
+import type { RepositoryConfig, RunEvent, RunRequest, RunResult } from "./schemas.js";
+import { repositoryConfigSchema, runEventSchema, runRequestSchema, runResultSchema } from "./schemas.js";
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: string[] };
 
@@ -10,6 +10,7 @@ const ajv = addFormats(new Ajv({ allErrors: true, strict: false }));
 const validateRequest = ajv.compile<RunRequest>(runRequestSchema);
 const validateResult = ajv.compile<RunResult>(runResultSchema);
 const validateEvent = ajv.compile<RunEvent>(runEventSchema);
+const validateConfig = ajv.compile<RepositoryConfig>(repositoryConfigSchema);
 
 function validate<T>(validator: ValidateFunction<T>, value: unknown): ValidationResult<T> {
   try {
@@ -35,3 +36,13 @@ export const validateRunResult = (value: unknown): ValidationResult<RunResult> =
   return result;
 };
 export const validateRunEvent = (value: unknown): ValidationResult<RunEvent> => validate(validateEvent, value);
+export const validateRepositoryConfig = (value: unknown): ValidationResult<RepositoryConfig> => {
+  if (validateConfig(value)) return { ok: true, value };
+  return {
+    ok: false,
+    errors: (validateConfig.errors ?? []).map((error) => {
+      const extra = typeof error.params.additionalProperty === "string" ? ` (${error.params.additionalProperty})` : "";
+      return `${error.instancePath || "/"} ${error.message ?? "is invalid"}${extra}`;
+    }),
+  };
+};

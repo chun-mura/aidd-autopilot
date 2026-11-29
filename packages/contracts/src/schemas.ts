@@ -51,7 +51,11 @@ export const runRequestSchema = {
     workspace: {
       type: "object", additionalProperties: false,
       required: ["branch", "artifact_dir"],
-      properties: { working_dir: nonEmptyString, branch: nonEmptyString, artifact_dir: nonEmptyString },
+      properties: {
+        working_dir: nonEmptyString, branch: nonEmptyString, artifact_dir: nonEmptyString,
+        /** Branch the workspace starts from and the pull request targets. Absent on requests written before #16. */
+        base_branch: nonEmptyString,
+      },
     },
   },
 } as const;
@@ -88,6 +92,25 @@ export const runEventSchema = {
   },
 } as const;
 
+export const repositoryConfigSchema = {
+  $id: "https://aidd.dev/autopilot/repository-config-1.json",
+  type: "object", additionalProperties: false,
+  required: ["schema_version"],
+  properties: {
+    schema_version: { const: 1 },
+    base_branch: nonEmptyString,
+    limits: {
+      type: "object", additionalProperties: false,
+      properties: {
+        max_usd: { type: "number", minimum: 0 },
+        max_wall_clock_seconds: { type: "integer", minimum: 1 },
+        max_attempts: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+} as const;
+
 export type RunRequest = FromSchema<typeof runRequestSchema>;
 export type RunResult = FromSchema<typeof runResultSchema>;
 export type RunEvent = FromSchema<typeof runEventSchema>;
+export type RepositoryConfig = FromSchema<typeof repositoryConfigSchema>;
