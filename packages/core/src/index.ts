@@ -14,3 +14,15 @@ export type {
   RunnerLauncher,
   TaskRef,
 } from "./ports.js";
+export {
+  isValidBranchName,
+  REPOSITORY_CONFIG_PATH,
+  RepositoryConfigTable,
+  resolveRepositoryConfig,
+  type RepositoryConfigFile,
+  type RepositoryConfigLoader,
+  type RepositoryConfigResolution,
+  type RepositoryConfigSnapshot,
+  type RepositoryConfigSource,
+  type ResolvedRepositoryConfig,
+} from "./repository-config.js";

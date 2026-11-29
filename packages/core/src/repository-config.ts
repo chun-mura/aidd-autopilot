@@ -1,0 +1,116 @@
+import { validateRepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
+
+export const REPOSITORY_CONFIG_PATH = ".aidd/autopilot.json";
+
+export type RepositoryConfigFile =
+  | { kind: "absent" }
+  | { kind: "present"; blob_sha: string; text: string }
+  /** The path exists but cannot be a config: wrong type, too large, or not UTF-8. */
+  | { kind: "invalid"; blob_sha: string | null; reason: string };
+
+/** What a repository's default branch says, read without a ref so a pull request cannot change it. */
+export interface RepositoryConfigSnapshot {
+  default_branch: string;
+  file: RepositoryConfigFile;
+}
+
+export interface RepositoryConfigSource {
+  read(repository: string): Promise<RepositoryConfigSnapshot>;
+}
+
+export type ResolvedRepositoryConfig = {
+  ok: true;
+  base_branch: string;
+  limits: RunRequest["limits"];
+  blob_sha: string | null;
+};
+
+export type RepositoryConfigResolution =
+  | ResolvedRepositoryConfig
+  | { ok: false; errors: string[]; blob_sha: string | null };
+
+export interface RepositoryConfigLoader {
+  load(): Promise<ReadonlyMap<string, RepositoryConfigResolution>>;
+}
+
+const LIMIT_KEYS = ["max_usd", "max_wall_clock_seconds", "max_attempts"] as const;
+
+/** The subset of `git check-ref-format --branch` rules that can be checked without git. */
+export function isValidBranchName(name: string): boolean {
+  if (name.length === 0 || name.length > 255 || name === "@") return false;
+  if (name.startsWith("-") || name.endsWith(".") || name.includes("..") || name.includes("@{")) return false;
+  // Control characters, space, and the characters git forbids in ref names.
+  if (/[\u0000- \u007f~^:?*[\\]/.test(name)) return false;
+  return name.split("/").every((part) => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+/**
+ * Applies a repository's declared settings on top of the host's. A repository may only narrow the host
+ * limits: a larger value is an error, never clamped, so the declared and effective budgets cannot differ.
+ */
+export function resolveRepositoryConfig(input: {
+  hostLimits: RunRequest["limits"];
+  snapshot: RepositoryConfigSnapshot;
+}): RepositoryConfigResolution {
+  const { hostLimits, snapshot } = input;
+  const file = snapshot.file;
+  if (file.kind === "absent") {
+    return { ok: true, base_branch: snapshot.default_branch, limits: { ...hostLimits }, blob_sha: null };
+  }
+  if (file.kind === "invalid") return { ok: false, errors: [file.reason], blob_sha: file.blob_sha };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(file.text) as unknown;
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { ok: false, errors: [`${REPOSITORY_CONFIG_PATH} is not valid JSON: ${detail}`], blob_sha: file.blob_sha };
+  }
+  const validated = validateRepositoryConfig(parsed);
+  if (!validated.ok) return { ok: false, errors: validated.errors, blob_sha: file.blob_sha };
+
+  const declared = validated.value;
+  const errors: string[] = [];
+  if (declared.base_branch !== undefined && !isValidBranchName(declared.base_branch)) {
+    errors.push(`/base_branch is not a valid branch name: ${JSON.stringify(declared.base_branch)}`);
+  }
+  const limits = { ...hostLimits };
+  for (const key of LIMIT_KEYS) {
+    const value = declared.limits?.[key];
+    if (value === undefined) continue;
+    if (value > hostLimits[key]) errors.push(`/limits/${key} ${value} exceeds the host limit ${hostLimits[key]}`);
+    else limits[key] = value;
+  }
+  if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
+  return { ok: true, base_branch: declared.base_branch ?? snapshot.default_branch, limits, blob_sha: file.blob_sha };
+}
+
+/**
+ * Reads every repository's config once per tick. The dispatch gate checks rulesets against the loaded
+ * base branches, and the controller dispatches with the same values, so the two never disagree.
+ */
+export class RepositoryConfigTable implements RepositoryConfigLoader {
+  private loaded: ReadonlyMap<string, RepositoryConfigResolution> | undefined;
+
+  constructor(
+    private readonly source: RepositoryConfigSource,
+    private readonly repositories: readonly string[],
+    private readonly hostLimits: RunRequest["limits"],
+  ) {}
+
+  async load(): Promise<ReadonlyMap<string, RepositoryConfigResolution>> {
+    const entries: Array<[string, RepositoryConfigResolution]> = [];
+    for (const repository of this.repositories) {
+      const snapshot = await this.source.read(repository);
+      entries.push([repository, resolveRepositoryConfig({ hostLimits: this.hostLimits, snapshot })]);
+    }
+    this.loaded = new Map(entries);
+    return this.loaded;
+  }
+
+  get(repository: string): RepositoryConfigResolution {
+    const resolution = this.loaded?.get(repository);
+    if (resolution === undefined) throw new Error(`Repository configuration was not loaded for ${repository}`);
+    return resolution;
+  }
+}
