@@ -7,13 +7,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 // Interrupted pin updates. scripts/update-vendor.sh renames the previous files out and the new files in,
 // one rename at a time, with LOCK.json last. A SIGKILL cannot run the trap, so the tree may be left in
-// any intermediate state. The build's own check (vendor_check_lock, then vendor_verify_source for each
-// source, run here exactly as build-image.sh runs them) must reject every mixed state, and the README
-// recovery must return the tree to the original pin.
+// any intermediate state. The build's own check (scripts/check-vendor.sh, which build-image.sh and CI
+// also run) must reject every mixed state, and the README recovery must return the tree to the original pin.
 
 const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
 const updateScript = join(repositoryRoot, "scripts/update-vendor.sh");
-const libScript = join(repositoryRoot, "scripts/lib/vendor.sh");
+const checkScript = join(repositoryRoot, "scripts/check-vendor.sh");
 const REMOTE_URL = "https://example.invalid/demo.git";
 const IDENTITY = {
   GIT_AUTHOR_NAME: "fixture",
@@ -21,16 +20,6 @@ const IDENTITY = {
   GIT_COMMITTER_NAME: "fixture",
   GIT_COMMITTER_EMAIL: "fixture@example.invalid",
 };
-const CHECK_SCRIPT = `#!/bin/bash
-# The build's vendor check, as scripts/build-image.sh runs it. Arguments: repository root, lib path.
-set -euo pipefail
-cd "$1"
-source "$2"
-vendor_check_lock image/vendor/LOCK.json
-while IFS=$'\\t' read -r directory commit tree commit_object; do
-  vendor_verify_source "$PWD/image/vendor" "$directory" "$commit" "$tree" "$commit_object"
-done < <(jq -r '.sources[] | [.directory, .commit, .git_tree, .commit_object] | @tsv' image/vendor/LOCK.json)
-`;
 
 let scratch = "";
 let upstream = "";
@@ -38,7 +27,6 @@ let emptyTree = "";
 let commitA = "";
 let commitB = "";
 let bState = "";
-let checkScript = "";
 
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
   const result = spawnSync("git", ["-c", "commit.gpgsign=false", ...args], {
@@ -113,7 +101,10 @@ function pinOf(root: string): string | undefined {
 }
 
 function runCheck(root: string): number | null {
-  return spawnSync("bash", [checkScript, root, libScript], { encoding: "utf8", env: { ...process.env, TMPDIR: scratch } }).status;
+  return spawnSync("bash", [checkScript], {
+    encoding: "utf8",
+    env: { ...process.env, TMPDIR: scratch, AP_BUILD_CONTEXT: root },
+  }).status;
 }
 
 // The README recovery, as written in README.md "プラグインの pin を上げる".
@@ -152,9 +143,6 @@ beforeAll(() => {
   bState = join(scratch, "b-state");
   mkdirSync(bState);
   seedVendor(bState, commitB, "1.1.0");
-
-  checkScript = join(scratch, "check.sh");
-  writeFileSync(checkScript, CHECK_SCRIPT);
 });
 
 afterAll(() => {

@@ -1,6 +1,7 @@
 # shellcheck shell=bash
-# Shared by scripts/build-image.sh and scripts/update-vendor.sh. Both must hash a vendor directory
-# the same way: a pin written by the updater has to pass the check that the image build runs.
+# Shared by scripts/check-vendor.sh (run by build-image.sh and CI) and scripts/update-vendor.sh. All of
+# them must hash a vendor directory the same way: a pin written by the updater has to pass the check
+# that the image build runs.
 # This file is sourced, not executed.
 
 vendor_git_tree() {
