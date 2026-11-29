@@ -186,3 +186,11 @@ OOM・pids・deny の応答時間は各 1 回の測定であり、ばらつき�
 - `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。skip と todo は前回から変わらない。実行後、`dev.aidd-autopilot.run` の label が付いた container・volume・network は 0 件。
 - docker 試験は、宣言したパス (`command -v docker`) を argv0 なしで使う。`spawn` への置き換えはこの試験で通るが、argv0 の経路は通らない。
 - argv0 の経路は手で確かめた: OrbStack (Docker 29.8.2 arm64) で `container_runtime` を `/usr/local/bin/docker` (canonical path は `docker-tools`) にし、`controller verify-images` が runner・proxy とも `ok: true` になった。同じ設定で変更前の controller は `docker image inspect failed` になる。
+
+## 追補: publish stage の squid 設定 (#46) の再実行 (2026-11-29)
+
+- 不具合: 本番の `controller tick` で、publish 用の proxy が起動直後に exit 1 で終了し、run が `Egress proxy did not become ready` で blocked になっていた。`normalizeDomains` が並べ替えるので `api.github.com github.com` の順になり、squid はサブドメインが親より先に来ると `FATAL: Bungled … acl allowed_dst dstdomain -n .github.com` で起動しない。shadow の dry-run は publish stage を動かさないので、ここまで見つからなかった。
+- 変更: `image/proxy/generate-squid-conf.sh` が、ほかの許可ドメインのサブドメインになるもの (と重複) を acl に書かない。先頭ドットの指定で親がサブドメインも許可するので、許可範囲は変わらない。
+- `scripts/build-image.sh` で再ビルドした: runner `sha256:4ba18022cfa4e1fa4ad51b8953b18a782e8b4ee53bcdeef9c588502e62ec73f3` (前回と同じ) / proxy `sha256:8fca5888024e904c8846ec66dbcef7a392a582f15c9d1ad2a66c3c12dd34e826`。新しい proxy image に `AP_EGRESS_DOMAINS="api.github.com github.com"` を渡すと、acl は `.github.com` の1行になり、squid が待ち受けを始める。変更前の image は同じ入力で exit 1。
+- `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。skip と todo は前回から変わらない。実行後、`dev.aidd-autopilot.run-id` の label が付いた container・volume・network は 0 件。
+- 本番の経路: 検証用リポジトリで `controller tick` を実行し、publish stage を通って `develop` 向けの PR ができた (run `c8bfd24f-fa69-42ca-b1e4-9bc94000c1dd`、$0.83)。Issue は `aidd:done` になり、PR のリンクがコメントされた。この run は needs-info の回答から再開したもので、質問の投稿・回答からの再開の経路も通った。

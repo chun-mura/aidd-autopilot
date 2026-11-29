@@ -29,6 +29,27 @@ for domain in $domains; do
   allowed+=("${domain#\*.}")
 done
 
+# A leading-dot dstdomain entry already covers its subdomains, and squid refuses
+# to start when a subdomain precedes its parent in one ACL. Keep only entries no
+# other entry covers (a duplicate counts as covered, so one copy is kept).
+covering=()
+for domain in "${allowed[@]}"; do
+  covered=false
+  for kept in "${covering[@]+"${covering[@]}"}"; do
+    if [[ "$domain" == "$kept" || "$domain" == *".$kept" ]]; then
+      covered=true
+      break
+    fi
+  done
+  "$covered" && continue
+  next=()
+  for kept in "${covering[@]+"${covering[@]}"}"; do
+    [[ "$kept" == *".$domain" ]] || next+=("$kept")
+  done
+  covering=("${next[@]+"${next[@]}"}" "$domain")
+done
+allowed=("${covering[@]}")
+
 cat <<'EOF'
 http_port 3128
 visible_hostname aidd-egress-proxy
