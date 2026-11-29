@@ -140,8 +140,8 @@ function setupOptions(image: string, artifactRoot: string, remote: string, depsE
     },
     modelToken: MODEL_SECRET,
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
-    runnerGitHubToken: GITHUB_SECRET,
-    runnerGitHubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    runnerGitHubCredential: async () => ({ token: GITHUB_SECRET, expires_at: "2099-01-01T00:00:00Z" }),
+    revokeRunnerGitHubCredential: async () => undefined,
     testing: { localPublishRemote: remote },
   };
 }
