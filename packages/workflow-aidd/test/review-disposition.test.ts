@@ -10,6 +10,17 @@ describe("review dispositions", () => {
     expect(validateDisposition({ finding_id: "r2", status: "deferred", rationale: "再テストで検査が失敗" })).toBe(true);
   });
 
+  it.each(["r1", "finding.2-a_b", "A".repeat(64)])("accepts the finding id %s", (finding_id) => {
+    expect(validateDisposition({ finding_id, status: "rejected", rationale: "対象外" })).toBe(true);
+  });
+
+  it.each(["", "r1\n- injected", "r1 x", "</invoke>", "a".repeat(65), "日本語"])(
+    "rejects the finding id %j, which would be copied into the PR body",
+    (finding_id) => {
+      expect(validateDisposition({ finding_id, status: "rejected", rationale: "対象外" })).toBe(false);
+    },
+  );
+
   it.each([
     [{ finding_id: "r1", status: "deferred" }],
     [{ finding_id: "r1", status: "deferred", rationale: "" }],

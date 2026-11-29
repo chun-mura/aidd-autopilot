@@ -18,6 +18,16 @@ export function containsToolMarkup(text: string): boolean {
   return new RegExp(toolMarkupPattern).test(text);
 }
 
+/**
+ * Finding ids are copied into the PR body (the "## 保留した指摘" list), so they are limited to a short
+ * token. Used by the schema pattern, the guard in review-disposition.ts, and the diagnostics.
+ */
+export const findingIdPattern = "^[A-Za-z0-9_.-]{1,64}$";
+
+export function isFindingId(value: string): boolean {
+  return new RegExp(findingIdPattern).test(value);
+}
+
 const stringArray = { type: "array", items: { type: "string" } };
 const nonEmptyString = { type: "string", minLength: 1 };
 const publishedText = { ...nonEmptyString, not: { pattern: toolMarkupPattern } };
@@ -80,7 +90,7 @@ const reviewDispositionSchema: JsonSchema = {
   type: "object",
   required: ["finding_id", "status"],
   properties: {
-    finding_id: nonEmptyString,
+    finding_id: { type: "string", pattern: findingIdPattern },
     status: { enum: ["fixed", "deferred", "rejected"] },
     evidence: { type: "array", minItems: 1, items: nonEmptyString },
     rationale: nonEmptyString,

@@ -1,3 +1,5 @@
+import { isFindingId } from "./phase-schemas.js";
+
 export type ReviewDispositionStatus = "fixed" | "deferred" | "rejected";
 
 export interface ReviewDisposition {
@@ -8,7 +10,7 @@ export interface ReviewDisposition {
 }
 
 export function validateDisposition(value: unknown): value is ReviewDisposition {
-  if (!isRecord(value) || typeof value.finding_id !== "string" || value.finding_id.length === 0) return false;
+  if (!isRecord(value) || typeof value.finding_id !== "string" || !isFindingId(value.finding_id)) return false;
   if (value.status !== "fixed" && value.status !== "deferred" && value.status !== "rejected") return false;
   if (value.evidence !== undefined && !isNonEmptyStringArray(value.evidence)) return false;
   if (value.rationale !== undefined && (typeof value.rationale !== "string" || value.rationale.length === 0)) return false;

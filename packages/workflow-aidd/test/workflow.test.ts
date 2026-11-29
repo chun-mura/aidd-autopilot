@@ -491,6 +491,43 @@ describe("deferred findings in the PR body", () => {
   });
 });
 
+describe("markup and id diagnostics", () => {
+  it("names the design_reason field when it carries tool-call markup", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "</invoke>", summary: "変更する" }),
+    });
+    const events: Array<{ type: string; details?: unknown }> = [];
+
+    const result = await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
+    expect(externalFailureDetails(events)).toMatchObject({
+      diagnostics: { phase: "triage", stage: "validate", invalid_fields: [{ field: "design_reason", reason: "tool_markup" }] },
+    });
+  });
+
+  it("blocks a finding id that would inject lines into the PR body, and names the field", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更なし", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({
+        findings: [{ finding_id: "r2\n- injected", status: "rejected", rationale: "対象外" }],
+        pr: { title: "T", body: "PR本文" },
+      }),
+    });
+    const events: Array<{ type: string; details?: unknown }> = [];
+
+    const result = await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_review_artifact" } });
+    expect(result.artifacts.pr_body).toBeUndefined();
+    expect(externalFailureDetails(events)).toMatchObject({
+      diagnostics: { phase: "review", invalid_fields: [{ field: "findings[].finding_id", reason: "invalid_format" }] },
+    });
+  });
+});
+
 describe("phase output schemas", () => {
   it("passes each phase's output schema, including every verification attempt", async () => {
     const executor = new ScriptedExecutor({
