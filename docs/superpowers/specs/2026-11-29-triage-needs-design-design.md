@@ -1,11 +1,11 @@
 ---
-status: draft
+status: implemented
 ---
 
 # triage に設計要否の判定を足す 設計書
 
 **日付**: 2026-11-29
-**status**: proposed
+**status**: implemented (Issue #3 で実装)
 **前提**: main (c6ff649)。行番号はこの時点のもの。
 
 規模: workflow-aidd の1パッケージと contracts の列挙1つの変更 (約9ファイル、1つのまとまった判定の変更なので分割しない)。外部連携・永続化なしのため要約形式。

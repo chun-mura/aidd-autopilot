@@ -21,6 +21,8 @@ import {
   parseFailureDiagnostics,
   validateFailureDiagnostics,
 } from "./artifact-diagnostics.js";
+import { DesignCriteriaError, loadDesignLaneCriteria } from "./design-criteria.js";
+import { decideDesign, overrideNotice } from "./design-decision.js";
 import type { ModelExecutor } from "./model-executor.js";
 import { containsToolMarkup, schemaForPhase } from "./phase-schemas.js";
 import { type ReviewDisposition, validateDisposition, validateDispositions } from "./review-disposition.js";
@@ -42,6 +44,9 @@ export type EmitEvent = (event: RunEvent) => Promise<void> | void;
 const maxDesignReviews = 3;
 const maxDesignFixes = 2;
 const maxVerificationAttempts = 3;
+// Fixed path inside the runner image (image/Dockerfile copies image/vendor/ to /opt/aidd-autopilot/vendor/).
+// Not taken from the request: the request is spread into this process from stdin.
+const DESIGN_CRITERIA_PATH = "/opt/aidd-autopilot/vendor/aidd/skills/issue-implement/SKILL.md";
 
 export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEvent): Promise<RunResult> {
   const now = request.now ?? (() => new Date());
@@ -50,14 +55,17 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
   const execute = phaseExecutor(request, emitEvent, now, artifacts, cost);
 
   try {
-    const triage = await execute("triage", 40, isTriageArtifact, diagnoseTriageArtifact);
+    const criteria = await loadDesignLaneCriteria(DESIGN_CRITERIA_PATH);
+    const triage = await execute("triage", 40, isTriageArtifact, diagnoseTriageArtifact, criteria);
     artifacts.triage = JSON.stringify(triage);
     if (triage.ambiguous) {
       artifacts.questions = JSON.stringify(triage.questions);
       return result(request.run_id, "needs_info", artifacts, now);
     }
 
-    if ((request.task.size ?? triage.size) !== "S") {
+    const decision = decideDesign(request.task.size, triage);
+    artifacts.design_decision = JSON.stringify(decision);
+    if (decision.run) {
       const design = await runDesign(execute, request);
       artifacts.design = JSON.stringify(design);
       if (design.status === "rejected") {
@@ -85,7 +93,8 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     artifacts.review = JSON.stringify(review.findings);
     artifacts.branch = request.workspace.branch;
     artifacts.pr_title = review.pr.title;
-    artifacts.pr_body = review.pr.body;
+    const notice = overrideNotice(decision);
+    artifacts.pr_body = notice === undefined ? review.pr.body : `${review.pr.body}\n\n${notice}`;
     return result(request.run_id, "succeeded", artifacts, now);
   } catch (error: unknown) {
     const failureCode = error instanceof WorkflowArtifactError
@@ -98,7 +107,9 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
         ? `model_${error.kind}_failed`
         : error instanceof WorkspaceError
           ? error.code
-          : "model_execution_failed";
+          : error instanceof DesignCriteriaError
+            ? error.code
+            : "model_execution_failed";
     if (!(error instanceof BudgetExceededError)) {
       const diagnostics = error instanceof WorkflowArtifactError || error instanceof ModelFailureError ? error.diagnostics : undefined;
       await emitEvent(event(request.run_id, "external_failure", now, "workflow", {
@@ -160,7 +171,13 @@ export async function runWorkflowProcess(
   return 0;
 }
 
-type ExecutePhase = <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>, diagnose: ArtifactDiagnoser) => Promise<T>;
+type ExecutePhase = <T>(
+  phase: string,
+  maxTurns: number,
+  validate: ArtifactValidator<T>,
+  diagnose: ArtifactDiagnoser,
+  criteria?: string,
+) => Promise<T>;
 type ArtifactValidator<T> = (value: unknown) => value is T;
 
 function phaseExecutor(
@@ -170,7 +187,7 @@ function phaseExecutor(
   artifacts: Record<string, string>,
   cost: { usd: number },
 ): ExecutePhase {
-  return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>, diagnose: ArtifactDiagnoser): Promise<T> => {
+  return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>, diagnose: ArtifactDiagnoser, criteria?: string): Promise<T> => {
     const remainingBudget = request.limits.max_usd - cost.usd;
     if (remainingBudget <= 0) {
       artifacts.total_cost = String(cost.usd);
@@ -185,7 +202,7 @@ function phaseExecutor(
     if (workspace.branch !== request.workspace.branch) throw new WorkspaceError("workspace_branch_mismatch");
     const execution = await request.executor.execute({
       phase,
-      prompt: await promptFor(phase, request, artifacts),
+      prompt: await promptFor(phase, request, artifacts, criteria),
       cwd: request.workspace.working_dir ?? process.cwd(),
       maxTurns,
       maxBudgetUsd: remainingBudget,
@@ -309,6 +326,7 @@ async function promptFor(
   phase: string,
   request: WorkflowRunRequest,
   previousArtifacts: Readonly<Record<string, string>>,
+  criteria?: string,
 ): Promise<string> {
   const prompt = await readFile(fileURLToPath(new URL(`../assets/prompts/${promptName(phase)}.md`, import.meta.url)), "utf8");
   return [
@@ -323,6 +341,7 @@ async function promptFor(
     `Issue comments: ${JSON.stringify(request.issue_context.comments)}`,
     "</UNTRUSTED_ISSUE_CONTEXT>",
     `Previous phase artifacts: ${JSON.stringify(previousArtifacts)}`,
+    ...(criteria === undefined ? [] : ["<DESIGN_LANE_CRITERIA>", criteria, "</DESIGN_LANE_CRITERIA>"]),
     "",
     prompt,
   ].join("\n");
@@ -367,7 +386,14 @@ class WorkspaceError extends Error {
   }
 }
 
-interface TriageArtifact { ambiguous: boolean; questions: string[]; size: "S" | "M" | "L"; summary: string; }
+interface TriageArtifact {
+  ambiguous: boolean;
+  questions: string[];
+  size: "S" | "M" | "L";
+  needs_design: boolean;
+  design_reason: string;
+  summary: string;
+}
 interface DesignDocumentArtifact { doc_path: string; }
 interface DesignReviewArtifact { critical: boolean; findings: string[]; }
 interface DesignFixArtifact { fixed: boolean; }
@@ -378,7 +404,9 @@ interface ReviewArtifact { findings: ReviewDisposition[]; pr: { title: string; b
 export function isTriageArtifact(value: unknown): value is TriageArtifact {
   return isRecord(value) && typeof value.ambiguous === "boolean" && isStringArray(value.questions)
     && (!value.ambiguous || value.questions.some(hasNonWhitespaceText)) && !value.questions.some(containsToolMarkup)
-    && (value.size === "S" || value.size === "M" || value.size === "L") && isString(value.summary);
+    && (value.size === "S" || value.size === "M" || value.size === "L")
+    && typeof value.needs_design === "boolean" && isString(value.design_reason) && !containsToolMarkup(value.design_reason)
+    && isString(value.summary);
 }
 export function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
 export function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact { return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings); }

@@ -82,7 +82,7 @@ export const runResultSchema = {
 
 /** Field names the workflow may report for a rejected artifact; every name comes from the artifact schema, never from model output. */
 export const artifactDiagnosticFields = [
-  "$", "ambiguous", "questions", "size", "summary", "doc_path", "critical", "findings", "findings[]",
+  "$", "ambiguous", "questions", "size", "needs_design", "design_reason", "summary", "doc_path", "critical", "findings", "findings[]",
   "findings[].finding_id", "findings[].status", "findings[].evidence", "findings[].rationale", "findings[].tracking_url",
   "fixed", "status", "details", "checks", "pr", "pr.title", "pr.body",
 ] as const;

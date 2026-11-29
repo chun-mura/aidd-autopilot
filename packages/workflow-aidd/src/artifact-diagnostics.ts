@@ -59,6 +59,8 @@ export function diagnoseTriageArtifact(value: unknown): FieldFailure[] {
       : []),
     ...toolMarkupFailures(value, "questions", "questions"),
     ...requireOneOf(value, "size", "size", ["S", "M", "L"]),
+    ...requireBoolean(value, "needs_design", "needs_design"),
+    ...requireString(value, "design_reason", "design_reason"),
     ...requireString(value, "summary", "summary"),
   ];
 }

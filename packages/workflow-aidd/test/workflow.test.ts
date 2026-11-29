@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   aiddWorkflow,
   type ModelExecution,
@@ -6,7 +6,15 @@ import {
   type WorkspaceVerifier,
   type WorkflowRequest,
 } from "../src/index.js";
+import { DesignCriteriaError, loadDesignLaneCriteria } from "../src/design-criteria.js";
 import { schemaForPhase } from "../src/phase-schemas.js";
+
+// The runner image path does not exist outside the image, so the criteria loader is replaced here.
+// design-criteria.test.ts reads the vendored SKILL.md and pins the real text.
+vi.mock("../src/design-criteria.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/design-criteria.js")>();
+  return { ...actual, loadDesignLaneCriteria: vi.fn(async () => "- 認可の追加・変更") };
+});
 
 class ScriptedExecutor implements ModelExecutor {
   readonly phases: string[] = [];
@@ -37,7 +45,7 @@ class ScriptedExecutor implements ModelExecutor {
 describe("aiddWorkflow", () => {
   it("stops at needs_info without entering implementation", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: true, questions: ["確認事項"], size: "S", summary: "x" }),
+      triage: json({ ambiguous: true, questions: ["確認事項"], size: "S", needs_design: false, design_reason: "変更の理由", summary: "x" }),
     });
 
     const result = await aiddWorkflow(request(executor), async () => undefined);
@@ -49,7 +57,7 @@ describe("aiddWorkflow", () => {
 
   it("skips design for S and returns branch and PR metadata after review", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
       review: json({
@@ -77,7 +85,7 @@ describe("aiddWorkflow", () => {
 
   it("produces a comparable prediction without requiring a pushed branch in shadow mode", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }, 0.1),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }, 0.1),
       implement: json({ summary: "実装しました" }, 0.4),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }, 0.2),
       review: json({ findings: [], pr: { title: "変更する (#7)", body: "PR本文" } }, 0.3),
@@ -99,7 +107,7 @@ describe("aiddWorkflow", () => {
 
   it("stops before the next phase when cumulative model cost exceeds the task budget", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }, 0.6),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }, 0.6),
     });
     const events: Array<{ type: string }> = [];
     const budgetRequest = { ...request(executor), limits: { max_usd: 0.5, max_wall_clock_seconds: 60, max_attempts: 1 } };
@@ -123,7 +131,7 @@ describe("aiddWorkflow", () => {
 
   it("passes the remaining hard budget to each model invocation", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }, 1),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }, 1),
       implement: json({ summary: "実装しました" }, 2),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }, 1),
       review: json({ findings: [], pr: { title: "T", body: "B" } }, 1),
@@ -136,7 +144,7 @@ describe("aiddWorkflow", () => {
 
   it("enforces a size override even when triage predicts S", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/change.md" }),
       "design-review-1": json({ critical: false, findings: [] }),
       implement: json({ summary: "実装しました" }),
@@ -165,7 +173,7 @@ describe("aiddWorkflow", () => {
 
   it("limits design reviews to three and fix sessions to two", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/change.md" }),
       "design-review-1": json({ critical: true, findings: ["first"] }),
       "design-fix-1": json({ fixed: true }),
@@ -186,7 +194,7 @@ describe("aiddWorkflow", () => {
 
   it("limits verification to three attempts", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "fail", details: "first", checks: ["npm test"] }),
       "verify-2": json({ status: "fail", details: "second", checks: ["npm test"] }),
@@ -202,7 +210,7 @@ describe("aiddWorkflow", () => {
 
   it("blocks a review artifact that repeats a finding disposition", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
       review: json({
@@ -221,7 +229,7 @@ describe("aiddWorkflow", () => {
 
   it("blocks ambiguous triage with no actionable question", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: true, questions: [], size: "S", summary: "x" }),
+      triage: json({ ambiguous: true, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "x" }),
     });
 
     const result = await aiddWorkflow(request(executor), async () => undefined);
@@ -231,7 +239,7 @@ describe("aiddWorkflow", () => {
 
   it("blocks ambiguous triage with a whitespace-only question", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: true, questions: ["   "], size: "S", summary: "x" }),
+      triage: json({ ambiguous: true, questions: ["   "], size: "S", needs_design: false, design_reason: "変更の理由", summary: "x" }),
     });
 
     const result = await aiddWorkflow(request(executor), async () => undefined);
@@ -241,7 +249,7 @@ describe("aiddWorkflow", () => {
 
   it("blocks a passing verification artifact with no executed check", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: [] }),
     });
@@ -266,7 +274,7 @@ describe("aiddWorkflow", () => {
 
   it("blocks a passing verification artifact with a whitespace-only check", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["   "] }),
     });
@@ -278,7 +286,7 @@ describe("aiddWorkflow", () => {
 
   it("does not enter design review when the workspace cannot verify the generated design document", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/change.md" }),
     });
     const workspace = new ScriptedWorkspace({ designDocumentVerified: false });
@@ -325,7 +333,7 @@ describe("aiddWorkflow", () => {
 
   it("does not enter design review for an unsafe design document path", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "../outside.md" }),
     });
 
@@ -336,10 +344,119 @@ describe("aiddWorkflow", () => {
   });
 });
 
+describe("design decision", () => {
+  it("runs design for an S triage that says design is needed, when no label is set", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: true, design_reason: "公開APIの引数を変更", summary: "変更する" }),
+      "design-generate": json({ doc_path: "docs/design/change.md" }),
+      "design-review-1": json({ critical: false, findings: [] }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({ findings: [], pr: { title: "T", body: "PR本文" } }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.status).toBe("succeeded");
+    expect(executor.phases).toContain("design-generate");
+    expect(JSON.parse(result.artifacts.design_decision ?? "")).toEqual({ run: true, row: "needs_design", needs_design: true });
+  });
+
+  it("skips design for an S triage that says design is not needed, when no label is set", async () => {
+    const executor = successfulSExecutor();
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(executor.phases).not.toContain("design-generate");
+    expect(JSON.parse(result.artifacts.design_decision ?? "")).toEqual({ run: false, row: "direct", needs_design: false });
+  });
+
+  it("lets the S label override triage's needs_design and adds the fixed notice to the PR body", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", needs_design: true, design_reason: "公開APIの変更", summary: "変更する" }),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({ findings: [], pr: { title: "T", body: "PR本文" } }),
+    });
+    const labelled = { ...request(executor), task: { ...request(executor).task, size: "S" as const } };
+
+    const result = await aiddWorkflow(labelled, async () => undefined);
+
+    expect(executor.phases).not.toContain("design-generate");
+    expect(JSON.parse(result.artifacts.design_decision ?? "")).toEqual({ run: false, row: "label_s", needs_design: true });
+    expect(result.artifacts.pr_body).toBe(
+      "PR本文\n\n設計: 実施していません。triage は設計が必要と判定しましたが、aidd:size-S ラベルを優先しました。判定の理由は run の成果物 (artifacts.triage) にあります。",
+    );
+  });
+
+  it("does not add the notice when the S label agrees with triage", async () => {
+    const executor = successfulSExecutor();
+    const labelled = { ...request(executor), task: { ...request(executor).task, size: "S" as const } };
+
+    const result = await aiddWorkflow(labelled, async () => undefined);
+
+    expect(result.artifacts.pr_body).toBe("PR本文");
+  });
+
+  it("passes the design-lane criteria in the triage prompt, outside the untrusted issue block", async () => {
+    const executor = successfulSExecutor();
+
+    await aiddWorkflow(request(executor), async () => undefined);
+
+    const prompt = executor.prompts[0] ?? "";
+    expect(prompt).toContain("<DESIGN_LANE_CRITERIA>\n- 認可の追加・変更\n</DESIGN_LANE_CRITERIA>");
+    expect(prompt.indexOf("</UNTRUSTED_ISSUE_CONTEXT>")).toBeLessThan(prompt.indexOf("<DESIGN_LANE_CRITERIA>"));
+  });
+
+  it("does not pass the criteria to phases other than triage", async () => {
+    const executor = successfulSExecutor();
+
+    await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(executor.prompts[1]).not.toContain("<DESIGN_LANE_CRITERIA>");
+  });
+
+  it("blocks before any model call when the design-lane criteria cannot be read", async () => {
+    vi.mocked(loadDesignLaneCriteria).mockRejectedValueOnce(new DesignCriteriaError());
+    const executor = successfulSExecutor();
+    const events: Array<{ type: string; details?: unknown }> = [];
+
+    const result = await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "design_criteria_unavailable" } });
+    expect(executor.phases).toEqual([]);
+    expect(externalFailureDetails(events)).toEqual({ failure_code: "design_criteria_unavailable" });
+  });
+
+  it("blocks triage that omits needs_design and names the field in the diagnostics", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", design_reason: "理由", summary: "変更する" }),
+    });
+    const events: Array<{ type: string; details?: unknown }> = [];
+
+    const result = await aiddWorkflow(request(executor), async (event) => { events.push(event); });
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
+    expect(externalFailureDetails(events)).toMatchObject({
+      diagnostics: { phase: "triage", stage: "validate", invalid_fields: [{ field: "needs_design", reason: "missing" }] },
+    });
+  });
+
+  it("blocks triage with an empty design_reason", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "", summary: "変更する" }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_triage_artifact" } });
+  });
+});
+
 describe("phase output schemas", () => {
   it("passes each phase's output schema, including every verification attempt", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "fail", details: "failed", checks: ["npm test"] }),
       "verify-2": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
@@ -359,7 +476,7 @@ describe("phase output schemas", () => {
 
   it("passes the design phase schemas for generation, review, and fix attempts", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "M", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/example.md" }),
       "design-review-1": json({ critical: true, findings: ["指摘"] }),
       "design-fix-1": json({ fixed: true }),
@@ -451,7 +568,7 @@ describe("artifact failure diagnostics", () => {
 
   it("names the repeated finding id in a review artifact", async () => {
     const executor = new ScriptedExecutor({
-      triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+      triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
       review: json({
@@ -520,7 +637,7 @@ describe("artifact failure diagnostics", () => {
 
 async function runWithImplementOutput(implement: ModelExecution): Promise<{ result: { status: string }; events: Array<{ type: string; details?: unknown }> }> {
   const executor = new ScriptedExecutor({
-    triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+    triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
     implement,
   });
   const events: Array<{ type: string; details?: unknown }> = [];
@@ -565,7 +682,7 @@ function request(executor: ModelExecutor, workspace: WorkspaceVerifier = new Scr
 
 function successfulSExecutor(): ScriptedExecutor {
   return new ScriptedExecutor({
-    triage: json({ ambiguous: false, questions: [], size: "S", summary: "変更する" }),
+    triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
     implement: json({ summary: "実装しました" }),
     "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
     review: json({

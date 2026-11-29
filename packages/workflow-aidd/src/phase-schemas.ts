@@ -27,11 +27,13 @@ const containsNonWhitespaceText = { type: "array", contains: { type: "string", p
 
 const triageSchema: JsonSchema = {
   type: "object",
-  required: ["ambiguous", "questions", "size", "summary"],
+  required: ["ambiguous", "questions", "size", "needs_design", "design_reason", "summary"],
   properties: {
     ambiguous: { type: "boolean" },
     questions: publishedTextArray,
     size: { enum: ["S", "M", "L"] },
+    needs_design: { type: "boolean" },
+    design_reason: nonEmptyString,
     summary: nonEmptyString,
   },
   if: { properties: { ambiguous: { const: true } }, required: ["ambiguous"] },
