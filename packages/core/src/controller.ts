@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES } from "./failure.js";
 import type { IssueSource, RunArtifacts, RunnerLauncher, TaskRef } from "./ports.js";
@@ -59,10 +59,13 @@ export class Controller {
     if (policy === undefined) throw new Error(`Dispatch refused: no model data policy for ${task.repository}`);
     const repositoryConfig = this.dependencies.repositoryConfig?.(task.repository);
     if (repositoryConfig !== undefined && !repositoryConfig.ok) {
+      // Errors quote repository text: keep it in a code fence so it cannot mention users or render links.
+      const errorText = repositoryConfig.errors.map((error) => error.replace(/`{3,}/g, "`")).join("\n");
+      const errorDigest = createHash("sha256").update(errorText).digest("hex").slice(0, 12);
       await this.dependencies.issue.markBlocked(
         task,
-        `Repository configuration ${REPOSITORY_CONFIG_PATH} on the default branch is invalid: ${repositoryConfig.errors.join("; ")}. Fix it on the default branch, then requeue.`,
-        `repository-config:${task.repository}:${task.issue_number}:${repositoryConfig.blob_sha ?? "none"}`,
+        `Repository configuration ${REPOSITORY_CONFIG_PATH} on the default branch is invalid. Fix it on the default branch, then requeue.\n\n\`\`\`text\n${errorText}\n\`\`\``,
+        `repository-config:${task.repository}:${task.issue_number}:${repositoryConfig.blob_sha ?? "none"}:${errorDigest}`,
       );
       return;
     }

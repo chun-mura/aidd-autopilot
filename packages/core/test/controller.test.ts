@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -200,10 +201,47 @@ describe("Controller", () => {
     expect(ports.issue.calls).toEqual(["markBlocked"]);
     expect(ports.issue.blocked).toEqual([{
       task,
-      message: "Repository configuration .aidd/autopilot.json on the default branch is invalid: /limits/max_usd 20 exceeds the host limit 10. Fix it on the default branch, then requeue.",
-      idempotencyKey: "repository-config:o/r:7:blob-2",
+      message: "Repository configuration .aidd/autopilot.json on the default branch is invalid. Fix it on the default branch, then requeue.\n\n```text\n/limits/max_usd 20 exceeds the host limit 10\n```",
+      idempotencyKey: `repository-config:o/r:7:blob-2:${createHash("sha256").update("/limits/max_usd 20 exceeds the host limit 10").digest("hex").slice(0, 12)}`,
     }]);
     expect(ports.artifacts.requests).toHaveLength(0);
+  });
+
+  it("uses a different idempotency key for different errors on the same blob", async () => {
+    const keys: string[] = [];
+    for (const errors of [["first problem"], ["second problem"]]) {
+      const ports = {
+        ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+        repositoryConfig: (_repository: string): RepositoryConfigResolution => ({ ok: false, errors, blob_sha: null }),
+      };
+      await new Controller(ports).tick();
+      keys.push(ports.issue.blocked[0]!.idempotencyKey);
+    }
+
+    expect(keys[0]).toMatch(/^repository-config:o\/r:7:none:[0-9a-f]{12}$/);
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  it("puts repository-supplied error text only inside a fence it cannot close", async () => {
+    const ports = {
+      ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
+      repositoryConfig: (_repository: string): RepositoryConfigResolution => ({
+        ok: false,
+        errors: ["unknown key @octocat ```` then more", "second"],
+        blob_sha: null,
+      }),
+    };
+
+    await new Controller(ports).tick();
+
+    const message = ports.issue.blocked[0]!.message;
+    const lines = message.split("\n");
+    const fences = lines.flatMap((line, index) => (line.startsWith("```") ? [index] : []));
+    expect(fences).toHaveLength(2);
+    const body = lines.slice(fences[0]! + 1, fences[1]);
+    expect(body).toEqual(["unknown key @octocat ` then more", "second"]);
+    expect(message.indexOf("@octocat")).toBeGreaterThan(message.indexOf("```text"));
+    expect(lines.slice(0, fences[0]).join("\n")).not.toContain("@octocat");
   });
 
   it("keeps the pinned base branch when a run is retried", async () => {

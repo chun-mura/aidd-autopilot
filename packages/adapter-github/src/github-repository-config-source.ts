@@ -47,8 +47,41 @@ export class GitHubRepositoryConfigSource implements RepositoryConfigSource {
       if (isTooLarge(error)) return { default_branch: info.default_branch, file: { kind: "invalid", blob_sha: null, reason: tooLargeReason() } };
       throw new Error(`Cannot read ${REPOSITORY_CONFIG_PATH} from ${repository}`, { cause: error });
     }
-    return { default_branch: info.default_branch, file: decodeContents(contents) };
+    const file = decodeContents(contents);
+    if (file.kind !== "present") return { default_branch: info.default_branch, file };
+    return { default_branch: info.default_branch, file: await this.requireRegularFile(owner, repo, file) };
   }
+
+  /**
+   * The contents endpoint follows a symlink and reports its target as a file, so only the parent directory
+   * listing shows what the entry itself is. A symlinked config could be retargeted by an agent change.
+   */
+  private async requireRegularFile(owner: string, repo: string, file: RepositoryConfigFile): Promise<RepositoryConfigFile> {
+    const listing = await this.transport.request<unknown>({
+      method: "GET",
+      path: `/repos/{owner}/{repo}/contents/${REPOSITORY_CONFIG_DIRECTORY}`,
+      parameters: { owner, repo },
+    });
+    const entry = Array.isArray(listing)
+      ? listing.find((candidate) => isRecord(candidate) && candidate.name === REPOSITORY_CONFIG_NAME)
+      : undefined;
+    if (!isRecord(entry) || typeof entry.type !== "string") {
+      throw new Error(`GitHub returned a directory listing without ${REPOSITORY_CONFIG_PATH}`);
+    }
+    if (entry.type === "file") return file;
+    return {
+      kind: "invalid",
+      blob_sha: typeof entry.sha === "string" ? entry.sha : null,
+      reason: notRegularFileReason(entry.type),
+    };
+  }
+}
+
+const REPOSITORY_CONFIG_DIRECTORY = ".aidd";
+const REPOSITORY_CONFIG_NAME = "autopilot.json";
+
+function notRegularFileReason(type: string): string {
+  return `${REPOSITORY_CONFIG_PATH} is a ${type}, not a regular file`;
 }
 
 function tooLargeReason(): string {
@@ -70,7 +103,11 @@ function decodeContents(contents: unknown): RepositoryConfigFile {
   }
   const blobSha = contents.sha;
   if (contents.type !== "file") {
-    return { kind: "invalid", blob_sha: blobSha, reason: `${REPOSITORY_CONFIG_PATH} is a ${String(contents.type)}, not a regular file` };
+    return { kind: "invalid", blob_sha: blobSha, reason: notRegularFileReason(String(contents.type)) };
+  }
+  // A symlink is answered with its target's content, so a different path means the entry is a link.
+  if (typeof contents.path === "string" && contents.path !== REPOSITORY_CONFIG_PATH) {
+    return { kind: "invalid", blob_sha: blobSha, reason: notRegularFileReason("symlink") };
   }
   const tooLarge: RepositoryConfigFile = {
     kind: "invalid", blob_sha: blobSha, reason: tooLargeReason(),
