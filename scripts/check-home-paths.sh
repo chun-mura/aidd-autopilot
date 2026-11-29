@@ -31,23 +31,40 @@ fail() {
 
 cd "$AP_ROOT"
 [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ] || fail "$AP_ROOT is not the top of a git work tree"
-# git grep skips a tracked file that is missing from the work tree, so a missing file is an error here.
-missing="$(git ls-files --deleted -- . "${EXCLUDED[@]}")" || fail "git ls-files failed"
-[ -z "$missing" ] || fail "tracked files are missing from the work tree: $missing"
-
-# git grep exits 1 for no match and above 1 for an error. -z separates file, line and match with NUL.
-rc=0
-matches="$(git grep -z -n -o --text -E "$PATTERN" -- . "${EXCLUDED[@]}" | tr '\0\n' '\t\n')" || rc=$?
-[ "$rc" -le 1 ] || fail "git grep failed with exit $rc"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/check-home-paths.XXXXXX")" || fail "no temporary directory"
+trap 'rm -rf "$tmp"' EXIT
 
 findings=""
-while IFS=$'\t' read -r file line match; do
-  [ -n "$file" ] || continue
-  if [[ "$match" =~ ^(/Users/|/home/)($ALLOWED_NAMES)/$ ]]; then
-    continue
-  fi
-  findings+="$file:$line:$match"$'\n'
-done <<<"$matches"
+add_finding() { # file line match
+  [[ "$3" =~ ^(/Users/|/home/)($ALLOWED_NAMES)/$ ]] || findings+="$1:$2:$3"$'\n'
+}
+
+# The index, not the work tree, is searched (--cached): a work-tree search silently skips unreadable files
+# and skip-worktree files. In CI the two are the same; locally, unstaged edits are not checked. git grep exits
+# 1 for no match and above 1 for an error, and a per-file problem that it only reports on stderr is an error
+# here too.
+rc=0
+git grep --cached -z -n -o --text -E "$PATTERN" -- . "${EXCLUDED[@]}" >"$tmp/out" 2>"$tmp/err" || rc=$?
+[ "$rc" -le 1 ] && [ ! -s "$tmp/err" ] || fail "git grep failed with exit $rc: $(head -c 500 "$tmp/err")"
+
+# Each record is file NUL line NUL match LF; file names may hold tabs or newlines, a match holds no LF.
+while IFS= read -r -d '' file && IFS= read -r -d '' line && IFS= read -r match; do
+  add_finding "$file" "$line" "$match"
+done <"$tmp/out"
+
+# git grep skips symbolic links even with --cached, so their targets (the blobs) are searched here.
+git ls-files -s -z -- . "${EXCLUDED[@]}" >"$tmp/index" || fail "git ls-files failed"
+while IFS= read -r -d '' entry; do
+  read -r mode oid _ <<<"${entry%%$'\t'*}"
+  [ "$mode" = 120000 ] || continue
+  git cat-file blob "$oid" >"$tmp/link" || fail "git cat-file failed for ${entry#*$'\t'}"
+  rc=0
+  grep -oaE "$PATTERN" "$tmp/link" >"$tmp/link-matches" || rc=$?
+  [ "$rc" -le 1 ] || fail "grep failed with exit $rc"
+  while IFS= read -r match; do
+    add_finding "${entry#*$'\t'}" 1 "$match"
+  done <"$tmp/link-matches"
+done <"$tmp/index"
 
 if [ -n "$findings" ]; then
   echo "check-home-paths: tracked files contain a home-directory path with a user name (file:line:match):" >&2

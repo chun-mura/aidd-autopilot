@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,14 +104,41 @@ describe("scripts/check-home-paths.sh", () => {
     expect(result.status).toBe(2);
   });
 
-  it("exits 2, not 0, when a tracked file is missing from the work tree", () => {
+  // The index is searched, so what the work tree hides from a work-tree search is still checked.
+  it.each([
+    ["deleted from the work tree", (path: string) => rmSync(join(workspace, path))],
+    ["unreadable", (path: string) => chmodSync(join(workspace, path), 0o000)],
+    ["marked skip-worktree", (path: string) => git("update-index", "--skip-worktree", "--", path)],
+  ])("checks a tracked file that is %s", (_name, hide) => {
     track("docs/plan.md", `${macHome("alice")}\n`);
-    rmSync(join(workspace, "docs/plan.md"));
+    hide("docs/plan.md");
+
+    const result = runCheck(workspace);
+    chmodSync(join(workspace, "docs"), 0o755);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`docs/plan.md:1:${macHome("alice")}`);
+  });
+
+  it("checks the target of a tracked symbolic link", () => {
+    symlinkSync(`${macHome("alice")}x`, join(workspace, "link"));
+    git("add", "--", "link");
 
     const result = runCheck(workspace);
 
-    expect(result.status).toBe(2);
-    expect(result.stderr).toContain("docs/plan.md");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`link:1:${macHome("alice")}`);
+  });
+
+  it("keeps a file name with a tab or a newline intact", () => {
+    track("a\tb.md", `${macHome("alice")}\n`);
+    track("c\nd.md", `${macHome("runner")}\n`);
+
+    const result = runCheck(workspace);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`a\tb.md:1:${macHome("alice")}`);
+    expect(result.stderr).not.toContain("d.md:");
   });
 
   it.each([
