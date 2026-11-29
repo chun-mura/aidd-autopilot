@@ -66,7 +66,7 @@
   - `max_wall_clock_seconds`・`max_attempts`: 1 以上の整数。
   - 各値はホストの対応する値以下でなければならない。等しい値は受け入れる。
 - トップレベルと `limits` の未知のキーは拒否する。
-- ファイルの大きさは 64 KiB まで。種類は通常のファイルに限り、ディレクトリ・symlink・submodule は不正とする。
+- ファイルの大きさは 64 KiB まで。種類は通常のファイルに限り、ディレクトリ・symlink・submodule は不正とする。Contents API は、リポジトリ内の通常のファイルを指す symlink をリンク先の中身として `type: "file"` で返すので、`.aidd/` のディレクトリ一覧で `autopilot.json` の種類も確かめる。
 - 文字コードは UTF-8。BOM は不正とする。
 
 ## 部品
@@ -88,7 +88,7 @@
    - 解決できなかったリポジトリは ruleset の検査を飛ばす。そのリポジトリの Issue は次の手順で blocked になり、dispatch されない。
    - 解決結果の表 (リポジトリ → 解決結果) を、その tick の controller に渡す。
 2. **`Controller.start`** (`packages/core/src/controller.ts:168-206`)
-   - 解決結果が `ok: false` なら、その Issue を blocked にして、`errors` をコメントする。冪等キーは `repository-config:<repository>:<issue_number>:<blob_sha>` にする。
+   - 解決結果が `ok: false` なら、その Issue を blocked にして、`errors` をコメントする。エラーはリポジトリ由来の文字列を含むので、コメントでは fenced code block の中に置き (中の3つ以上の連続した backtick は1つにする)、メンションやリンクとして効かないようにする。エラーは各200文字・最大10件 (超えた分は `… and N more errors` の1行) に抑える。冪等キーは `repository-config:<repository>:<issue_number>:<blob_sha または none>:<エラー文の sha256 の先頭12文字>` にする (同じ blob でも理由が変われば新しいコメントになる)。
    - `ok: true` なら、`request.limits` と `task_limits` を解決した limits にし、`request.workspace.base_branch` を設定する。RunRecord に `repository_config: { blob_sha, base_branch }` を残す (ファイルが無いときの `blob_sha` は `null`)。
 3. **workspace の準備** (`GitWorkspaceManager.prepare` → `prepareBaseBundle`)
    - `defaultBranchOf` の代わりに `request.workspace.base_branch` を fetch する。fetch する ref は `refs/heads/<base_branch>` に限る。
