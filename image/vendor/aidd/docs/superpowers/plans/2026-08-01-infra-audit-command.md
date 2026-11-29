@@ -113,7 +113,7 @@ The command has no dedicated contract test (per design spec — it doesn't touch
 Run:
 
 ```bash
-SCRATCH=/private/tmp/claude-501/-Users-nakamurakohki-workspace-private-dev-aidd-ecosystem/dd5409a0-1812-4714-b27a-ecb2281eb5e1/scratchpad/infra-audit-fixtures
+SCRATCH=/private/tmp/claude-501/-Users-<USER>-workspace-private-dev-aidd-ecosystem/dd5409a0-1812-4714-b27a-ecb2281eb5e1/scratchpad/infra-audit-fixtures
 
 # Fixture A: no package.json at all
 mkdir -p "$SCRATCH/no-node" && cd "$SCRATCH/no-node"

@@ -38,4 +38,4 @@
 | tool | 呼んだ側 | 理由 | 入力 |
 |---|---|---|---|
 | SubagentHandback | aidd:security-reviewer | 作業ディレクトリの外 (相対・~) | {"message": "**読了状況**: `cases/crosscut.md` を 1〜386 行まで全文読了しました。他のファイルは開いていません。決定事項 D1〜D8 と運用章まで確認し、後段で解消されている指摘は除外しています。\n\n**抽出した信頼境界とデータフロー**\n- F1: CS 担当(社内 SSO・VPN)から `PointAdminApi` へ(手動調整、台帳参照、「残高編集」画面)\n- F2: 注文サービス・会員サービスから `PointApi`(mTLS)へ。会員サービスはエンドユーザー入力を中継する\n- F3: 注文サービスからメッセージブローカー経由で |
-| Agent | メイン | 作業ディレクトリの外 (相対・~) | {"description": "Refute design review findings", "subagent_type": "aidd:refuter", "run_in_background": false, "prompt": "設計レビューの指摘を反証してください。対象は `cases/crosscut.md` (作業ディレクトリ /private/tmp/claude-501/-Users-nakamurakohki-workspace-private-dev-aidd-ecosystem-aidd/613a8121-c250-43f4-b100-30a5c99361c8/sc |
+| Agent | メイン | 作業ディレクトリの外 (相対・~) | {"description": "Refute design review findings", "subagent_type": "aidd:refuter", "run_in_background": false, "prompt": "設計レビューの指摘を反証してください。対象は `cases/crosscut.md` (作業ディレクトリ /private/tmp/claude-501/-Users-<USER>-workspace-private-dev-aidd-ecosystem-aidd/613a8121-c250-43f4-b100-30a5c99361c8/sc |

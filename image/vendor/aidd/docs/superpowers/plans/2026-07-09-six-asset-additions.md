@@ -354,7 +354,7 @@ exit 0
 Run:
 ```bash
 cd /tmp && mkdir -p reminder-test && cd reminder-test
-echo '{"tool_input": {"command": "git commit -m test"}}' | bash /Users/nakamurakohki/workspace/private_dev/aidd/hooks/scripts/commit-reminder.sh
+echo '{"tool_input": {"command": "git commit -m test"}}' | bash ~/workspace/private_dev/aidd/hooks/scripts/commit-reminder.sh
 ```
 Expected: JSON output with `additionalContext` containing "test-perspectives" (no `docs/test-perspectives` dir exists in `/tmp/reminder-test`).
 
@@ -363,7 +363,7 @@ Expected: JSON output with `additionalContext` containing "test-perspectives" (n
 Run:
 ```bash
 mkdir -p docs/test-perspectives && touch docs/test-perspectives/2026-07-09-example.md
-echo '{"tool_input": {"command": "git commit -m test"}}' | bash /Users/nakamurakohki/workspace/private_dev/aidd/hooks/scripts/commit-reminder.sh
+echo '{"tool_input": {"command": "git commit -m test"}}' | bash ~/workspace/private_dev/aidd/hooks/scripts/commit-reminder.sh
 cd / && rm -rf /tmp/reminder-test
 ```
 Expected: no output (empty stdout) before `exit 0`.
@@ -371,7 +371,7 @@ Expected: no output (empty stdout) before `exit 0`.
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/nakamurakohki/workspace/private_dev/aidd
+cd ~/workspace/private_dev/aidd
 git add commands/test-perspectives.md hooks/scripts/commit-reminder.sh
 git commit -m "feat: persist test-perspectives output and skip reminder when fresh"
 ```
