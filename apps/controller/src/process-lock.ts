@@ -98,9 +98,20 @@ async function withAcquisitionGate<T>(
   }
 }
 
-async function acquireAdvisoryGate(path: string): Promise<FileHandle | undefined> {
+// Both helpers take flock(2) on the descriptor they inherit. The lock belongs to the open file
+// description, which this process keeps open, so it is held until this process closes the gate or dies.
+// EX_TEMPFAIL (75) is the busy status for both: BSD lockf with -t 0, util-linux flock with -E 75.
+const GATE_BUSY_EXIT_CODE = 75;
+const GATE_HELPERS: Partial<Record<NodeJS.Platform, { command: string; arguments_: string[] }>> = {
+  darwin: { command: "/usr/bin/lockf", arguments_: ["-s", "-t", "0", "3"] },
+  linux: { command: "/usr/bin/flock", arguments_: ["-n", "-E", String(GATE_BUSY_EXIT_CODE), "3"] },
+};
+
+export async function acquireAdvisoryGate(path: string): Promise<FileHandle | undefined> {
+  const helper = GATE_HELPERS[process.platform];
+  if (helper === undefined) throw new Error(`Process lock has no advisory gate helper on ${process.platform}`);
   const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  const child = spawn("/usr/bin/lockf", ["-s", "-t", "0", "3"], {
+  const child = spawn(helper.command, helper.arguments_, {
     stdio: ["ignore", "ignore", "ignore", file.fd],
   });
   const exitCode = await new Promise<number>((resolveExit, reject) => {
@@ -112,7 +123,7 @@ async function acquireAdvisoryGate(path: string): Promise<FileHandle | undefined
   });
   if (exitCode === 0) return file;
   await file.close();
-  if (exitCode === 75) return undefined;
+  if (exitCode === GATE_BUSY_EXIT_CODE) return undefined;
   throw new Error(`Process lock advisory gate failed with exit code ${exitCode}`);
 }
 
