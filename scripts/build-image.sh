@@ -74,7 +74,7 @@ if [ -n "${AP_CONTROLLER_CONFIG:-}" ]; then
   config_dir="$(cd "$(dirname "$AP_CONTROLLER_CONFIG")" && pwd)"
   config_tmp="$(mktemp "$config_dir/.controller-config.XXXXXX")"
   jq --arg digest "$image_digest" --arg proxy_digest "$proxy_digest" \
-    '.runner_image_digest = $digest | .runner_image = $digest | .proxy_image = $proxy_digest' \
+    '.runner_image = $digest | .proxy_image = $proxy_digest' \
     "$AP_CONTROLLER_CONFIG" > "$config_tmp"
   chmod 600 "$config_tmp"
   mv "$config_tmp" "$AP_CONTROLLER_CONFIG"
