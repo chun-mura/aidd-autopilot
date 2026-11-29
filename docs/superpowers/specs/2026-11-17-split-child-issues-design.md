@@ -1,15 +1,15 @@
 # 大きな Issue で実装に入らず分割を促すフロー 設計書
 
 **日付**: 2026-11-17
-**status**: proposed (design-review 4回と差分レビュー1回の指摘を反映済み)
-**前提**: `2026-07-31-modular-core-design.md` のモジュラーコア (`feat/modular-autopilot-core`)。
-行番号は 2026-11-17 時点の同ブランチの作業ツリー (未コミットの変更 31 ファイルを含む) に基づく。
-その変更が確定したら、引用箇所を読み直してから実装に入る。
+**status**: approved (design-review 4回と差分レビュー1回の指摘を反映済み。2026-11-30 に main で読み直した)
+**前提**: `2026-07-31-modular-core-design.md` のモジュラーコア、`2026-11-28-assurance-isolated-runtime-design.md` の
+段階実行 (seed・deps・agent・ingest・publish)、`2026-11-29-triage-needs-design-design.md` の設計要否の判定 (PR #58)。
+行番号は 2026-11-30 の main (PR #58 のマージ後) に基づく。
 
 ## 背景
 
 - triage は `size: L` を返せるが、workflow は L を M と同じに扱い、設計の後にそのまま1本の PR まで進む
-  (`packages/workflow-aidd/src/workflow.ts:45`)。L の Issue は1タスクの予算 (`max_usd` / `max_wall_clock_seconds`)
+  (`packages/workflow-aidd/src/workflow.ts:66-77`。`decideDesign` が設計を実施させ、承認後はそのまま implement に入る)。L の Issue は1タスクの予算 (`max_usd` / `max_wall_clock_seconds`)
   を超えて blocked になるか、レビューできない大きさの PR になる。
 - 子 Issue への分解は、最初の設計書で将来スコープ、phase2 で「サブプロジェクト5」とされたまま手が付いていない。
 - 対話側の `/aidd:issue-implement` は、規模超過のとき `/aidd:issue-split <設計書> <番号>` を提案して止まる
@@ -29,8 +29,8 @@
   ラベルの競合、版を戻す手順がそれぞれ新しい状態と GitHub 操作を要し、指摘が収束しなかった。
   `issue-split` が対話で既に扱っていることの二重実装でもある。
 - **autopilot が分割案を作って提示する** (3回目): issue-split の判定 (単位の数・依存) を autopilot で再実装することになり、
-  人が issue-split でやり直すので重複する。runner イメージに取り込んだ aidd (0.25.2、`image/vendor/LOCK.json`) には
-  `skills/issue-split/` が無く、前提も成り立たなかった。
+  人が issue-split でやり直すので重複する。当時 runner イメージに取り込んでいた aidd (0.25.2) には
+  `skills/issue-split/` が無く、前提も成り立たなかった (現在の 0.109.0 には有るが、重複の理由は変わらない)。
 - **設計書ブランチの差分を API で検査する** (3回目): 既存の `succeeded` の PR も差分を検査しておらず、設計書 PR は人がレビューする。
   新しい port と、恒久的な失敗源 (API の 404 / 422) を足すほどの効果が無い。
 
@@ -42,19 +42,19 @@
 
 ## 前提条件
 
-- `reconcileExistingRuns` (`apps/controller/src/main.ts`) が run ごとに例外を捕まえない既存の欠陥を、この機能より先に直す。
-  1つの run の恒久的な失敗で、他の run と tick が止まるため。この設計は恒久的な失敗源を足さないよう workflow 側で
-  検査する (下記「止める条件」) が、モデルの出力に依存する経路をすべて塞げる保証は無い。
-  欠陥は `succeeded` の経路にもあるので、別の Issue・別の PR で直し、その PR のマージをこの機能の実装の前提にする。
-  run ごとに例外を捕まえるだけだと、恒久的に失敗する run が `collecting` のまま毎回やり直されるので、
-  失敗を記録して上限回数で blocked にするところまでを、その PR の範囲にする。追跡: #5
+- 1つの run の恒久的な失敗で他の run と tick が止まらないこと。#5 (closed) で満たされた:
+  `reconcileExistingRuns` (`apps/controller/src/main.ts:678-698`) が run ごとに例外を捕まえ、
+  `Controller.reconcile` (`packages/core/src/controller.ts`) が失敗を `transient_failures` に数えて、
+  恒久的な失敗か `MAX_TRANSIENT_FAILURES` (`packages/core/src/failure.ts`) で blocked にする。
+  この設計は恒久的な失敗源を足さないよう workflow 側でも検査する (下記「止める条件」) が、
+  モデルの出力に依存する経路をすべて塞げる保証は無いので、この仕組みに頼る。
 
 ## 全体の流れ
 
 ```
 aidd:run
   → triage
-  → design (generate → review → fix, 既存)
+  → decideDesign (PR #58) が設計を実施させたときだけ design (generate → review → fix, 既存)
   → 最後の design-review が split_needed=true、または aidd:size-L
        ├─ いいえ → implement → verify → review → PR (既存の流れ)
        └─ はい  → RunResult status=split_proposed (追加のセッションは起動しない)
@@ -88,38 +88,61 @@ design-review のプロンプトに、上の目安をそのまま書く。
 - `split_needed == true`
 - `task.size == "L"` (人が `aidd:size-L` を付けた)
 
-triage の L だけでは止めない (モデルの見積もりで、設計の判定を上書きしないため)。止める理由を `split_trigger`
+設計を実施しなかった run (`decideDesign` の `label_s` と `direct`) は止めない。判定の根拠になる設計書が無いため。
+`aidd:size-L` は `label_ml` の行で必ず設計を実施させるので、2つ目の条件は設計の後に必ず評価される。
+
+triage の L だけでは止めない (モデルの見積もりで、設計の判定を上書きしないため)。triage の L は `triage_ml` の行で
+設計を実施させ、分割の要否はその設計の design-review が判定する。止める理由を `split_trigger`
 (`"review"` / `"size_label"`) として artifacts に残す。両方が成り立つときは `review` にする (設計書の判定を根拠にするため)。
 
 **返す直前の検査** (workflow 内、ワークスペースのローカル git だけを使う。GitHub の API は呼ばない)。
+base は controller が固定した base commit (`base_sha`) とする。段階実行のワークスペースには `origin/main` が無く
+(seed stage は base commit を `refs/heads/aidd-base` として取り込むだけ)、ref はモデルが動かせるので、
+runner が agent stage で受け取る `AIDD_RUNNER_BASE_SHA` を workflow プロセスにも渡す
+(`packages/runner/src/cli.ts` の `WORKFLOW_PASSTHROUGH`。commit id で、資格情報ではない)。
 外れたら `blocked` (`failure_code: design_doc_not_added`) を返す。
 
 1. `doc_path` が `^docs/design/[a-z0-9][a-z0-9._-]{0,99}\.md$` に全文一致する (改行・制御文字を含まない)。
    `docs/design/` は design-generate の規約なので、この検査は workflow pack に置く
 2. `verifyDesignDocument` をもう一度通す (HEAD に通常ファイルとして存在し、clean で、ブランチが一致する)。
    最後の design-review のセッションがブランチを戻した場合を捕まえる
-3. base の ref が解決できる (`git rev-parse --verify --quiet origin/main^{commit}`)。
-   解決できなければ 4 を判定できないので止める (終了コードだけでは「パスが無い」と「ref が無い」を区別できないため、先に確かめる)
-4. base からの差分が、設計書の新規追加1件だけである。`git diff --name-status --no-renames origin/main...HEAD` の出力が
+3. base が渡されていて、commit として解決できる (`git rev-parse --verify --quiet <base_sha>^{commit}`)。
+   解決できなければ 4 を判定できないので止める (終了コードだけでは「パスが無い」と「base が無い」を区別できないため、先に確かめる)
+4. base からの差分が、設計書の新規追加1件だけである。`git diff --name-status --no-renames <base_sha>...HEAD` の出力が
    ちょうど1行 `A<TAB><doc_path>` であること。次をまとめて捕まえる
    - 既存の設計書を指して差分の無いブランチを返す (出力が空)
    - 既存の設計書を書き換えただけ (`M`)
    - 設計書と一緒に `.github/workflows/*` など別のファイルをコミットする (2行以上)。PR は「設計書」として読まれるため
 
-base は `origin/main` とする。controller が PR を出す先 (adapter の PR の base) が `main` に固定されているので、それにそろえる。
-作業場所は controller が管理する clone 元を `git clone --no-local` したもので、`origin/main` は clone 元の `main` を指す
-(`apps/controller/src/main.ts` の作業場所を用意する処理)。clone 元の `main` が GitHub の `main` の最新であることは、
-既存の `succeeded` の経路と同じ前提で、この設計では変えない。RunRequest に base を足す必要は無い。
+`base_sha` は controller が `workspace.base_branch` (`.aidd/autopilot.json` で決まる) の先端から作った固定コピーの commit で、
+RunRecord にも `base_sha` として残る。PR の base は `succeeded` と同じく `request.workspace.base_branch`
+(無ければ `LEGACY_PULL_REQUEST_BASE`) なので、差分の基準と PR の基準はそろう。RunRequest に base を足す必要は無い。
 
 2〜4 が外れたまま返すと、controller の PR 作成が差分なしで恒久的に失敗するか、設計書以外の変更が「設計書 PR」として出るため、ここで止める。
 clean であることは 2 で確かめる (既存の `inspectLocalWorkspace` を別に呼ばない)。
 
-**残るリスク**: 3・4 はワークスペースのローカル ref を見るので、モデルが `git update-ref` で `origin/main` を動かせば
-すり抜けられる。その場合の PR 作成の恒久的な失敗は、前提条件の `reconcileExistingRuns` の修正で、その run だけの失敗にとどめる。
+**残るリスク**: 3・4 は commit id で比べるので、ref を動かしてすり抜けることはできない。workflow は agent stage で
+モデルと同じ権限で動くので、検査の実行自体を妨げられる可能性は残る。その場合も ingest stage の検査
+(自動実行されるパスとシンボリックリンクの拒否、base の子孫であること) は別のコンテナで効き、設計書 PR は人がレビューする。
+PR 作成が恒久的に失敗しても、前提条件のとおり、その run だけの失敗にとどまる。
 
 **`WorkspaceVerifier` の変更**: port (`packages/workflow-aidd/src/workspace-verifier.ts`) は `inspectLocal` と
 `verifyDesignDocument` しか持たないので、3・4 をまとめた1メソッド (例: `verifyDesignDocumentOnlyChange({cwd, base, path})`) を足す。
 実装は `git-workspace-verifier.ts`、テストの fake verifier も変える。`runDesign` の戻り値に `split_needed` を足す。
+
+## Runner の変更 (`packages/runner`、`packages/platform-docker`)
+
+段階実行では、ブランチの bundle の作成・検査・push を status ごとに決めている。`split_proposed` は設計書のブランチを
+PR にするので、`succeeded` と同じ扱いにする。
+
+- `packages/runner/src/runner.ts` の `withBranchBundle`: commit の無い `split_proposed` は `succeeded` と同じく
+  `blocked` (`no_branch_commits`) に変える
+- `packages/runner/src/ingest.ts`: `split_proposed` も bundle を必須にする (`bundle-missing`)
+- `packages/platform-docker/src/staged-runner.ts`: `split_proposed` も bundle が無ければ恒久的な失敗にし、
+  bundle を publish stage で push する
+- `packages/runner/src/cli.ts`: `AIDD_RUNNER_BASE_SHA` を workflow プロセスに渡す (上記「返す直前の検査」)
+
+ingest の検査 (自動実行されるパス・シンボリックリンク・サイズ) は status によらず同じで、変えない。
 
 ## 契約の変更 (`packages/contracts`)
 
@@ -150,8 +173,10 @@ enum 検査) で拒否し、その run を blocked にする。未知の値を�
 - `packages/core/src/state.ts`: `TransitionEvent` の `result_received.status` の `Extract<RunState, …>`、`terminalStates`
   (終端なので、この状態からは遷移しない)。`nextState` の `collecting` は status をそのまま次の状態にするので変えない
 - `packages/core/src/ports.ts`: `IssueSource` に `markSplitProposed`
+- `packages/core/src/controller.ts`: `isTerminalState`
 - `apps/controller/src/main.ts`: `ShadowIssueSource` の `markSplitProposed`、`PredictedTerminalResult.state` と
   `terminalState()` の status の列挙
+- `apps/controller/src/status-report.ts` (終端と要対応の state)、`apps/controller/src/prune.ts` (終端の判定)
 - テストの fake `IssueSource` (`packages/core/test/controller.test.ts`、`apps/controller/test/main.test.ts`)
 - 文面の注入: `packages/core` に文面を作る interface (例: `SplitMessages`) を置き、Controller の依存に足す。
   実装は `packages/workflow-aidd`、組み立ては `apps/controller` (下記)
@@ -172,7 +197,8 @@ enum 検査) で拒否し、その run を blocked にする。未知の値を�
    外れたら既存の `blockCollecting` で blocked にする。コメントには外れた検査の名前だけを固定文で書き、
    モデルの文字列は入れない。
 2. **設計書の PR**: 既存の `publishPullRequest` を `idempotency_key: run_id` で使う。`record.pull_request_url` が
-   保存済みなら作らない (`controller.ts:267-278` の `succeeded` と同じ)。
+   保存済みなら作らない (`controller.ts:419-464` の `succeeded` と同じ。緊急停止の確認も同じ位置で行う)。
+   base は `request.workspace.base_branch` (無ければ `LEGACY_PULL_REQUEST_BASE`)。
    - タイトル: `設計書: #<親の番号>`
    - 本文: `Refs #<親の番号>`、インラインコードにした設計書のパス、警告1行
      (「この設計書は信頼できない Issue 本文から作られ、`/aidd:issue-split` で LLM に読まれる。変更が設計書1ファイルだけで、
@@ -247,11 +273,13 @@ enum 検査) で拒否し、その run を blocked にする。未知の値を�
 
 ## 運用
 
-- `aidd-autopilot status` に `split_proposed` を、`needs_info` と同じく人の対応待ちとして、`split_trigger` とともに出す。
-- RunState を1つ足すので、旧版の controller はその記録を読めない。旧版へ戻す前に、`status` で `split_proposed` の記録を
-  確かめ、state ディレクトリから退避する。終端状態なので、退避しても進行中の処理は失われない。
-  手順 (ファイルの場所と退避のコマンド) は実装時に README に書く。
-- `aidd-autopilot init-repo` で `aidd:split-proposed` のラベルを作る。
+- `controller status` (`apps/controller/src/status-report.ts`) に `split_proposed` を、`needs_info` と同じく人の対応待ちとして出す。
+  件数の行に `split-proposed` を足し、要対応の表の理由に `split_trigger` を出す。
+- RunState を1つ足すので、旧版の controller はその記録を読めない。旧版へ戻す前に、`controller status --json` で
+  `split_proposed` の記録を確かめ、state ディレクトリから退避する。終端状態なので、退避しても進行中の処理は失われない。
+  手順 (ファイルの場所と退避のコマンド) は README に書く。
+- ラベルを作るコマンド (旧 `init-repo`) は今は無い。`aidd:split-proposed` は、他の状態ラベル (`aidd:running`・`aidd:done`) と
+  同じく adapter が付ける。README のラベルの表に足す。
 
 ## テスト
 
@@ -268,7 +296,9 @@ enum 検査) で拒否し、その run を blocked にする。未知の値を�
   - PR のタイトルと本文、コメントにモデルの文字列が入らない
   - PR 作成後・コメント後・ラベル置換前の各時点で止まった後の再実行で、PR とコメントを二重に作らない
 - adapter (fake transport): `aidd:split-proposed` の付いた Issue を `listQueued` が拾わない、`markSplitProposed` の冪等性
-- e2e: L で split_proposed になる fixture を追加する (spec の「M/L」fixture の不足も埋める)
+- runner: commit の無い `split_proposed` が `blocked` になる、ingest が bundle の無い `split_proposed` を拒否する、
+  staged runner が `split_proposed` の bundle を publish する
+- e2e: L で split_proposed になる fixture を追加する
 
 ## 未決事項
 
