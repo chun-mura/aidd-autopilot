@@ -274,6 +274,25 @@ describe("Controller", () => {
     expect(ports.artifacts.requests[1]?.limits.max_attempts).toBe(2);
   });
 
+  it("pins per-size budgets and lowers each by what earlier executions consumed on retry", async () => {
+    const limits = { max_usd: 6, max_wall_clock_seconds: 600, max_attempts: 2, max_usd_by_size: { S: 2, M: 4, L: 6 } };
+    const failure = retryableModelFailure("rate limited");
+    const ports = {
+      ...makePorts({ ...failure, artifacts: { ...failure.artifacts, total_cost: "2.5" } }),
+      repositoryConfig: (_repository: string): RepositoryConfigResolution => ({ ok: true, base_branch: "develop", limits, blob_sha: "blob-1" }),
+    };
+    const controller = new Controller(ports);
+    await controller.tick();
+    const waiting = ports.store.records.get("run-1")!;
+    delete waiting.next_attempt_at;
+
+    await controller.retry("run-1");
+
+    expect(ports.artifacts.requests[0]?.limits).toEqual(limits);
+    expect(waiting.task_limits).toEqual(limits);
+    expect(ports.artifacts.requests[1]?.limits).toMatchObject({ max_usd: 3.5, max_usd_by_size: { S: 0, M: 1.5, L: 3.5 } });
+  });
+
   it("publishes against main when the request has no base branch", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
 

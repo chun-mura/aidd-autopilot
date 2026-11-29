@@ -38,6 +38,7 @@ export interface RepositoryConfigLoader {
 }
 
 const LIMIT_KEYS = ["max_usd", "max_wall_clock_seconds", "max_attempts"] as const;
+const SIZES = ["S", "M", "L"] as const;
 
 /** The deps stage's host timeout. A repository's setup may shorten it, never lengthen it. */
 export const HOST_SETUP_TIMEOUT_SECONDS = 900;
@@ -110,6 +111,17 @@ function resolveUnbounded(input: {
     if (value === undefined) continue;
     if (value > hostLimits[key]) errors.push(`/limits/${key} ${value} exceeds the host limit ${hostLimits[key]}`);
     else limits[key] = value;
+  }
+  // Checked against the effective max_usd, so a size budget can never be larger than the task budget.
+  const bySize = declared.limits?.max_usd_by_size;
+  if (bySize !== undefined) {
+    for (const size of SIZES) {
+      const value = bySize[size];
+      if (value !== undefined && value > limits.max_usd) {
+        errors.push(`/limits/max_usd_by_size/${size} ${value} exceeds max_usd ${limits.max_usd}`);
+      }
+    }
+    limits.max_usd_by_size = { ...bySize };
   }
   const setup = resolveSetup(declared.setup, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };

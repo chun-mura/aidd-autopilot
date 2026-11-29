@@ -37,6 +37,31 @@ describe("resolveRepositoryConfig", () => {
       });
   });
 
+  it("pins per-size budgets that do not exceed the effective max_usd", () => {
+    expect(resolveRepositoryConfig({
+      hostLimits,
+      snapshot: present({ schema_version: 1, limits: { max_usd: 6, max_usd_by_size: { S: 2, M: 4, L: 6 } } }),
+    })).toMatchObject({ ok: true, limits: { max_usd: 6, max_usd_by_size: { S: 2, M: 4, L: 6 } } });
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { M: 10 } } }) }))
+      .toMatchObject({ ok: true, limits: { max_usd: 10, max_usd_by_size: { M: 10 } } });
+  });
+
+  it("rejects a per-size budget above the effective max_usd instead of clamping it", () => {
+    expect(resolveRepositoryConfig({
+      hostLimits,
+      snapshot: present({ schema_version: 1, limits: { max_usd: 3, max_usd_by_size: { S: 2, L: 6 } } }),
+    })).toEqual({ ok: false, errors: ["/limits/max_usd_by_size/L 6 exceeds max_usd 3"], blob_sha: "blob-1" });
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { M: 10.5 } } }) }))
+      .toMatchObject({ ok: false, errors: ["/limits/max_usd_by_size/M 10.5 exceeds max_usd 10"] });
+  });
+
+  it("rejects unknown sizes and negative per-size budgets", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { XL: 1 } } }) }))
+      .toMatchObject({ ok: false });
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd_by_size: { S: -1 } } }) }))
+      .toMatchObject({ ok: false });
+  });
+
   it("rejects invalid JSON, schema violations, and invalid files", () => {
     expect(resolveRepositoryConfig({ hostLimits, snapshot: { default_branch: "trunk", file: { kind: "present", blob_sha: "b", text: "{" } } }))
       .toMatchObject({ ok: false, blob_sha: "b", errors: [expect.stringContaining("not valid JSON")] });

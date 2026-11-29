@@ -52,7 +52,8 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
   const now = request.now ?? (() => new Date());
   const artifacts: Record<string, string> = {};
   const cost = { usd: 0 };
-  const execute = phaseExecutor(request, emitEvent, now, artifacts, cost);
+  const budget = { maxUsd: request.limits.max_usd };
+  const execute = phaseExecutor(request, emitEvent, now, artifacts, cost, budget);
 
   try {
     const criteria = await loadDesignLaneCriteria(DESIGN_CRITERIA_PATH);
@@ -62,6 +63,8 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
       artifacts.questions = JSON.stringify(triage.questions);
       return result(request.run_id, "needs_info", artifacts, now);
     }
+
+    applySizeBudget(request, triage.size, budget, artifacts);
 
     const decision = decideDesign(request.task.size, triage);
     artifacts.design_decision = JSON.stringify(decision);
@@ -187,14 +190,15 @@ function phaseExecutor(
   now: () => Date,
   artifacts: Record<string, string>,
   cost: { usd: number },
+  budget: { maxUsd: number },
 ): ExecutePhase {
   return async <T>(phase: string, maxTurns: number, validate: ArtifactValidator<T>, diagnose: ArtifactDiagnoser, criteria?: string): Promise<T> => {
-    const remainingBudget = request.limits.max_usd - cost.usd;
+    const remainingBudget = budget.maxUsd - cost.usd;
     if (remainingBudget <= 0) {
       artifacts.total_cost = String(cost.usd);
       await emitEvent(event(request.run_id, "budget_exceeded", now, phase, {
         total_cost_usd: cost.usd,
-        max_usd: request.limits.max_usd,
+        max_usd: budget.maxUsd,
       }));
       throw new BudgetExceededError();
     }
@@ -218,10 +222,10 @@ function phaseExecutor(
     }
     cost.usd += execution.costUsd;
     artifacts.total_cost = String(cost.usd);
-    if (cost.usd > request.limits.max_usd) {
+    if (cost.usd > budget.maxUsd) {
       await emitEvent(event(request.run_id, "budget_exceeded", now, phase, {
         total_cost_usd: cost.usd,
-        max_usd: request.limits.max_usd,
+        max_usd: budget.maxUsd,
       }));
       throw new BudgetExceededError();
     }
@@ -242,6 +246,24 @@ function phaseExecutor(
     await emitEvent(event(request.run_id, "phase_completed", now, phase));
     return parsed;
   };
+}
+
+/**
+ * Lowers the run's budget to the repository's budget for the task size, once triage has run. The size label
+ * wins over triage's size, as in decideDesign. Spend so far counts against it, so the remaining budget becomes
+ * min(task remaining, size budget - spent); the next phase stops as budget_exceeded when nothing is left.
+ */
+function applySizeBudget(
+  request: WorkflowRequest,
+  triageSize: "S" | "M" | "L",
+  budget: { maxUsd: number },
+  artifacts: Record<string, string>,
+): void {
+  const size = request.task.size ?? triageSize;
+  const sizeBudget = request.limits.max_usd_by_size?.[size];
+  if (sizeBudget === undefined) return;
+  budget.maxUsd = Math.min(budget.maxUsd, sizeBudget);
+  artifacts.budget_cap = JSON.stringify({ size, max_usd: sizeBudget });
 }
 
 async function runDesign(
