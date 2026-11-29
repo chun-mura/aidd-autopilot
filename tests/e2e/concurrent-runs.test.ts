@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
@@ -29,6 +29,9 @@ import { runLockPath, withRunLock } from "../../apps/controller/src/run-worker.j
 // issued while both are in flight ends both as blocked, through the workers that own them.
 
 const temporaryDirectories: string[] = [];
+// The controller data directory must not sit under a group/other-writable ancestor, and Linux /tmp is
+// sticky and world-writable, so the fixtures live under the git-ignored node_modules/.cache.
+const temporaryRoot = fileURLToPath(new URL("../../node_modules/.cache/aidd-e2e-tests/", import.meta.url));
 
 afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
@@ -142,7 +145,8 @@ class RequestArtifacts implements RunArtifacts {
 }
 
 async function fixture(queued: TaskRef[]) {
-  const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-e2e-concurrent-")));
+  await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
+  const directory = await realpath(await mkdtemp(join(temporaryRoot, "aidd-e2e-concurrent-")));
   temporaryDirectories.push(directory);
   const config = controllerConfig(directory);
   await mkdir(config.repositoryWorkspaces["owner/repo"]!, { recursive: true });
