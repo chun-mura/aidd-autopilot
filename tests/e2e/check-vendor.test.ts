@@ -43,6 +43,23 @@ describe("scripts/check-vendor.sh", () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it("passes without errors when the local git template creates info/ and a hook", () => {
+    // A stock git template has info/ (and hooks); a custom template may lack it. The hash must not depend
+    // on either, and no step may fail silently inside the `||` context the check runs in.
+    const template = mkdtempSync(join(scratch, "template-"));
+    mkdirSync(join(template, "info"));
+    writeFileSync(join(template, "info/exclude"), "*.md\n");
+    mkdirSync(join(template, "hooks"));
+    writeFileSync(join(template, "hooks/pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const result = spawnSync("bash", [checkScript], {
+      encoding: "utf8",
+      env: { ...process.env, GIT_TEMPLATE_DIR: template },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe("");
+  });
+
   it("fails when a vendored file is deleted", () => {
     rmSync(join(workspace, "image/vendor/aidd/README.md"));
 
