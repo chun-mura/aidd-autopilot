@@ -32,8 +32,10 @@ import {
   resourceRunId,
   type DockerOptions,
 } from "@aidd-autopilot/platform-docker";
-import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
+import { loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
+import { firstRefusedGate, localDispatchGates } from "./dispatch-gates.js";
+import { renderStatusReport } from "./status-report.js";
 import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
 import { pruneTerminalRuns } from "./prune.js";
 import { workspacePathFor } from "./run-paths.js";
@@ -336,6 +338,8 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return usage(stderr);
   const reason = command === "stop" ? parseReason(arguments_.slice(1)) : undefined;
   if (command === "stop" && reason === undefined) return usage(stderr);
+  const statusOptions = command === "status" ? parseStatus(arguments_.slice(1)) : undefined;
+  if (command === "status" && statusOptions === undefined) return usage(stderr);
   const prune = command === "prune" ? parsePrune(arguments_.slice(1)) : undefined;
   if (command === "prune" && prune === undefined) return usage(stderr);
   const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
@@ -346,9 +350,15 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
     if (command === "status") {
       const stop = await readEmergencyStop(config.dataDirectory);
-      if (stop !== undefined) stderr.write(`Emergency stop active since ${stop.stopped_at}: ${stop.reason}\n`);
       const scan = await readStatuses(system.stateDirectory);
-      stdout.write(`${JSON.stringify(scan.records)}\n`);
+      if (statusOptions!.json) {
+        if (stop !== undefined) stderr.write(`Emergency stop active since ${stop.stopped_at}: ${stop.reason}\n`);
+        stdout.write(`${JSON.stringify(scan.records)}\n`);
+      } else {
+        const now = dependencies.now ?? (() => new Date());
+        const gate = await firstRefusedGate(localDispatchGates({ config, now, verifyImages: dependencies.verifyImages ?? defaultVerifyImages }));
+        stdout.write(renderStatusReport({ records: scan.records, now: now(), emergencyStop: stop, gate }));
+      }
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "stop") {
       const outcome = await runEmergencyStop({
@@ -552,13 +562,7 @@ async function gatedTick(
   const beforeGates = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
   runFailures.push(...(await reconcileExistingRuns(system.controller, beforeGates.records)).map(describeRunFailure));
-  const stop = await readEmergencyStop(config.dataDirectory);
-  if (stop !== undefined) {
-    throw new Error(`Dispatch refused: an emergency stop is active since ${stop.stopped_at} (${stop.reason}). Run "controller resume" after cleanup.`);
-  }
-  assertProductionReleaseConfig(config, now());
-  await assertContainerRuntimeAvailable(config.containerRuntime);
-  await verifyImages(config);
+  for (const gate of localDispatchGates({ config, now, verifyImages })) await gate.check();
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   const repositoryConfigs = await system.repositoryConfigs.load();
   const beforeDispatch = await readStatuses(system.stateDirectory);
@@ -872,6 +876,12 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
 
 const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune"] as const;
 
+/** Parses the optional `--json` flag of `status`. Returns undefined for anything else. */
+function parseStatus(arguments_: string[]): { json: boolean } | undefined {
+  if (arguments_.length === 0) return { json: false };
+  return arguments_.length === 1 && arguments_[0] === "--json" ? { json: true } : undefined;
+}
+
 /** Parses `--older-than <days>` and an optional `--dry-run`. Returns undefined for anything else. */
 function parsePrune(arguments_: string[]): { olderThanDays: number; dryRun: boolean } | undefined {
   let olderThanDays: number | undefined;
@@ -895,7 +905,7 @@ function parseReason(arguments_: string[]): string | undefined {
 }
 
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|dry-run|status|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]>\n");
   return 2;
 }
 

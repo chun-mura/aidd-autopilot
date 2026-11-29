@@ -1,0 +1,164 @@
+import { describe, expect, it } from "vitest";
+import type { RunRecord } from "@aidd-autopilot/core";
+import { displayWidth, formatDuration, renderStatusReport, truncateDisplay } from "../src/status-report.js";
+
+const now = new Date("2026-11-30T12:00:00Z");
+
+function record(overrides: Partial<RunRecord> & Pick<RunRecord, "run_id" | "state">): RunRecord {
+  return {
+    state_changed_at: "2026-11-30T11:00:00.000Z",
+    attempt: 1,
+    workflow: { id: "aidd", version: "1.0.0" },
+    runner_image_digest: `sha256:${"a".repeat(64)}`,
+    adapter_versions: {},
+    ...overrides,
+  };
+}
+
+function withTask(repository: string, issueNumber: number): { request: NonNullable<RunRecord["request"]> } {
+  return { request: { task: { provider: "github", repository, issue_number: issueNumber } } as unknown as NonNullable<RunRecord["request"]> };
+}
+
+function render(records: RunRecord[], extra: Partial<Parameters<typeof renderStatusReport>[0]> = {}): string {
+  return renderStatusReport({ records, now, gate: undefined, ...extra });
+}
+
+describe("renderStatusReport header", () => {
+  it("says there is no emergency stop when no marker exists", () => {
+    expect(render([])).toContain("緊急停止: なし");
+  });
+
+  it("shows the stop time and reason when a marker is in force", () => {
+    const text = render([], { emergencyStop: { reason: "token leak", stopped_at: "2026-11-30T09:00:00Z" } });
+    expect(text).toContain("緊急停止: 有効");
+    expect(text).toContain("2026-11-30T09:00:00Z");
+    expect(text).toContain("token leak");
+  });
+
+  it("names the refusing gate and its message when dispatch is refused", () => {
+    const text = render([], { gate: { gate: "release_config", message: "Production dispatch requires egress allowlist mode" } });
+    expect(text).toContain("dispatch: 停止 (release_config)");
+    expect(text).toContain("Production dispatch requires egress allowlist mode");
+  });
+
+  it("reports the local gates as passed and says the remote gates are not checked", () => {
+    const text = render([]);
+    expect(text).toContain("dispatch: 通過");
+    expect(text).toContain("未確認");
+    expect(text).toContain("tick / dry-run");
+  });
+});
+
+describe("renderStatusReport counts", () => {
+  it("groups states into running, waiting, needs-info, blocked, failed and done", () => {
+    const text = render([
+      record({ run_id: "a", state: "starting", ...withTask("owner/repo", 1) }),
+      record({ run_id: "b", state: "running", ...withTask("owner/repo", 2) }),
+      record({ run_id: "c", state: "collecting", ...withTask("owner/repo", 3) }),
+      record({ run_id: "d", state: "queued", ...withTask("owner/repo", 4) }),
+      record({ run_id: "e", state: "retry_wait", ...withTask("owner/repo", 5) }),
+      record({ run_id: "f", state: "needs_info", ...withTask("owner/repo", 6) }),
+      record({ run_id: "g", state: "blocked", ...withTask("owner/repo", 7) }),
+      record({ run_id: "h", state: "failed", ...withTask("owner/repo", 8) }),
+      record({ run_id: "i", state: "succeeded", ...withTask("owner/repo", 9) }),
+    ]);
+    expect(text).toContain("実行中 3 / 待ち 2 / needs-info 1 / blocked 1 / failed 1 / done 1 (合計 9)");
+  });
+});
+
+describe("renderStatusReport rows", () => {
+  it("prints an empty-state line when no run needs attention", () => {
+    expect(render([record({ run_id: "old", state: "succeeded", ...withTask("owner/repo", 1) })])).toContain("対象の run はありません");
+  });
+
+  it("lists non-terminal runs with repository, issue, state, elapsed time, cost and run id", () => {
+    const text = render([
+      record({
+        run_id: "run-live",
+        state: "running",
+        started_at: "2026-11-30T11:30:00.000Z",
+        consumed_usd: 1.5,
+        ...withTask("owner/repo", 32),
+      }),
+    ]);
+    const row = text.split("\n").find((line) => line.includes("run-live"));
+    expect(row).toBeDefined();
+    expect(row).toContain("owner/repo#32");
+    expect(row).toContain("running");
+    expect(row).toContain("30m");
+    expect(row).toContain("$1.50");
+  });
+
+  it("omits succeeded runs and blocked runs older than the recent window", () => {
+    const text = render([
+      record({ run_id: "run-done", state: "succeeded", ...withTask("owner/repo", 1) }),
+      record({ run_id: "run-old-blocked", state: "blocked", state_changed_at: "2026-11-28T11:00:00.000Z", ...withTask("owner/repo", 2) }),
+    ]);
+    expect(text).not.toContain("run-done");
+    expect(text).not.toContain("run-old-blocked");
+  });
+
+  it("keeps a blocked run that changed within the recent window and shows its pending reason", () => {
+    const text = render([
+      record({
+        run_id: "run-blocked",
+        state: "blocked",
+        state_changed_at: "2026-11-30T11:00:00.000Z",
+        pending_notice: { kind: "blocked", message: "Emergency stop: token leak" },
+        ...withTask("owner/repo", 3),
+      }),
+    ]);
+    expect(text).toContain("run-blocked");
+    expect(text).toContain("Emergency stop: token leak");
+  });
+
+  it("falls back to the notification error when the block notice was rejected", () => {
+    const text = render([
+      record({ run_id: "run-rejected", state: "blocked", notification_error: "GitHub rejected the blocked notice", ...withTask("owner/repo", 4) }),
+    ]);
+    expect(text).toContain("GitHub rejected the blocked notice");
+  });
+
+  it("points to the Issue comment when a delivered block has no recorded reason", () => {
+    const text = render([record({ run_id: "run-delivered", state: "blocked", ...withTask("owner/repo", 5) })]);
+    expect(text).toContain("Issue のコメントを参照");
+  });
+
+  it("prints a dash for an unknown cost and task", () => {
+    const text = render([record({ run_id: "run-bare", state: "queued" })]);
+    const row = text.split("\n").find((line) => line.includes("run-bare"));
+    expect(row).toBeDefined();
+    expect(row!.startsWith("-")).toBe(true);
+    expect(row).not.toContain("$");
+  });
+
+  it("truncates a long reason by display width and keeps the row on one line", () => {
+    const longReason = "理由".repeat(60);
+    const text = render([record({ run_id: "run-long", state: "blocked", pending_notice: { kind: "blocked", message: longReason }, ...withTask("owner/repo", 6) })]);
+    const row = text.split("\n").find((line) => line.includes("run-long"));
+    expect(row).toContain("…");
+    expect(row).not.toContain(longReason);
+  });
+});
+
+describe("formatDuration", () => {
+  it("formats seconds, minutes, hours and days", () => {
+    expect(formatDuration(45_000)).toBe("45s");
+    expect(formatDuration(12 * 60_000)).toBe("12m");
+    expect(formatDuration((65 + 60) * 60_000)).toBe("2h05m");
+    expect(formatDuration((2 * 24 * 60 + 3 * 60) * 60_000)).toBe("2d03h");
+  });
+});
+
+describe("display helpers", () => {
+  it("counts full-width characters as two columns", () => {
+    expect(displayWidth("ab")).toBe(2);
+    expect(displayWidth("理由")).toBe(4);
+  });
+
+  it("truncates to a display width and marks the cut", () => {
+    expect(truncateDisplay("abcdef", 4)).toBe("abc…");
+    expect(truncateDisplay("abc", 4)).toBe("abc");
+    expect(displayWidth(truncateDisplay("理由理由理由", 5))).toBeLessThanOrEqual(5);
+  });
+});

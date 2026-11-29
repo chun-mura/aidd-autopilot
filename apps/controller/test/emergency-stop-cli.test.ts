@@ -296,11 +296,35 @@ describe("dispatch gate while stopped", () => {
     const f = await fixture([]);
     await writeEmergencyStop(f.directory, "token leak", new Date("2026-11-28T09:00:00Z"));
 
-    const result = await cli(["status"], f);
+    const result = await cli(["status", "--json"], f);
 
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual([]);
     expect(result.stderr).toContain("Emergency stop active");
+  });
+
+  it("status prints the human summary by default, with the stop and the refusing gate in the header", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    await writeEmergencyStop(f.directory, "token leak", new Date("2026-11-28T09:00:00Z"));
+
+    const result = await cli(["status"], f);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("緊急停止: 有効");
+    expect(result.stdout).toContain("token leak");
+    expect(result.stdout).toContain("dispatch: 停止 (emergency_stop)");
+    expect(result.stdout).toContain("live");
+    expect(() => JSON.parse(result.stdout)).toThrow();
+  });
+
+  it("refuses unknown status arguments with the usage line", async () => {
+    const f = await fixture([]);
+
+    const result = await cli(["status", "--table"], f);
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("status [--json]");
+    expect(result.stdout).toBe("");
   });
 });
 
