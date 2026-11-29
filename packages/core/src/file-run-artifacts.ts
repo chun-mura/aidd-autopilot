@@ -65,6 +65,29 @@ export async function verifyRunArtifactDirectory(
   runId: string,
   limits: RunArtifactLimits = DEFAULT_RUN_ARTIFACT_LIMITS,
 ): Promise<RunResult> {
+  return (await verifyDirectory(directory, runId, limits)).result;
+}
+
+/**
+ * Verifies the whole artifact directory and returns the bytes of one manifested artifact from that
+ * same read, so the caller never re-opens a file after its digest was checked. Undefined when the
+ * manifest does not list the name.
+ */
+export async function readVerifiedRunArtifact(
+  directory: string,
+  runId: string,
+  name: string,
+  limits: RunArtifactLimits = DEFAULT_RUN_ARTIFACT_LIMITS,
+): Promise<Buffer | undefined> {
+  return (await verifyDirectory(directory, runId, limits, name)).kept;
+}
+
+async function verifyDirectory(
+  directory: string,
+  runId: string,
+  limits: RunArtifactLimits,
+  keep?: string,
+): Promise<{ result: RunResult; kept?: Buffer }> {
   const resultBytes = await readBytes(join(directory, "result.json"), limits.maxResultBytes);
   const result = parseJsonBytes("result.json", resultBytes);
   const validated = validateRunResult(result);
@@ -80,12 +103,14 @@ export async function verifyRunArtifactDirectory(
   const names = Object.keys(manifest.artifacts);
   if (names.length > limits.maxArtifactCount) throw new Error("Manifest lists too many artifacts");
   let total = resultBytes.length + manifestBytes.length;
+  let kept: Buffer | undefined;
   for (const [name, expectedDigest] of Object.entries(manifest.artifacts)) {
     if (!isSafeArtifactName(name)) throw new Error("Manifest contains an unsafe artifact path");
     const bytes = await readBytes(join(directory, name), limits.maxArtifactBytes);
     total += bytes.length;
     if (total > limits.maxTotalBytes) throw new Error("Artifacts exceed the total size limit");
     if (createHash("sha256").update(bytes).digest("hex") !== expectedDigest) throw new Error(`Artifact digest does not match: ${name}`);
+    if (name === keep) kept = bytes;
   }
   const allowed = new Set(["request.json", "result.json", reference.file, ...names]);
   const entries = await readdir(directory, { withFileTypes: true });
@@ -93,7 +118,7 @@ export async function verifyRunArtifactDirectory(
   for (const entry of entries) {
     if (!entry.isFile() || !allowed.has(entry.name)) throw new Error(`Unmanifested artifact entry: ${entry.name}`);
   }
-  return validated.value;
+  return kept === undefined ? { result: validated.value } : { result: validated.value, kept };
 }
 
 /**

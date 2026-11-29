@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
-import type { ModelDataPolicy } from "@aidd-autopilot/core";
+import { DEFAULT_RUN_ARTIFACT_LIMITS, type ModelDataPolicy, type RunArtifactLimits } from "@aidd-autopilot/core";
 import { parseDockerSize } from "@aidd-autopilot/platform-docker";
 
 export interface EgressAllowlist {
@@ -340,4 +340,18 @@ function optionalPositiveInteger(value: unknown, fallback: number, name: string)
   if (value === undefined) return fallback;
   if (!Number.isInteger(value) || (value as number) < 1) throw new Error(`${name} must be a positive integer`);
   return value as number;
+}
+
+/**
+ * Host-side limits for reading a run's artifact directory. They match the staged runner's ingest limits:
+ * the bundle is the largest file and is bounded by its own cap. Ingest and `report` both use this, so a
+ * directory the controller accepted is never rejected by the report for being too large.
+ */
+export function controllerArtifactLimits(config: Pick<ControllerConfig, "maxArtifactBytes" | "maxBundleBytes" | "maxArtifactFiles">): RunArtifactLimits {
+  return {
+    ...DEFAULT_RUN_ARTIFACT_LIMITS,
+    maxArtifactBytes: config.maxBundleBytes,
+    maxArtifactCount: config.maxArtifactFiles,
+    maxTotalBytes: config.maxArtifactBytes + config.maxBundleBytes,
+  };
 }

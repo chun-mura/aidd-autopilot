@@ -32,12 +32,14 @@ import {
   resourceRunId,
   type DockerOptions,
 } from "@aidd-autopilot/platform-docker";
-import { loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
+import { controllerArtifactLimits, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 import { firstRefusedGate, localDispatchGates } from "./dispatch-gates.js";
 import { renderStatusReport } from "./status-report.js";
 import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
 import { pruneTerminalRuns } from "./prune.js";
+import { buildRunReport, parseReportArguments, renderRunReportMarkdown } from "./run-report.js";
+import { loadReportRuns } from "./run-report-source.js";
 import { workspacePathFor } from "./run-paths.js";
 import {
   activeEmergencyStopMessage,
@@ -243,13 +245,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     config.repositoryWorkspaces,
     join(config.dataDirectory, modeDirectory, "workspaces"),
   );
-  // Matches the staged runner's artifact limits: the bundle is the largest file and is bounded by its own cap.
-  const artifactLimits = {
-    maxArtifactBytes: config.maxBundleBytes,
-    maxArtifactCount: config.maxArtifactFiles,
-    maxTotalBytes: config.maxArtifactBytes + config.maxBundleBytes,
-  };
-  const artifacts = new FileRunArtifacts(artifactRoot, artifactLimits);
+  const artifacts = new FileRunArtifacts(artifactRoot, controllerArtifactLimits(config));
   // The staged runtime always enforces the stage allowlists. Open egress is not a mode it has.
   const staged = new StagedDockerRunner({
     emergencyStopRequested: async () => await activeEmergencyStopMessage(config.dataDirectory) !== undefined,
@@ -342,6 +338,8 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   if (command === "status" && statusOptions === undefined) return usage(stderr);
   const prune = command === "prune" ? parsePrune(arguments_.slice(1)) : undefined;
   if (command === "prune" && prune === undefined) return usage(stderr);
+  const report = command === "report" ? parseReportArguments(arguments_.slice(1), (dependencies.now ?? (() => new Date()))()) : undefined;
+  if (command === "report" && report === undefined) return usage(stderr);
   const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
@@ -405,6 +403,13 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         dryRun: prune!.dryRun,
       }));
       stdout.write(`${JSON.stringify(result)}\n`);
+    } else if (command === "report") {
+      // Read-only: unreadable records are reported, never quarantined, and no lock is taken.
+      const scan = await readStatuses(system.stateDirectory, { quarantine: false });
+      const runs = await loadReportRuns({ records: scan.records, artifactRoot: join(config.dataDirectory, "production", "artifacts"), limits: controllerArtifactLimits(config), since: report!.since, until: report!.until });
+      const built = buildRunReport({ runs, since: report!.since, until: report!.until });
+      stdout.write(report!.format === "json" ? `${JSON.stringify(built)}\n` : renderRunReportMarkdown(built));
+      for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "verify-images") {
       const checks = await checkImagePins(config.containerRuntime, pinnedImages(config), config.containerRuntimeArgv0);
       stdout.write(`${JSON.stringify(checks)}\n`);
@@ -874,7 +879,7 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
   }
 }
 
-const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune"] as const;
+const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune", "report"] as const;
 
 /** Parses the optional `--json` flag of `status`. Returns undefined for anything else. */
 function parseStatus(arguments_: string[]): { json: boolean } | undefined {
@@ -905,7 +910,7 @@ function parseReason(arguments_: string[]): string | undefined {
 }
 
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]|report --since <date|Nd|Nh> [--until <date>] [--format markdown|json]>\n");
   return 2;
 }
 
