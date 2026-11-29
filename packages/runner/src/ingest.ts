@@ -44,6 +44,8 @@ export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
   ".vscode/**",
   ".devcontainer/**",
   ".husky/**",
+  // The repository's own settings: only its owners change them, never an agent-authored pull request.
+  ".aidd/autopilot.json",
 ];
 
 export const DEFAULT_INGEST_LIMITS: IngestLimits = {

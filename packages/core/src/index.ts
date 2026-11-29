@@ -3,7 +3,7 @@ export { transition, type TransitionEvent } from "./state.js";
 export { FileRunStore, type FileRunStoreDependencies } from "./file-run-store.js";
 export { FileRunArtifacts, verifyRunArtifactDirectory } from "./file-run-artifacts.js";
 export { PermanentRunnerError, isPermanentFailure } from "./failure.js";
-export { Controller, type ControllerDependencies } from "./controller.js";
+export { Controller, LEGACY_PULL_REQUEST_BASE, type ControllerDependencies } from "./controller.js";
 export type {
   PullRequestPolicySource,
   IssueContext,
@@ -14,3 +14,15 @@ export type {
   RunnerLauncher,
   TaskRef,
 } from "./ports.js";
+export {
+  isValidBranchName,
+  REPOSITORY_CONFIG_PATH,
+  RepositoryConfigTable,
+  resolveRepositoryConfig,
+  type RepositoryConfigFile,
+  type RepositoryConfigLoader,
+  type RepositoryConfigResolution,
+  type RepositoryConfigSnapshot,
+  type RepositoryConfigSource,
+  type ResolvedRepositoryConfig,
+} from "./repository-config.js";

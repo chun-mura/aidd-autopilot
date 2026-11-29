@@ -1,0 +1,109 @@
+import { describe, expect, it } from "vitest";
+import {
+  isValidBranchName,
+  RepositoryConfigTable,
+  resolveRepositoryConfig,
+  type RepositoryConfigSnapshot,
+} from "../src/index.js";
+
+const hostLimits = { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 2 };
+const present = (value: unknown, blob = "blob-1"): RepositoryConfigSnapshot => ({
+  default_branch: "trunk",
+  file: { kind: "present", blob_sha: blob, text: JSON.stringify(value) },
+});
+
+describe("resolveRepositoryConfig", () => {
+  it("uses the default branch and host limits when the file is absent", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: { default_branch: "trunk", file: { kind: "absent" } } }))
+      .toEqual({ ok: true, base_branch: "trunk", limits: hostLimits, blob_sha: null });
+  });
+
+  it("applies a declared base branch and limits equal to the host limits", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "develop", limits: { ...hostLimits } }) }))
+      .toEqual({ ok: true, base_branch: "develop", limits: hostLimits, blob_sha: "blob-1" });
+  });
+
+  it("keeps host values for limits the file omits", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd: 3 } }) }))
+      .toMatchObject({ ok: true, base_branch: "trunk", limits: { max_usd: 3, max_wall_clock_seconds: 7200, max_attempts: 2 } });
+  });
+
+  it("rejects a limit just above the host limit and names the key", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, limits: { max_usd: 10.01, max_attempts: 3 } }) }))
+      .toEqual({
+        ok: false,
+        errors: ["/limits/max_usd 10.01 exceeds the host limit 10", "/limits/max_attempts 3 exceeds the host limit 2"],
+        blob_sha: "blob-1",
+      });
+  });
+
+  it("rejects invalid JSON, schema violations, and invalid files", () => {
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: { default_branch: "trunk", file: { kind: "present", blob_sha: "b", text: "{" } } }))
+      .toMatchObject({ ok: false, blob_sha: "b", errors: [expect.stringContaining("not valid JSON")] });
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, extra: true }) }))
+      .toMatchObject({ ok: false, errors: ["/ must NOT have additional properties (extra)"] });
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: { default_branch: "trunk", file: { kind: "invalid", blob_sha: null, reason: "too large" } } }))
+      .toEqual({ ok: false, errors: ["too large"], blob_sha: null });
+  });
+
+  it("caps the number of errors and reports how many were dropped", () => {
+    const extras = Object.fromEntries(Array.from({ length: 5000 }, (_, index) => [`extra_${index}`, true]));
+    const resolution = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, ...extras }) });
+
+    expect(resolution.ok).toBe(false);
+    if (resolution.ok) return;
+    expect(resolution.errors).toHaveLength(11);
+    expect(resolution.errors[10]).toBe("… and 4990 more errors");
+    expect(resolution.errors.join("\n").length).toBeLessThan(3000);
+  });
+
+  it("truncates repository-supplied error text to 200 characters", () => {
+    const longKey = "k".repeat(1000);
+    const unknownKey = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, [longKey]: true }) });
+    const longBranch = resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "b".repeat(1000) }) });
+
+    for (const resolution of [unknownKey, longBranch]) {
+      expect(resolution.ok).toBe(false);
+      if (resolution.ok) continue;
+      expect(resolution.errors.length).toBeGreaterThan(0);
+      for (const error of resolution.errors) {
+        expect(error.length).toBeLessThanOrEqual(200);
+        expect(error.endsWith("…")).toBe(true);
+      }
+    }
+    expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: "x..y" }) }))
+      .toMatchObject({ errors: ['/base_branch is not a valid branch name: "x..y"'] });
+  });
+
+  it.each(["..", "a..b", "-x", "a b", "x.lock", "a/.hidden", "a//b", "a/", "x~1", "x^", "a:b", "@", "a@{b"])(
+    "rejects the branch name %j",
+    (name) => {
+      expect(isValidBranchName(name)).toBe(false);
+      expect(resolveRepositoryConfig({ hostLimits, snapshot: present({ schema_version: 1, base_branch: name }) }))
+        .toMatchObject({ ok: false, errors: [`/base_branch is not a valid branch name: ${JSON.stringify(name)}`] });
+    },
+  );
+
+  it.each(["main", "develop", "release/2026-11", "feature/a.b_c-d"])("accepts the branch name %j", (name) => {
+    expect(isValidBranchName(name)).toBe(true);
+  });
+});
+
+describe("RepositoryConfigTable", () => {
+  it("loads every repository once and serves the loaded resolution", async () => {
+    const reads: string[] = [];
+    const table = new RepositoryConfigTable({
+      read: async (repository) => {
+        reads.push(repository);
+        return { default_branch: "main", file: { kind: "absent" } };
+      },
+    }, ["o/a", "o/b"], hostLimits);
+
+    expect(() => table.get("o/a")).toThrow("Repository configuration was not loaded for o/a");
+    const loaded = await table.load();
+
+    expect(reads).toEqual(["o/a", "o/b"]);
+    expect(loaded.get("o/b")).toEqual({ ok: true, base_branch: "main", limits: hostLimits, blob_sha: null });
+    expect(table.get("o/a")).toEqual(loaded.get("o/a"));
+  });
+});

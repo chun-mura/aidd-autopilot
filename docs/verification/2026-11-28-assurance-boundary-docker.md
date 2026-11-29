@@ -172,3 +172,10 @@ OOM・pids・deny の応答時間は各 1 回の測定であり、ばらつき�
 - 修正: 衝突サイズの Issue は tick で blocked (一覧は読み取りのみ)、output_size の関係は dispatch gate で検証、pre-agent 失敗の原因を保持、bundle 作成で commondir・shallow・grafts・objects の symlink を拒否。
 - `scripts/build-image.sh` で runner image を再ビルドした: runner `sha256:ce88d42430dacac76ff991e44204ea2775561e0d42715d2b90013e1e30a7b63f` / proxy `sha256:d783756d3d92dd6ed583fe60bdf1700613479c61e96362f820d70a192b2e8140`。
 - `npm run test:docker`: exit 0。8 files passed。Tests 51 passed / 1 todo (52)。実行後、run label の付いた container・volume・network は 0 件。
+
+## 追補: リポジトリ設定 (#16) の再実行 (2026-11-29)
+
+- 変更: `.aidd/autopilot.json` によるリポジトリごとの base branch と予算 (PR #36)。ingest の自動実行パスに `.aidd/autopilot.json` を追加し、run request に任意の `workspace.base_branch` を追加した。
+- `scripts/build-image.sh` で runner image を再ビルドした (commit `2942e9c`): runner `sha256:0bc8e57e9b3f5eb16f13e070b8b3771655b813bbd889bf62e2e5ad6243d9c53b` / proxy `sha256:d783756d3d92dd6ed583fe60bdf1700613479c61e96362f820d70a192b2e8140` (proxy は前回と同じ)。
+- `npm run test:docker`: exit 0。15 files passed。Tests 88 passed / 1 skipped / 1 todo (90)。skip は実モデルを使う試験 (`boundary-injection.test.ts` の [未確認] の項目)、todo は HTTP リダイレクトの試験 (`network.test.ts`) で、どちらも前回から変わらない。実行後、`dev.aidd-autopilot.run-id` の label が付いた container・volume・network は 0 件。
+- 未確認: docker 試験の controller は `repositoryConfig` を持たず、`workspace.base_branch` の無い request を送る。新しい runner image が `base_branch` を含む request を受け付けることは、実 Docker では確かめていない (単体試験と契約の試験では確認済み)。実リポジトリでの `controller dry-run` も未実施。

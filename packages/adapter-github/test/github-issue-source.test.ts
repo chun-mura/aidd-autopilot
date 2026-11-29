@@ -15,12 +15,26 @@ const task: TaskRef = {
 
 const pullRequestInput: PullRequestInput = {
   branch: "aidd/issue-42",
+  base: "main",
   title: "Resolve widget issue",
   body: "Implements the requested widget behavior.",
   idempotency_key: "run-42",
 };
 
 describe("GitHubIssueSource", () => {
+  it("opens the pull request against the requested base branch", async () => {
+    const http = new FakeGitHubTransport();
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport: http });
+
+    await adapter.publishPullRequest(task, { ...pullRequestInput, base: "develop" });
+
+    expect(http.requests).toContainEqual(expect.objectContaining({
+      method: "POST",
+      path: "/repos/{owner}/{repo}/pulls",
+      parameters: expect.objectContaining({ base: "develop", head: "aidd/issue-42" }),
+    }));
+  });
+
   it("lists queued GitHub Issues without treating pull requests as Issues", async () => {
     const http = new FakeGitHubTransport();
     http.issues = [

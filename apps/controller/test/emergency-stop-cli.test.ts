@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ControllerConfig } from "../src/config.js";
+import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { clearEmergencyStop, readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
 import { runCli, withTickLock } from "../src/main.js";
 
@@ -83,6 +84,7 @@ async function fixture(runs: Array<{ run_id: string; state: string; runner_clean
   };
   const compose = () => ({
     controller: controller as never,
+    repositoryConfigs: fixedRepositoryConfigs(config.repositories),
     pullRequestPolicy: { assertPullRequestRequired: async () => { calls.push("protect"); } },
     stateDirectory,
   });

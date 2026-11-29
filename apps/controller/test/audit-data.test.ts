@@ -5,6 +5,7 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { FileRunArtifacts, FileRunStore, type RunRecord } from "../../../packages/core/src/index.js";
 import type { ControllerConfig } from "../src/config.js";
+import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { clearEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
 import { ensureControllerDataDirectory, runCli, withTickLock } from "../src/main.js";
 
@@ -130,7 +131,7 @@ describe("controller data directory audit", () => {
     const settings = config(directory);
     const stdout = captured();
     const stderr = captured();
-    const compose = () => ({ controller: { stopRun: async () => undefined, tick: async () => undefined, reconcile: async () => undefined, retry: async () => undefined } as never, pullRequestPolicy: { assertPullRequestRequired: async () => undefined }, stateDirectory: join(directory, "production", "runs") });
+    const compose = () => ({ controller: { stopRun: async () => undefined, tick: async () => undefined, reconcile: async () => undefined, retry: async () => undefined } as never, repositoryConfigs: fixedRepositoryConfigs(["owner/repo"]), pullRequestPolicy: { assertPullRequestRequired: async () => undefined }, stateDirectory: join(directory, "production", "runs") });
     const cli = (arguments_: string[]) => runCli(arguments_, { load: async () => settings, compose, stdout: stdout.stream, stderr: stderr.stream, now: () => new Date("2026-11-28T00:00:00Z"), countLabeledResources: async () => 0 });
 
     expect(await cli(["stop", "--reason", "audit drill"])).toBe(0);

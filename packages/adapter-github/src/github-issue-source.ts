@@ -10,10 +10,12 @@ import {
   type GitHubRequest,
   type GitHubTransport,
 } from "./github-client.js";
+import { isRecord, parseRepository } from "./repository.js";
+
+export { GitHubRepositoryConfigSource, REPOSITORY_CONFIG_MAX_BYTES } from "./github-repository-config-source.js";
 
 const AGENT_MARKER = "<!-- aidd-autopilot -->";
 const QUESTION_MARKER = "<!-- aidd-autopilot:question -->";
-export const GITHUB_PULL_REQUEST_BASE_BRANCH = "main";
 
 interface GitHubIssue {
   number: number;
@@ -262,7 +264,7 @@ export class GitHubIssueSource implements IssueSource {
         owner,
         repo,
         head: input.branch,
-        base: GITHUB_PULL_REQUEST_BASE_BRANCH,
+        base: input.base,
         title: input.title,
         body: `${input.body}\n\n${marker}`,
       },
@@ -333,20 +335,6 @@ export class GitHubIssueSource implements IssueSource {
     }
     return parseRepository(task.repository);
   }
-}
-
-function parseRepository(repository: string): { owner: string; repo: string } {
-  const components = repository.split("/");
-  const owner = components[0];
-  const repo = components[1];
-  if (components.length !== 2 || owner === undefined || owner.length === 0 || repo === undefined || repo.length === 0) {
-    throw new Error(`Invalid GitHub repository: ${repository}`);
-  }
-  return { owner, repo };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isPullRequestRule(value: unknown): value is Record<string, unknown> & { type: "pull_request" } {
