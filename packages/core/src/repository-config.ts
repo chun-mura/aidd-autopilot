@@ -1,4 +1,4 @@
-import { validateRepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
+import { validateRepositoryConfig, type RepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
 
 export const REPOSITORY_CONFIG_PATH = ".aidd/autopilot.json";
 
@@ -18,11 +18,15 @@ export interface RepositoryConfigSource {
   read(repository: string): Promise<RepositoryConfigSnapshot>;
 }
 
+/** The resolved deps-stage setup pinned into the run request. Present only when the repository declares `setup`. */
+export type RepositorySetup = NonNullable<RunRequest["setup"]>;
+
 export type ResolvedRepositoryConfig = {
   ok: true;
   base_branch: string;
   limits: RunRequest["limits"];
   blob_sha: string | null;
+  setup?: RepositorySetup;
 };
 
 export type RepositoryConfigResolution =
@@ -34,6 +38,9 @@ export interface RepositoryConfigLoader {
 }
 
 const LIMIT_KEYS = ["max_usd", "max_wall_clock_seconds", "max_attempts"] as const;
+
+/** The deps stage's host timeout. A repository's setup may shorten it, never lengthen it. */
+export const HOST_SETUP_TIMEOUT_SECONDS = 900;
 
 /** The subset of `git check-ref-format --branch` rules that can be checked without git. */
 export function isValidBranchName(name: string): boolean {
@@ -104,8 +111,23 @@ function resolveUnbounded(input: {
     if (value > hostLimits[key]) errors.push(`/limits/${key} ${value} exceeds the host limit ${hostLimits[key]}`);
     else limits[key] = value;
   }
+  const setup = resolveSetup(declared.setup, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
-  return { ok: true, base_branch: declared.base_branch ?? snapshot.default_branch, limits, blob_sha: file.blob_sha };
+  const base = { ok: true as const, base_branch: declared.base_branch ?? snapshot.default_branch, limits, blob_sha: file.blob_sha };
+  return setup === undefined ? base : { ...base, setup };
+}
+
+function resolveSetup(declared: RepositoryConfig["setup"], errors: string[]): RepositorySetup | undefined {
+  if (declared === undefined) return undefined;
+  const timeout = declared.timeout_seconds ?? HOST_SETUP_TIMEOUT_SECONDS;
+  if (timeout > HOST_SETUP_TIMEOUT_SECONDS) {
+    errors.push(`/setup/timeout_seconds ${timeout} exceeds the host limit ${HOST_SETUP_TIMEOUT_SECONDS}`);
+  }
+  return {
+    commands: declared.commands ?? [],
+    allow_install_scripts: declared.allow_install_scripts ?? false,
+    timeout_seconds: timeout,
+  };
 }
 
 /**

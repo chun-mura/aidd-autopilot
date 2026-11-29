@@ -142,11 +142,11 @@ describe("repository config contract", () => {
   });
 
   it("rejects unknown keys and names them", () => {
-    const result = validateRepositoryConfig({ schema_version: 1, setup: [], limits: { max_tokens: 1 } });
+    const result = validateRepositoryConfig({ schema_version: 1, verify: [], limits: { max_tokens: 1 } });
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.errors).toEqual(expect.arrayContaining([
-      "/ must NOT have additional properties (setup)",
+      "/ must NOT have additional properties (verify)",
       "/limits must NOT have additional properties (max_tokens)",
     ]));
   });
@@ -175,5 +175,46 @@ describe("run request base branch", () => {
   it("accepts an optional non-empty base branch", () => {
     expect(validateRunRequest({ ...request, workspace: { ...request.workspace, base_branch: "develop" } })).toMatchObject({ ok: true });
     expect(validateRunRequest({ ...request, workspace: { ...request.workspace, base_branch: "" } }).ok).toBe(false);
+  });
+});
+
+describe("deps setup contract", () => {
+  const setup = { commands: ["pip install -r requirements.txt"], allow_install_scripts: false, timeout_seconds: 600 };
+  const request = {
+    schema_version: 1,
+    run_id: "run-1",
+    task: { provider: "github", repository: "o/r", issue_number: 7 },
+    issue_context: { title: "x", body: "", comments: [] },
+    workflow: { id: "aidd", version: "1" },
+    limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 1 },
+    workspace: { branch: "aidd/issue-7", artifact_dir: "/artifacts" },
+  };
+
+  it("accepts a resolved setup in the request and leaves it out when absent", () => {
+    expect(validateRunRequest({ ...request, setup })).toMatchObject({ ok: true });
+    expect(validateRunRequest(request)).toMatchObject({ ok: true });
+  });
+
+  it("requires every resolved field in the request", () => {
+    expect(validateRunRequest({ ...request, setup: { commands: [] } }).ok).toBe(false);
+  });
+
+  it("refuses commands with control characters, empty commands, and too many commands", () => {
+    expect(validateRunRequest({ ...request, setup: { ...setup, commands: ["a\nb"] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, setup: { ...setup, commands: ["a\u0000"] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, setup: { ...setup, commands: [""] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, setup: { ...setup, commands: Array(21).fill("true") } }).ok).toBe(false);
+  });
+
+  it("refuses an unknown key and a zero timeout in the request", () => {
+    expect(validateRunRequest({ ...request, setup: { ...setup, network: "open" } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, setup: { ...setup, timeout_seconds: 0 } }).ok).toBe(false);
+  });
+
+  it("accepts a repository setup section with every field optional", () => {
+    expect(validateRepositoryConfig({ schema_version: 1, setup: {} })).toMatchObject({ ok: true });
+    expect(validateRepositoryConfig({ schema_version: 1, setup: { commands: ["make deps"], allow_install_scripts: true } }))
+      .toMatchObject({ ok: true });
+    expect(validateRepositoryConfig({ schema_version: 1, setup: { commands: ["x"], unknown: true } }).ok).toBe(false);
   });
 });

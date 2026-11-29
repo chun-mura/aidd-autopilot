@@ -85,10 +85,43 @@ const SEED_SCRIPT = [
   "git remote add origin \"$3\"",
 ].join("\n");
 
-const DEPS_SCRIPT = [
+/**
+ * The deps stage's default command. Without a declared setup it is the npm default that predates setup,
+ * and the flag stays spelled out so that run is unchanged. With a setup that declares no commands, the
+ * same default runs and install scripts follow `allow_install_scripts`.
+ */
+function npmDefaultScript(ignoreScripts: boolean): string {
+  return [
+    "set -eu",
+    `cd ${CONTAINER_REPO}`,
+    `if [ -f package-lock.json ]; then exec npm ci ${ignoreScripts ? "--ignore-scripts " : ""}--no-audit --no-fund; fi`,
+  ].join("\n");
+}
+
+/**
+ * Caches and the venv live on the workspace volume but outside the repository's tree or excluded from
+ * it, so no commit can carry them. The deps stage fills them, and the agent stage (no package network)
+ * reads them. Only a repository that declares a setup gets them; without one nothing changes.
+ */
+const CONTAINER_CACHE = "/workspace/cache";
+const SETUP_VENV_EXCLUDE = "/.venv/";
+const SETUP_PATH = `${CONTAINER_PATH}:/workspace/repo/.venv/bin`;
+const SHARED_SETUP_ENVIRONMENT: Record<string, string> = {
+  GOPATH: `${CONTAINER_CACHE}/go`,
+  GOMODCACHE: `${CONTAINER_CACHE}/go/pkg/mod`,
+  GOCACHE: `${CONTAINER_CACHE}/go-build`,
+  GOTMPDIR: `${CONTAINER_CACHE}/go-tmp`,
+  PIP_CACHE_DIR: `${CONTAINER_CACHE}/pip`,
+  PATH: SETUP_PATH,
+};
+
+/** Runs each declared command in its own shell, in the repository. The first failure stops the stage. */
+const SETUP_COMMANDS_SCRIPT = [
   "set -eu",
   `cd ${CONTAINER_REPO}`,
-  "if [ -f package-lock.json ]; then exec npm ci --ignore-scripts --no-audit --no-fund; fi",
+  `mkdir -p .git/info && printf '%s\\n' '${SETUP_VENV_EXCLUDE}' >> .git/info/exclude`,
+  `mkdir -p ${CONTAINER_CACHE}/go-tmp ${CONTAINER_CACHE}/pip`,
+  'for cmd in "$@"; do sh -c "$cmd"; done',
 ].join("\n");
 
 const DEFAULT_STAGE_TIMEOUT_MS = { seed: 300_000, deps: 900_000, publish: 300_000 } as const;
@@ -187,6 +220,8 @@ interface RunContext {
   startedAt: string;
   /** Set only when the agent container is about to start, so the model may have been called. */
   agentStarted: boolean;
+  /** The repository's declared deps setup, already within the host limits. Absent when none is declared. */
+  setup: RunRequest["setup"];
 }
 
 interface StageSpec {
@@ -286,6 +321,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       stages: {},
       startedAt: this.now().toISOString(),
       agentStarted: false,
+      setup: request.setup,
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -435,17 +471,34 @@ export class StagedDockerRunner implements RunnerLauncher {
   }
 
   private depsSpec(context: RunContext, proxyUrl: string): StageSpec {
+    const setup = context.setup;
+    const commands = setup?.commands ?? [];
+    // Install scripts stay off unless the repository opts in. The variable covers every npm call a
+    // declared command makes, not only the default `npm ci`.
+    const npmEnvironment = setup !== undefined && !setup.allow_install_scripts ? { npm_config_ignore_scripts: "true" } : {};
+    const scriptArguments = commands.length > 0
+      ? ["-c", SETUP_COMMANDS_SCRIPT, "sh", ...commands]
+      : ["-c", npmDefaultScript(setup === undefined || !setup.allow_install_scripts)];
+    // The request's timeout is within the host limit already; the host value stays a ceiling here too.
+    const hostTimeoutMs = this.options.stageTimeoutsMs?.deps ?? DEFAULT_STAGE_TIMEOUT_MS.deps;
+    const timeoutMs = setup === undefined ? hostTimeoutMs : Math.min(hostTimeoutMs, setup.timeout_seconds * 1000);
     return {
       stage: "deps",
       network: context.names.network,
       user: `${WORKFLOW_UID}:${WORKFLOW_UID}`,
       entrypoint: "/bin/sh",
-      arguments: ["-c", DEPS_SCRIPT],
-      environment: { ...proxyEnvironment(proxyUrl), PATH: CONTAINER_PATH, HOME: CONTAINER_WORKFLOW_HOME },
+      arguments: scriptArguments,
+      environment: {
+        ...proxyEnvironment(proxyUrl),
+        ...npmEnvironment,
+        PATH: CONTAINER_PATH,
+        HOME: CONTAINER_WORKFLOW_HOME,
+        ...(setup === undefined ? {} : SHARED_SETUP_ENVIRONMENT),
+      },
       mounts: [],
       volumesFrom: [context.names.workspaceHolder],
       tmpfs: [tmpMount(this.options.limits.tmpSize), workflowHomeMount(this.options.limits.tmpSize)],
-      timeoutMs: this.options.stageTimeoutsMs?.deps ?? DEFAULT_STAGE_TIMEOUT_MS.deps,
+      timeoutMs,
     };
   }
 
@@ -463,6 +516,9 @@ export class StagedDockerRunner implements RunnerLauncher {
         ...proxyEnvironment(proxyUrl),
         PATH: CONTAINER_PATH,
         HOME: CONTAINER_WORKFLOW_HOME,
+        // Modules and wheels were fetched by the deps stage. The agent stage has no package network,
+        // so Go fails fast on a missing module instead of trying the proxy.
+        ...(context.setup === undefined ? {} : { ...SHARED_SETUP_ENVIRONMENT, GOPROXY: "off" }),
         CLAUDE_CONFIG_DIR: CONTAINER_CLAUDE_CONFIG,
         AIDD_RUNNER_CONFIG_SEED: CONTAINER_CLAUDE_SEED,
         AIDD_RUNNER_ARTIFACT_DIR: CONTAINER_OUTPUT,

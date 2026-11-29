@@ -2,6 +2,10 @@ import type { FromSchema } from "json-schema-to-ts";
 
 const nonEmptyString = { type: "string", minLength: 1 } as const;
 
+/** One deps-stage command. Control characters are refused: each command is passed as one argv entry. */
+const setupCommand = { type: "string", minLength: 1, maxLength: 1000, pattern: "^[^\\u0000-\\u001f\\u007f]+$" } as const;
+const MAX_SETUP_COMMANDS = 20;
+
 export const runRequestSchema = {
   $id: "https://aidd.dev/autopilot/run-request-1.json",
   type: "object",
@@ -55,6 +59,16 @@ export const runRequestSchema = {
         working_dir: nonEmptyString, branch: nonEmptyString, artifact_dir: nonEmptyString,
         /** Branch the workspace starts from and the pull request targets. Absent on requests written before base_branch existed. */
         base_branch: nonEmptyString,
+      },
+    },
+    /** Resolved deps-stage setup. Absent when the repository declares none, which keeps the npm default. */
+    setup: {
+      type: "object", additionalProperties: false,
+      required: ["commands", "allow_install_scripts", "timeout_seconds"],
+      properties: {
+        commands: { type: "array", maxItems: MAX_SETUP_COMMANDS, items: setupCommand },
+        allow_install_scripts: { type: "boolean" },
+        timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
   },
@@ -158,6 +172,14 @@ export const repositoryConfigSchema = {
         max_usd: { type: "number", minimum: 0 },
         max_wall_clock_seconds: { type: "integer", minimum: 1 },
         max_attempts: { type: "integer", minimum: 1 },
+      },
+    },
+    setup: {
+      type: "object", additionalProperties: false,
+      properties: {
+        commands: { type: "array", maxItems: MAX_SETUP_COMMANDS, items: setupCommand },
+        allow_install_scripts: { type: "boolean" },
+        timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
   },

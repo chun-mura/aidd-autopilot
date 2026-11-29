@@ -288,12 +288,34 @@ config.json の値で動く。
 | limits.max_usd | | タスクの予算 (USD)。config.json の `max_usd_per_task` 以下 |
 | limits.max_wall_clock_seconds | | タスクの実行時間上限。config.json の `max_wall_clock_seconds` 以下 |
 | limits.max_attempts | | runner の総試行回数。config.json の `max_attempts` 以下 |
+| setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
+| setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
+| setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 
-- 未知のキー、config.json の値を超える limits、不正な branch 名、64 KiB を超えるファイル、通常のファイル以外は
-  不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。default branch で直してから `aidd:run` を付け直す
-- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。retry は読み直さない
+- `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
+  runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
+- 依存は deps stage で取得し、agent stage (パッケージの network なし) はそれを使う。`setup` を書いたリポジトリにだけ、次の環境変数が両 stage に入る
+  (workspace volume 上、リポジトリの外。`/workspace/cache` は `workspace_size` を消費する)
+  - `GOPATH=/workspace/cache/go`、`GOMODCACHE=/workspace/cache/go/pkg/mod`、`GOCACHE=/workspace/cache/go-build`、`GOTMPDIR=/workspace/cache/go-tmp`
+  - `PIP_CACHE_DIR=/workspace/cache/pip`
+  - `PATH` の末尾に `/workspace/repo/.venv/bin`。Python の venv は **リポジトリ直下の `.venv`** に作る (`python3 -m venv .venv`)
+  - agent stage だけ `GOPROXY=off`。足りない module は proxy に出ず、すぐ失敗する
+- `.venv/` は deps stage が `.git/info/exclude` に書くため、agent の commit に入らない。ほかの生成物は commit されうる
+- workflow は、レビューのあとに作業ツリーが clean でないと `workspace_not_ready` で止める。未追跡の生成物 (例: `go build ./...` がリポジトリ直下に残すバイナリ) は、
+  setup の側か検証コマンドの側で避ける (`go vet ./...` や `go test ./...` は残さない)
+- 注意: Go の test バイナリは `GOTMPDIR` (workspace 上) で実行される。`/tmp` は noexec のため。workspace volume の exec 可否は実 Docker で未確認
+- `setup.commands` は任意のコードを動かす。default branch の版だけを読み、PR からは変えられないが、
+  書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
+  pip の sdist の build は止まらない
+- `setup` を書かないリポジトリは、今と同じく lockfile があれば `npm ci --ignore-scripts` を実行する
+- 未知のキー、config.json の値を超える limits、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
+  64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
+  default branch で直してから `aidd:run` を付け直す
+- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` は run request
+  (RunRecord の `request`) に残る。retry は読み直さない
 - この機能から run request に `workspace.base_branch` が加わった。runner も request を検証するため、
   **controller を更新するときは `scripts/build-image.sh` で runner image を作り直し、config.json の digest も更新する**
+  `setup` を足したあとも同じ。
 
 ## 実行の境界 (staged runner)
 
@@ -304,7 +326,7 @@ run の label が付いたものを全部削除し、残数が 0 であること
 | stage | network | 資格情報 | 役割 |
 |---|---|---|---|
 | seed | なし | なし | 準備済みの base bundle (read-only) を workspace に展開する |
-| deps | 依存レジストリだけ (proxy 経由) | なし | lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
+| deps | 依存レジストリだけ (proxy 経由) | なし | `.aidd/autopilot.json` の `setup.commands` があればそれを順に実行する。無ければ lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
 | agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
 | ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
 | publish | GitHub だけ (proxy 経由) | runner token (stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
