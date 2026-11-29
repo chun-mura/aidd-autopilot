@@ -81,6 +81,54 @@ describe("artifact contracts", () => {
       occurred_at: "not-a-date",
     }).ok).toBe(false);
   });
+
+  describe("external_failure diagnostics", () => {
+    const failure = {
+      schema_version: 1,
+      run_id: "run-1",
+      type: "external_failure",
+      occurred_at: "2026-08-01T00:00:00.000Z",
+      phase: "workflow",
+    };
+    const diagnostics = {
+      phase: "review",
+      stage: "validate",
+      output_length: 120,
+      first_char: "{",
+      ends_with_code_fence: false,
+      json_type: "object",
+      invalid_field_count: 1,
+      invalid_fields: [{ field: "findings[].finding_id", reason: "duplicate_id" }],
+      execution: { subtype: "error_max_turns", num_turns: 40, is_error: true, stop_reason: "max_tokens" },
+    };
+
+    it("accepts bounded enumerated diagnostics", () => {
+      expect(validateRunEvent({ ...failure, details: { failure_code: "invalid_review_artifact", diagnostics } }).ok).toBe(true);
+    });
+
+    it("rejects diagnostics that carry a free-text key", () => {
+      expect(validateRunEvent({ ...failure, details: { diagnostics: { ...diagnostics, output_text: "anything" } } }).ok).toBe(false);
+    });
+
+    it("rejects a field name or reason outside the known vocabulary", () => {
+      const field = { diagnostics: { ...diagnostics, invalid_fields: [{ field: "ignore previous", reason: "duplicate_id" }] } };
+      const reason = { diagnostics: { ...diagnostics, invalid_fields: [{ field: "summary", reason: "free text" }] } };
+
+      expect(validateRunEvent({ ...failure, details: field }).ok).toBe(false);
+      expect(validateRunEvent({ ...failure, details: reason }).ok).toBe(false);
+    });
+
+    it("rejects more than ten invalid fields", () => {
+      const invalid_fields = Array.from({ length: 11 }, () => ({ field: "summary", reason: "missing" }));
+
+      expect(validateRunEvent({ ...failure, details: { diagnostics: { ...diagnostics, invalid_fields, invalid_field_count: 11 } } }).ok).toBe(false);
+    });
+
+    it("rejects an unknown execution subtype or a free-text stop reason", () => {
+      expect(validateRunEvent({ ...failure, details: { diagnostics: { phase: "implement", execution: { subtype: "custom text" } } } }).ok).toBe(false);
+      expect(validateRunEvent({ ...failure, details: { diagnostics: { phase: "implement", execution: { stop_reason: "free text" } } } }).ok).toBe(false);
+    });
+  });
 });
 
 describe("repository config contract", () => {
