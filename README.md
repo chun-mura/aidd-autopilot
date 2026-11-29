@@ -462,5 +462,7 @@ CI が確かめないこと:
 - 検査が落ちた PR は、原因を直すまで merge しない。CI の結果は手元の実行の代わりにならない
 - main には repository ruleset「main: PR and CI required」がある (2026-11-29 に設定)。main への直接の push・
   force push・削除はできず、変更は PR を通す。マージには job の `checks` の成功が要る。承認者の数は 0
-  (ひとりでの運用のため)、bypass は無い。変えるときは Settings → Rules → Rulesets で行い、この節も直す
+  (ひとりでの運用のため)。ただし bypass に Repository admin ロール (`bypass_mode: always`) があり、管理者は
+  これらの規則を越えて push・force push できる。2026-11-30 の履歴の書き換え (#50) はこの bypass で force push した。
+  ふだんの変更は管理者も PR を通す。変えるときは Settings → Rules → Rulesets で行い、この節も直す
 - このリポジトリは public なので、GitHub-hosted runner (macOS を含む) の実行時間はかからない
