@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
-import { access, readFile, realpath } from "node:fs/promises";
+import { access, readFile, realpath, rm } from "node:fs/promises";
 import { constants } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import {
+  KNOWLEDGE_BUNDLE_FILE,
+  knowledgeBranchFor,
   validateRunEvent,
   validateRunRequest,
   validateRunResult,
@@ -120,7 +122,7 @@ export class Runner {
         branch: request.workspace.branch,
         outFile: join(artifactDirectory, BUNDLE_FILE),
       });
-      return result;
+      return await this.withKnowledgeBundle(request, artifactDirectory, workspace, baseSha, result);
     } catch (error: unknown) {
       if (result.status !== "succeeded" && result.status !== "split_proposed") return result;
       const failureCode = error instanceof BranchBundleError && error.code === "zero-commits"
@@ -131,6 +133,33 @@ export class Runner {
         status: "blocked",
         artifacts: { ...result.artifacts, failure_code: failureCode },
       };
+    }
+  }
+
+  /**
+   * Writes the knowledge branch's thin bundle (Issue #30) next to branch.bundle. Only a succeeded result that names the
+   * branch derived from its work branch gets one. A failure drops the proposal and leaves the run's result as it is.
+   */
+  private async withKnowledgeBundle(
+    request: RunRequest,
+    artifactDirectory: string,
+    workspace: string,
+    baseSha: string,
+    result: RunResult,
+  ): Promise<RunResult> {
+    const named = result.artifacts.knowledge_branch;
+    if (named === undefined) return result;
+    const { knowledge_branch: _named, ...artifacts } = result.artifacts;
+    const expected = knowledgeBranchFor(request.workspace.branch);
+    if (result.status !== "succeeded" || request.knowledge?.enabled !== true || named !== expected) {
+      return { ...result, artifacts: { ...artifacts, knowledge_rejected: "unexpected-branch" } };
+    }
+    try {
+      await createBranchBundle({ workspace, baseSha, branch: expected, outFile: join(artifactDirectory, KNOWLEDGE_BUNDLE_FILE), mode: "knowledge" });
+      return result;
+    } catch {
+      await rm(join(artifactDirectory, KNOWLEDGE_BUNDLE_FILE), { force: true });
+      return { ...result, artifacts: { ...artifacts, knowledge_rejected: "bundle-failed" } };
     }
   }
 

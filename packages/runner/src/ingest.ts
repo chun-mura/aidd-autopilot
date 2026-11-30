@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
+import { isKnowledgeFile, KNOWLEDGE_BUNDLE_FILE, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
 import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
 
 /**
@@ -92,6 +92,23 @@ export interface IngestOptions {
   limits?: Partial<IngestLimits>;
   /** Parent for the scratch repository. Production points this at tmpfs. */
   scratchDirectory?: string;
+  /**
+   * Knowledge settings pinned in the request (Issue #30). `paths` marks which work-branch paths are knowledge files.
+   * `proposal` is set only when the run may propose: it names the knowledge branch and its limits.
+   */
+  knowledge?: { paths: readonly string[]; proposal?: { branch: string; maxAddedLines: number; maxBytes: number } };
+}
+
+/** The knowledge part of the report. A rejected proposal never changes the run's own verdict. */
+export interface KnowledgeReport {
+  /** Work-branch paths that are knowledge files, so the work pull request can say it changes them. */
+  touched_paths: string[];
+  proposal?: {
+    verdict: "accept" | "reject";
+    reasons: string[];
+    tip: string | null;
+    files: Array<{ path: string; added_lines: number }>;
+  };
 }
 
 export interface IngestReport {
@@ -104,6 +121,7 @@ export interface IngestReport {
   tip: string | null;
   counts: { files: number; total_bytes: number; commits: number };
   limits: IngestLimits;
+  knowledge?: KnowledgeReport;
 }
 
 /** Caller error (bad options). No report is written. */
@@ -149,6 +167,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
   let tip: string | null = null;
   let counts = { files: 0, total_bytes: 0, commits: 0 };
   let contents = new Map<string, Buffer>();
+  let knowledge: KnowledgeReport | undefined;
   const budget = new Budget(limits.wallClockMs);
   const scratch = await mkdtemp(join(options.scratchDirectory ?? tmpdir(), "aidd-ingest-"));
   try {
@@ -158,6 +177,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       tip = verified.tip;
       counts = { ...verified.counts, commits: verified.commits };
       contents = verified.contents;
+      knowledge = verified.knowledge;
       if (budget.expired()) reasons.push("timeout");
     } catch (error: unknown) {
       if (error instanceof Rejection) reasons.push(error.reason);
@@ -175,6 +195,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       tip,
       counts,
       limits,
+      ...(knowledge === undefined ? {} : { knowledge }),
     };
     await mkdir(options.outputDirectory, { recursive: true, mode: 0o700 });
     if (report.verdict === "accept") {
@@ -193,6 +214,7 @@ interface Verified {
   commits: number;
   counts: { files: number; total_bytes: number };
   contents: Map<string, Buffer>;
+  knowledge?: KnowledgeReport;
 }
 
 async function verify(
@@ -257,7 +279,96 @@ async function verify(
   const splitDocument = runResult.status === "split_proposed" ? runResult.artifacts.doc_path ?? "" : undefined;
   const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons, splitDocument);
   if (reasons.length > 0) throw new Rejection(reasons[0]!);
-  return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents };
+  const knowledge = options.knowledge === undefined && !contents.has(KNOWLEDGE_BUNDLE_FILE) && runResult.artifacts.knowledge_branch === undefined
+    ? undefined
+    : {
+      touched_paths: [...bundle.touched].filter((path) => isKnowledgeFile(path, options.knowledge?.paths ?? [])).sort(),
+      ...await knowledgeProposal(contents.get(KNOWLEDGE_BUNDLE_FILE), runResult, options, budget, scratch),
+    };
+  return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents, ...(knowledge === undefined ? {} : { knowledge }) };
+}
+
+/**
+ * Verifies the knowledge branch's thin bundle in the repository that already holds the work branch (and so the base
+ * commit). Every commit of `base..tip` may only add or modify regular `.md` knowledge files within the pinned paths,
+ * and the net change may only add as many lines and bytes as the settings allow. Any failure rejects the proposal only.
+ */
+async function knowledgeProposal(
+  bytes: Buffer | undefined,
+  runResult: RunResult,
+  options: IngestOptions,
+  budget: Budget,
+  scratch: string,
+): Promise<Pick<KnowledgeReport, "proposal">> {
+  const proposal = options.knowledge?.proposal;
+  const named = runResult.artifacts.knowledge_branch;
+  if (bytes === undefined && named === undefined) return {};
+  const rejected = (reason: string) => ({ proposal: { verdict: "reject" as const, reasons: [reason], tip: null, files: [] } });
+  if (bytes === undefined) return rejected("knowledge-bundle-missing");
+  if (runResult.status !== "succeeded" || proposal === undefined || named !== proposal.branch || !isAllowedBranch(proposal.branch)) {
+    return rejected("knowledge-unexpected");
+  }
+  const reasons: string[] = [];
+  const repository = join(scratch, "repository.git");
+  const git = (arguments_: string[], allowed: number[] = [0]) => gitStep(arguments_, repository, budget, allowed);
+  const ref = `refs/heads/${proposal.branch}`;
+  let tip: string | null = null;
+  const files: Array<{ path: string; added_lines: number }> = [];
+  try {
+    const bundlePath = join(scratch, KNOWLEDGE_BUNDLE_FILE);
+    await writeExclusive(bundlePath, bytes);
+    await git(["bundle", "verify", bundlePath]);
+    const heads = (await git(["bundle", "list-heads", bundlePath])).stdout.split("\n").filter((line) => line.length > 0)
+      .map((line) => line.split(" ")[1] ?? "");
+    if (heads.length !== 1 || heads[0] !== ref) throw new Rejection("knowledge-bundle-invalid");
+    await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
+    tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
+    if (tip === options.base) throw new Rejection("knowledge-zero-commits");
+    if ((await git(["merge-base", "--is-ancestor", options.base, tip], [0, 1])).exitCode !== 0) throw new Rejection("knowledge-not-descendant");
+    const commits = (await git(["rev-list", "--reverse", `${options.base}..${tip}`])).stdout.split("\n").filter((line) => line.length > 0);
+    for (const commit of commits) {
+      // Every commit, not only the net diff: a file touched and restored later still enters the merged history.
+      const raw = (await git(["diff-tree", "-r", "-m", "--root", "--no-commit-id", "--no-renames", "--raw", "-z", commit])).stdout.split("\0");
+      for (let index = 0; index + 1 < raw.length; index += 1) {
+        const meta = raw[index] ?? "";
+        if (!meta.startsWith(":")) continue;
+        const [, newMode, , , status] = meta.split(" ");
+        index += 1;
+        const path = raw[index] ?? "";
+        const problem = gitPathProblem(path);
+        if (problem !== undefined) reasons.push(`knowledge-${problem}`);
+        else if (!isKnowledgeFile(path, options.knowledge?.paths ?? []) || matchesAnyPattern(path, DEFAULT_AUTO_EXEC_PATHS)) {
+          reasons.push(`knowledge-not-knowledge-file:${path}`);
+        }
+        if (status !== "A" && status !== "M") reasons.push(`knowledge-not-addition:${path}`);
+        else if (newMode !== "100644") reasons.push(`knowledge-mode:${path}`);
+      }
+    }
+    // Net added lines from numstat; added bytes from the "+" lines of a zero-context diff.
+    let addedLines = 0;
+    for (const line of (await git(["diff", "--numstat", "--no-renames", options.base, tip])).stdout.split("\n").filter((entry) => entry.length > 0)) {
+      const [added, , path] = line.split("\t");
+      const count = Number(added);
+      if (!Number.isSafeInteger(count)) reasons.push("knowledge-binary");
+      else {
+        addedLines += count;
+        files.push({ path: path ?? "", added_lines: count });
+      }
+    }
+    const addedBytes = (await git(["diff", "--unified=0", "--no-color", "--no-renames", options.base, tip])).stdout.split("\n")
+      .filter((line) => line.startsWith("+") && !line.startsWith("+++ "))
+      .reduce((sum, line) => sum + Buffer.byteLength(line.slice(1), "utf8") + 1, 0);
+    if (addedLines > proposal.maxAddedLines) reasons.push("knowledge-too-many-lines");
+    if (addedBytes > proposal.maxBytes) reasons.push("knowledge-too-many-bytes");
+  } catch (error: unknown) {
+    if (error instanceof Rejection) reasons.push(error.reason === "bundle-invalid" ? "knowledge-bundle-invalid" : error.reason);
+    else throw error;
+  }
+  return {
+    proposal: reasons.length === 0
+      ? { verdict: "accept", reasons: [], tip, files }
+      : { verdict: "reject", reasons: unique(reasons), tip: null, files: [] },
+  };
 }
 
 async function readInput(
@@ -389,6 +500,8 @@ function validateEvents(bytes: Buffer, limits: IngestLimits, reasons: string[]):
 interface BundleVerification {
   tip: string;
   commits: number;
+  /** Every path any commit of `base..tip` touched. */
+  touched: Set<string>;
 }
 
 async function verifyBundle(
@@ -481,7 +594,7 @@ async function verifyBundle(
       reasons.push("split-not-design-only");
     }
   }
-  return { tip, commits };
+  return { tip, commits, touched };
 }
 
 /** Runs git on the untrusted bundle. A timeout ends the whole run; any other failure rejects the bundle. */

@@ -22,8 +22,13 @@ export interface BranchBundleOptions {
   workspace: string;
   /** The base commit the workflow started from (recorded in the RunRecord). */
   baseSha: string;
-  /** The aidd/ branch that must be checked out at HEAD. */
+  /** The aidd/ branch that must be checked out at HEAD (for a knowledge bundle: any aidd/ branch, HEAD is not checked). */
   branch: string;
+  /**
+   * "knowledge" writes a thin bundle of `base..branch` for the knowledge branch (Issue #30). Ingest and publish fetch
+   * it after branch.bundle, which carries the base commit, so the knowledge bundle need not repeat the history.
+   */
+  mode?: "work" | "knowledge";
   /** New file. An existing path is never overwritten. */
   outFile: string;
   timeoutMs?: number;
@@ -67,8 +72,9 @@ export async function createBranchBundle(options: BranchBundleOptions): Promise<
   };
   const git = (arguments_: string[], extra: { allowedExitCodes?: readonly number[] } = {}) =>
     runGit([`--git-dir=${gitDir}`, ...arguments_], { cwd, timeoutMs, env, ...extra });
-  const head = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim();
+  const knowledge = options.mode === "knowledge";
   const branchTip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
+  const head = knowledge ? branchTip : (await git(["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim();
   if (head !== branchTip) {
     throw new BranchBundleError("head-not-branch", "HEAD is not the tip of the requested branch");
   }
@@ -84,7 +90,7 @@ export async function createBranchBundle(options: BranchBundleOptions): Promise<
   if (!Number.isInteger(commitCount) || commitCount < 1) {
     throw new BranchBundleError("zero-commits", "Branch has no commits after base");
   }
-  await git(["bundle", "create", resolve(options.outFile), ref]);
+  await git(["bundle", "create", resolve(options.outFile), ref, ...(knowledge ? [`^${options.baseSha}`] : [])]);
   return { tip: head, commitCount };
 }
 

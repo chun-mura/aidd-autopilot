@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { AUTHOR_ENV, commitFile, git, makeRepository, temporaryDirectory } from "./git-fixture.js";
 
 export const FIXTURE_BRANCH = "aidd/issue-7";
+export const FIXTURE_KNOWLEDGE_BRANCH = "aidd/issue-7-knowledge";
 
 export function sha256(bytes: Buffer | string): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -57,6 +58,11 @@ export interface ProduceOptions {
    */
   replaceTipWithOnly?: string;
   events?: string[];
+  /**
+   * Commits for a knowledge branch made from base (Issue #30), one per step. Writes `knowledge.bundle` as a thin
+   * bundle of base..tip, lists it in the manifest, and names the branch in the result's knowledge_branch.
+   */
+  knowledgeSteps?: BranchStep[];
   roots: string[];
 }
 
@@ -83,22 +89,7 @@ export async function produceRun(options: ProduceOptions): Promise<ProducedRun> 
     git(workspace, ["commit", "-q", "-m", `link ${path}`]);
     tip = git(workspace, ["rev-parse", "HEAD"]);
   }
-  for (const step of options.branchSteps ?? []) {
-    const current = step.renameTo ?? step.path;
-    if (step.renameTo !== undefined) git(workspace, ["mv", "-f", step.path, step.renameTo]);
-    if (step.remove === true) git(workspace, ["rm", "-q", "-f", current]);
-    if (step.symlink !== undefined) {
-      await rm(join(workspace, current), { force: true });
-      await symlink(step.symlink, join(workspace, current));
-      git(workspace, ["add", current]);
-    } else if (step.contents !== undefined) {
-      await mkdir(dirname(join(workspace, current)), { recursive: true });
-      await writeFile(join(workspace, current), step.contents);
-      git(workspace, ["add", current]);
-    }
-    git(workspace, ["commit", "-q", "--allow-empty", "-m", `step ${current}`]);
-    tip = git(workspace, ["rev-parse", "HEAD"]);
-  }
+  tip = await applySteps(workspace, options.branchSteps ?? [], tip);
   if (options.rawTreeNames !== undefined) {
     const blob = execFileSync("git", ["-C", workspace, "hash-object", "-w", "--stdin"], { input: "raw\n", encoding: "utf8" }).trim();
     // Git requires tree entries in byte order; an unsorted tree is rejected by fsck for an unrelated reason.
@@ -121,6 +112,12 @@ export async function produceRun(options: ProduceOptions): Promise<ProducedRun> 
   const bundlePath = join(inputDirectory, "branch.bundle");
   git(workspace, ["bundle", "create", bundlePath, `refs/heads/${FIXTURE_BRANCH}`]);
   if (options.corruptBundle === true) await writeFile(bundlePath, "not a git bundle\n");
+  if (options.knowledgeSteps !== undefined) {
+    git(workspace, ["checkout", "-q", "-b", FIXTURE_KNOWLEDGE_BRANCH, base]);
+    await applySteps(workspace, options.knowledgeSteps, base);
+    git(workspace, ["bundle", "create", join(inputDirectory, "knowledge.bundle"), `refs/heads/${FIXTURE_KNOWLEDGE_BRANCH}`, `^${base}`]);
+    git(workspace, ["checkout", "-q", FIXTURE_BRANCH]);
+  }
   const eventsText = (options.events ?? [
     JSON.stringify({ schema_version: 1, run_id: "run-1", type: "phase_started", occurred_at: "2026-11-28T00:00:00.000Z", phase: "implement" }),
   ]).map((line) => `${line}\n`).join("");
@@ -128,9 +125,34 @@ export async function produceRun(options: ProduceOptions): Promise<ProducedRun> 
   const artifacts: Record<string, string> = { "events.ndjson": sha256(eventsText) };
   if (options.omitBundle === true) await rm(bundlePath);
   else artifacts["branch.bundle"] = sha256(await readFile(bundlePath));
+  if (options.knowledgeSteps !== undefined) artifacts["knowledge.bundle"] = sha256(await readFile(join(inputDirectory, "knowledge.bundle")));
   const manifest = await writeManifest(inputDirectory, artifacts);
-  await writeResult(inputDirectory, { file: manifest.file, sha256: manifest.sha256 }, options.status ?? "succeeded", {}, options.resultArtifacts);
+  await writeResult(inputDirectory, { file: manifest.file, sha256: manifest.sha256 }, options.status ?? "succeeded", {}, {
+    ...(options.knowledgeSteps === undefined ? {} : { knowledge_branch: FIXTURE_KNOWLEDGE_BRANCH }),
+    ...options.resultArtifacts,
+  });
   return { inputDirectory, outputDirectory: join(root, "ingested"), base, tip, bundlePath };
+}
+
+async function applySteps(workspace: string, steps: BranchStep[], start: string): Promise<string> {
+  let tip = start;
+  for (const step of steps) {
+    const current = step.renameTo ?? step.path;
+    if (step.renameTo !== undefined) git(workspace, ["mv", "-f", step.path, step.renameTo]);
+    if (step.remove === true) git(workspace, ["rm", "-q", "-f", current]);
+    if (step.symlink !== undefined) {
+      await rm(join(workspace, current), { force: true });
+      await symlink(step.symlink, join(workspace, current));
+      git(workspace, ["add", current]);
+    } else if (step.contents !== undefined) {
+      await mkdir(dirname(join(workspace, current)), { recursive: true });
+      await writeFile(join(workspace, current), step.contents);
+      git(workspace, ["add", current]);
+    }
+    git(workspace, ["commit", "-q", "--allow-empty", "-m", `step ${current}`]);
+    tip = git(workspace, ["rev-parse", "HEAD"]);
+  }
+  return tip;
 }
 
 export async function writeManifest(directory: string, artifacts: Record<string, string>): Promise<{ file: string; sha256: string; bytes: string }> {

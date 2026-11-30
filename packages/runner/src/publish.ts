@@ -40,6 +40,11 @@ export interface PublishOptions {
   expectedTip: string;
   remote: string;
   credential: PublishCredential;
+  /**
+   * The knowledge branch (Issue #30), pushed after the work branch with the same credential. Its bundle is thin, so it
+   * is fetched into the repository that already holds the work branch. Its failure never changes the work branch's.
+   */
+  knowledge?: { bundlePath: string; branch: string; expectedTip: string };
   now?: Date;
   scratchDirectory?: string;
   timeoutMs?: number;
@@ -54,6 +59,7 @@ export interface PublishOptions {
 export interface PublishResult {
   branch: string;
   tip: string;
+  knowledge?: { status: "published"; branch: string; tip: string } | { status: "refused"; code: PublishErrorCode };
 }
 
 /** The only parent variables the push may see. The proxy is how the stage reaches GitHub. */
@@ -69,6 +75,12 @@ export function isProductionRemote(remote: string): boolean {
 export async function publishBranch(options: PublishOptions): Promise<PublishResult> {
   if (!isAllowedBranch(options.branch)) throw new PublishError("branch-refused", "Branch is not an allowed aidd/ branch");
   if (!isObjectId(options.expectedTip)) throw new PublishError("invalid-input", "Expected tip must be a full commit id");
+  if (options.knowledge !== undefined && (!isAllowedBranch(options.knowledge.branch) || options.knowledge.branch === options.branch)) {
+    throw new PublishError("branch-refused", "Knowledge branch is not an allowed aidd/ branch");
+  }
+  if (options.knowledge !== undefined && !isObjectId(options.knowledge.expectedTip)) {
+    throw new PublishError("invalid-input", "Knowledge expected tip must be a full commit id");
+  }
   checkRemote(options.remote, options.testing);
   checkCredential(options.credential, options.now ?? new Date());
 
@@ -95,11 +107,39 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
       ...proxyEnvironment(process.env),
       ...credentialEnvironment(options.remote, options.credential.token),
     });
-    return { branch: options.branch, tip };
+    if (options.knowledge === undefined) return { branch: options.branch, tip };
+    return { branch: options.branch, tip, knowledge: await pushKnowledge(options, options.knowledge, repository, timeoutMs) };
   } catch (error: unknown) {
     throw redact(error, options.credential.token);
   } finally {
     await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function pushKnowledge(
+  options: PublishOptions,
+  knowledge: NonNullable<PublishOptions["knowledge"]>,
+  repository: string,
+  timeoutMs: number,
+): Promise<NonNullable<PublishResult["knowledge"]>> {
+  const ref = `refs/heads/${knowledge.branch}`;
+  try {
+    await git(
+      ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", resolve(knowledge.bundlePath), `${ref}:${ref}`],
+      repository,
+      timeoutMs,
+      "bundle-invalid",
+    );
+    const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, timeoutMs, "bundle-invalid")).stdout.trim();
+    if (tip !== knowledge.expectedTip) throw new PublishError("tip-mismatch", "Knowledge bundle tip does not match the expected tip");
+    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", {
+      ...proxyEnvironment(process.env),
+      ...credentialEnvironment(options.remote, options.credential.token),
+    });
+    return { status: "published", branch: knowledge.branch, tip };
+  } catch (error: unknown) {
+    if (error instanceof PublishError) return { status: "refused", code: error.code };
+    throw error;
   }
 }
 
