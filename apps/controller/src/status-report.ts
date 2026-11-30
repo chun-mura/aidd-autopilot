@@ -1,4 +1,13 @@
-import { budgetCapReason, isCapReached, type CapUsage, type RunRecord, type RunState } from "@aidd-autopilot/core";
+import {
+  budgetCapReason,
+  isCapReached,
+  isTerminalFire,
+  type AutomationState,
+  type CapUsage,
+  type FireRecord,
+  type RunRecord,
+  type RunState,
+} from "@aidd-autopilot/core";
 import type { EmergencyStopMarker } from "./emergency-stop.js";
 
 /** A dispatch gate that refuses new runs, as the first failing gate reports it. Undefined means every checked gate passed. */
@@ -14,6 +23,8 @@ export interface StatusReportInput {
   gate: RefusedGate | undefined;
   /** Every configured period cap, as of now. Empty or absent: no caps. */
   budgets?: readonly CapUsage[];
+  /** What the controller remembers about each automation, and its fire records. Absent: none. */
+  automations?: { states: readonly AutomationState[]; fires: readonly FireRecord[] };
 }
 
 /** Terminal runs that still need a human look are listed for this long after they change state. */
@@ -142,9 +153,32 @@ function renderTable(rows: string[][]): string[] {
  * from its config file is applied at dispatch and is not shown here (status does not read GitHub).
  */
 function budgetLine(usage: CapUsage): string {
-  const label = usage.scope === "global" ? usage.period : `${usage.repository} ${usage.period}`;
+  const label = usage.scope === "global" ? usage.period : usage.scope === "automation" ? `automation ${usage.period}` : `${usage.repository} ${usage.period}`;
   const line = `予算 ${label} ${usage.period_key}: 使用 ${dollars(usage.spent_usd)} + 予約 ${dollars(usage.reserved_usd)} / 上限 ${dollars(usage.cap_usd)} (残り ${dollars(Math.max(0, usage.remaining_usd))})`;
   return isCapReached(usage) ? `${line} ${budgetCapReason([usage])}` : line;
+}
+
+/**
+ * One line per automation: its last fire and what became of it, and its latest discard. Then one line per
+ * fire still in progress, which holds a slot.
+ */
+function automationLines(automations: StatusReportInput["automations"]): string[] {
+  if (automations === undefined) return [];
+  const lines: string[] = [];
+  const byId = new Map(automations.fires.map((fire) => [fire.fire_id, fire]));
+  for (const state of automations.states) {
+    const fire = state.last_fire === undefined ? undefined : byId.get(state.last_fire.fire_id);
+    const last = state.last_fire === undefined
+      ? "起動なし"
+      : `最後の起動 ${state.last_fire.at} (${fire === undefined ? "記録なし" : `${fire.state}${fire.issue_number === undefined ? "" : ` #${fire.issue_number}`}`})`;
+    const discarded = state.discarded.at(-1);
+    const discard = discarded === undefined ? "" : ` / 捨てた起動 ${state.discarded.length} 件 (最新 ${discarded.reason} ${discarded.at})`;
+    lines.push(`automation ${state.repository}:${state.automation_id}: ${last}${discard}`);
+  }
+  for (const fire of automations.fires.filter((candidate) => !isTerminalFire(candidate.state))) {
+    lines.push(`automation fire ${fire.fire_id} (${fire.repository}:${fire.automation_id}): ${fire.state}`);
+  }
+  return lines;
 }
 
 function dollars(value: number): string {
@@ -162,6 +196,7 @@ export function renderStatusReport(input: StatusReportInput): string {
     ? "dispatch: 通過 (ローカルゲートのみ確認。リポジトリ workspace と GitHub 側のゲートは未確認。tick / dry-run で確認)"
     : `dispatch: 停止 (${gate.gate}) ${gate.message}`);
   for (const usage of input.budgets ?? []) lines.push(budgetLine(usage));
+  lines.push(...automationLines(input.automations));
 
   const counts = countByGroup(input.records);
   const total = input.records.length;

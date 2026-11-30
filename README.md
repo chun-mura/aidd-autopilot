@@ -63,7 +63,12 @@ App に付与する repository permission (installation token はこの範囲か
 | Pull requests | Read and write | controller | PR の作成と検索 |
 | Contents | Read and write | controller は Read、runner は Write | `.aidd/autopilot.json` の読み取り、作業 branch の push |
 | Administration | Read and write | controller | ruleset の `bypass_actors` は、ruleset に write できる呼び出し元にだけ返る |
+| Actions | Read | controller | base branch の CI 失敗で起動する automation が、完了した workflow run と失敗した job の名前を読む |
 | Metadata | Read | 両方 | GitHub が必須にする |
+
+controller の token は上表の controller 用の権限をちょうど要求し、GitHub が返した権限が一致しなければ使わない。
+Actions Read を App に足す前にこの版へ更新すると、controller の token を発行できず tick が止まる。先に App に Actions Read を付けて
+installation で承認してから更新する。
 
 Workflows 権限は付けない。runner の token は `.github/workflows/` を変える push ができない。
 org / enterprise から継承した ruleset の `bypass_actors` は、App に Organization の Administration
@@ -191,6 +196,7 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 | `aidd:needs-info` | エージェントが質問した。リポジトリメンバーがコメントで回答すると自動で再開する |
 | `aidd:split-proposed` | 1本の PR には大きいと判定し、実装に入らずに止めた (下記「大きな Issue の分割」)。付いている間は `aidd:run` を付けても実行しない |
 | `aidd:blocked` | 詰まった。報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、対処後に `aidd:run` を付け直す |
+| `aidd:automation` | controller が automation で作った Issue (下記「automation」)。状態のラベルではないので、状態が変わっても残る |
 
 ### 大きな Issue の分割
 
@@ -229,6 +235,73 @@ triage の L だけでは止めない (設計を実施させ、分割の要否�
   呼び出しは `acceptEdits` permission mode で行い、使えるツールを `--tools` で
   Read・Write・Edit・Glob・Grep・Bash・Skill・Agent に限る (`--allowedTools` は許可の確認を省くだけで、ツールを絞らない)
 
+### automation (定時・base の CI 失敗からの起動)
+
+リポジトリは default branch の `.aidd/autopilot.json` に `automations` を書くと、人が `aidd:run` を付けなくても controller に
+Issue を作らせられる。作った Issue は `aidd:run` と `aidd:automation` を持ち、その後は人の Issue と同じ経路 (dispatch → PR) で進む。
+merge は人が決める。設計は `docs/superpowers/specs/2026-11-30-automation-design.md`。
+
+```json
+{
+  "schema_version": 1,
+  "automations": [
+    {
+      "id": "flaky-tests",
+      "trigger": { "ci_failure": { "workflows": ["ci"] } },
+      "preflight": { "commands": ["sh scripts/is-flaky.sh"], "timeout_seconds": 120 },
+      "issue": {
+        "title_template": "flaky: {{trigger.workflow}} が base で失敗した",
+        "body_template": "失敗した job を再現し、flaky なら直す。\n\n- run: {{trigger.run_url}}\n- jobs: {{trigger.failed_jobs}}"
+      },
+      "limits": { "max_fires_per_hour": 1, "max_concurrent": 1, "max_usd": 2 }
+    },
+    {
+      "id": "weekly-deps",
+      "trigger": { "schedule": { "cron": "0 1 * * 1" } },
+      "issue": { "title_template": "依存の更新 ({{trigger.slot}})", "body_template": "patch の範囲で依存を更新し、テストを通す。" }
+    }
+  ]
+}
+```
+
+- **前提**: config.json の `budgets.automation` に日次か月次の上限が無いと、automation は1つも起動しない (`dry-run` に
+  `automation_budget_not_configured` と出る)。automation の Issue の run は、全体・リポジトリの上限に加えてこの上限にも数える
+- **trigger**: `schedule.cron` は UTC の5欄 (分 時 日 月 曜日)。数・`*`・範囲 `a-b`・リスト `a,b`・刻み `*/n` `a-b/n` だけ。
+  日と曜日の両方を指定すると、どちらかに合えば合う。`ci_failure.workflows` は GitHub Actions の workflow 名。base branch
+  (`base_branch`、無ければ default branch) への push で完了した run のうち、workflow ごとに最も新しい run の結論が
+  `failure` か `timed_out` なら起動する。同じ run で2回は起動しない。PR の CI 失敗は対象外
+- **catch-up**: 止まっていた間の予定時刻をやり直さない。tick ごとに「今以前で最も新しい予定時刻」を1回だけ判定する。
+  その時刻が `catch_up_window_minutes` (既定60分) より古ければ起動せずに `stale_slot` として捨てる。初めて見た automation
+  (宣言を足した直後、data directory を作り直した直後) は、過去の予定時刻や過去の失敗では起動しない
+- **上限**: `limits.max_fires_per_hour` (直近60分の起動回数、既定1)、`limits.max_concurrent` (その automation の Issue のうち、
+  まだ PR に届いていない open のものと、進行中の起動の合計、既定1)、期間の予算。超えた起動は待たせずに捨て
+  (`rate_limited`・`concurrency_limited`・`budget_exhausted`)、記録する。各値は config.json の `automation_max_fires_per_hour`・
+  `automation_max_concurrent` 以下、`max_usd` はリポジトリの実効の `max_usd` 以下 (超えたら設定エラー)
+- **枠**: 起動は人の Issue の dispatch の後に、残った枠 (`max_concurrent_runs`) だけを使う。進行中の起動は枠を1つ使う。
+  枠が無いときは状態を進めず、次の tick でもう一度判定する
+- **preflight** (任意): base branch の先頭の固定コピーの上で、network も秘密も無い container (`--network none`、uid 10001、
+  read-only root、size 上限つき tmpfs、stage と同じ CPU・メモリ・pids の上限、run label つき) で `commands` を順に `sh -c` で動かす。
+  全部 0 で終われば Issue を作る。0 以外・時間切れ・container の起動や固定コピーの準備の失敗は、どれも作らない (`preflight_failed`)。
+  出力は GitHub にも通知にも出さない。終了コードと、整形した stderr の末尾 1 KiB だけを controller の状態に残す。
+  HostConfig は `data_directory/production/artifacts/<fire-id>/limits.json` に残す
+- **Issue の中身**: controller の App が作る。タイトルと本文は、リポジトリの所有者がレビューしたテンプレートと、controller が
+  GitHub から読んだ構造化の値 (`{{trigger.<名前>}}`: schedule は `automation_id`・`slot`、ci_failure は `automation_id`・`workflow`・
+  `run_id`・`run_url`・`head_sha`・`conclusion`・`failed_jobs`) だけ。値はエスケープする (改行・制御文字・不可視文字を除き、
+  Markdown と HTML の記号、`@` を無害化。タイトルは英数字と一部の記号だけ残す)。job の名前は最大10件、各100文字。
+  CI のログは載せない。本文の末尾に trigger の値の一覧と印 `<!-- aidd-automation:<repo>:<id>:<fire-id> -->` を付ける。
+  workflow はこの本文も、人の Issue と同じく信頼しないデータとして扱う
+- **automation の Issue の判定**: 印があり、作者が自分の App の bot (`<slug>[bot]`) の Issue だけ。印は誰でも書けるので作者で確かめる。
+  その Issue の run は RunRecord に `origin: {"kind": "automation", ...}` を残し、`max_usd` を automation の `limits.max_usd` で狭める
+- **状態**: `data_directory/production/automations/<owner>__<repo>__<id>.json` (最後に扱った予定時刻・workflow run id、直近の起動、
+  直近50件の捨てた起動と理由) と、起動ごとの `data_directory/production/automation-fires/<fire-id>.json`。どちらも owner-only。
+  tick は fire 記録を `queued` で書くだけで、preflight と Issue の作成は fire の worker (`run-worker <fire-id>`) が run lock の下で行う
+  (`queued` → `preflight` → `creating` → `issue_created` / `skipped` / `stopped` / `failed`)。preflight 中に worker が死んだ fire は、
+  次の tick が container を消してから `failed` にする (起動しない側に倒す)。Issue の作成は冪等 (同じ印の Issue があればそれを使う)
+- 宣言から消した automation の状態は、次の tick で消える
+- `controller dry-run` は判定だけを行い、`{"automations": [...]}` に automation ごとの判定 (`fired`・`waiting_for_slot`・捨てる理由など) を出す。
+  状態を書かず、preflight も Issue の作成もしない
+- `controller status` は automation ごとの最後の起動と結果、捨てた起動の件数と最新の理由、進行中の fire を出す
+
 ### コマンド
 
 | コマンド | 用途 |
@@ -236,7 +309,7 @@ triage の L だけでは止めない (設計を実施させ、分割の要否�
 | `bin/aidd-autopilot init` | config の雛形を owner-only で作る ([セットアップ](#セットアップ)) |
 | `bin/aidd-autopilot doctor [--offline]` | 前提ツールと本番 dispatch のゲートを全部検査し、項目ごとに直し方を出す |
 | `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
-| `bin/aidd-autopilot controller run-worker <run-id>` | tick が内部で起動する。1つの run を run lock の下で進める。手で起動する必要はない |
+| `bin/aidd-autopilot controller run-worker <run-id>` | tick が内部で起動する。1つの run (または `fire-` で始まる automation の起動) を run lock の下で進める。手で起動する必要はない |
 | `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、`budgets` があれば上限ごとの使用・予約・残り (上限で止まっていれば `budget_cap reached: daily` など。リポジトリの `.aidd/autopilot.json` で狭めた上限は GitHub を読まないので出ない)、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed・split-proposed になった run を出す (split-proposed の理由欄は判定の理由と設計書 PR)。dispatch ゲートはローカルのもの (停止・egress・image digest・output_size・データ分類・App の鍵・container runtime・image pin・host の資源) だけ確認する。workspace と GitHub 側も含めた全項目は `doctor` で確認する |
 | `bin/aidd-autopilot controller status --json` | RunRecord の JSON 配列を出す (従来の出力と同じ) |
 | `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
@@ -266,7 +339,9 @@ bin/aidd-autopilot controller stop --reason "<理由>"
    並列に動いている全 run に、run ごとにこれを行う
 4. 途中の stage は、起動前に停止 marker を確かめる。停止中なら次の stage (publish を含む) を起動せず、
    run は publish せずに終わる
-5. worker が持つ run が残る間だけ、最大30秒待ちながら 2・3 を繰り返す。それでも残れば、終了コード1で `pending_runs` に出す。
+5. 進行中の automation の起動 (fire) も同じく扱う。run lock を取れた fire は stop が container を消して `stopped` にする。
+   worker が持つ fire は container を消し、その worker が preflight の失敗と停止を見て `stopped` にする。停止中の fire は Issue を作らない
+6. worker が持つ run・fire が残る間だけ、最大30秒待ちながら 2・3・5 を繰り返す。それでも残れば、終了コード1で `pending_runs` に出す。
    marker は残るので、その後の dispatch も止まる。tick lock が空いていれば取り、その下で marker を読み直して出力する
    (`marker_read_under_lock`)
 
@@ -281,6 +356,7 @@ bin/aidd-autopilot controller stop --reason "<理由>"
 停止中の挙動:
 
 - `tick` と `dry-run` は新規 dispatch を拒否する。reconcile と cleanup は動く。launchd・systemd の timer は止めない
+- automation の判定もしない (状態を進めない)。resume の後は catch-up の規則で、止まっていた間の予定時刻のうち最も新しいものを最大1回だけ判定する
 - `status` は停止中であることを表の先頭に出す (`--json` では stderr に出す)
 - 同じ理由での再実行は安全。marker は残し、未完了 run だけを止める
 
@@ -293,7 +369,7 @@ bin/aidd-autopilot controller stop --reason "<理由>"
 bin/aidd-autopilot controller resume
 ```
 
-- 未完了の run と、label の付いた Docker resource が残っている間は拒否する
+- 未完了の run と automation の fire、label の付いた Docker resource が残っている間は拒否する
 - tick lock を最大30秒待ち、取れなければ失敗する
 - lock を取って検査したあと、同じ marker (`id`) であることを確かめてから削除する。
   検査の途中で別の停止が書かれた場合は拒否する
@@ -311,7 +387,8 @@ Slack の Incoming Webhook にそのまま送れる JSON (`text`) に、構造�
 | `split_proposed` | 分割を提案した (`pull_request_url` は設計書 PR)。設計書 PR では `pull_request_created` は送らない | `<run_id>:split_proposed` |
 | `emergency_stop` | `controller stop` が停止の処理を終えた。marker を書けなかったときも `marker_write_failed: true` を付けて送る (dispatch が止まっていない恐れがある) | `emergency_stop:<marker の id>` |
 | `emergency_resume` | `controller resume` が marker を消した | `emergency_resume:<marker の id>` |
-| `budget_cap_reached` | 期間の予算上限で Issue の dispatch を止めた。`period` (`daily`・`monthly`)、`period_key` (UTC の日・月)、`repository` (リポジトリの上限のとき)、`cap_usd`・`spent_usd`・`reserved_usd` を付ける | `budget_cap_reached:<global\|repository:owner/repo>:<period>:<period_key>` (上限と期間ごとに1回) |
+| `budget_cap_reached` | 期間の予算上限で Issue の dispatch を止めた。`period` (`daily`・`monthly`)、`period_key` (UTC の日・月)、`repository` (リポジトリの上限のとき)、`automation: true` (automation の上限のとき)、`cap_usd`・`spent_usd`・`reserved_usd` を付ける | `budget_cap_reached:<global\|repository:owner/repo\|automation>:<period>:<period_key>` (上限と期間ごとに1回) |
+| `automation_discarded` | automation が Issue を作らなかった。`repository`・`automation_id` と理由のコード (`stale_slot`・`rate_limited`・`concurrency_limited`・`budget_exhausted`・`preflight_failed`) だけを付ける。trigger の値と preflight の出力は送らない | `automation_discarded:<owner/repo>:<id>:<trigger の鍵または fire id>` |
 
 `reason_code`: `workflow_blocked`・`workflow_failed` (workflow が止まった・失敗した)、`retry_exhausted`、`task_limit_exhausted`、
 `launch_failed`、`invalid_result`、`verification_failed` (ハーネスの検証が通らなかった)、`reconcile_failed`、`emergency_stop`、`question_limit`、`size_conflict`、`repository_config_invalid`。
@@ -373,8 +450,12 @@ grep -l '"state": *"split_proposed"' -- *.json | xargs -I{} mv {} ../runs-split-
 config.json の `budgets` で、日次・月次の上限 (USD) を全体とリポジトリごとに置ける。
 
 ```json
-"budgets": { "daily_usd": 20, "monthly_usd": 300, "per_repository": { "owner/repo": { "daily_usd": 8 } } }
+"budgets": { "daily_usd": 20, "monthly_usd": 300, "per_repository": { "owner/repo": { "daily_usd": 8 } }, "automation": { "daily_usd": 5 } }
 ```
+
+`automation` の上限は automation の Issue の run (RunRecord の `origin.kind` が `automation`) だけを数え、全体・リポジトリの上限と
+一緒に効く。automation は、起動を決める前 (fire 記録を書く前) と、作った Issue の dispatch の前の両方で上限を確かめる。
+これが無いと automation は起動しない ([automation](#automation-定時base-の-ci-失敗からの起動))。
 
 - 期間は UTC の暦日と暦月。run は **dispatch した時刻** (`started_at`) の日・月に、その run の全体 (retry を含む全 execution) が
   計上される。終わっていない run は、まだ使える額 (タスク予算 − `consumed_usd`) を予約として数える。期間をまたいで動く run の
@@ -437,6 +518,8 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
   `.aidd/autopilot.json` の月次上限は prune から見えないので、ホストの `budgets` の有無にかかわらず月の分を残す)。
   残した件数は出力の `kept_budget_period`
 - 通知の記録 (`notifications/sent/` と `failures.jsonl`) も cutoff より古いものを消す (出力の `notifications`)
+- 終わった automation の fire 記録 (`issue_created`・`skipped`・`stopped`・`failed`) で cutoff より古いものを、その artifact
+  (`limits.json`)・固定コピー・run lock・ログと一緒に消す (出力の `fires`)。進行中の fire は消さない。fire は支出しないので月では残さない
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
 - 削除した run は `report` に出なくなる。先に `report` を取る (前節)
 
@@ -481,9 +564,12 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
-| budgets | (なし) | 期間の上限 (USD、UTC)。`daily_usd`・`monthly_usd` は全 run の合計、`per_repository.<owner/repo>.daily_usd`・`.monthly_usd` はそのリポジトリの run の合計。`per_repository` に書けるのは `repositories` にあるものだけ。詳細は [期間予算](#期間予算と消費の表示-budgetscontroller-cost) |
+| budgets | (なし) | 期間の上限 (USD、UTC)。`daily_usd`・`monthly_usd` は全 run の合計、`per_repository.<owner/repo>.daily_usd`・`.monthly_usd` はそのリポジトリの run の合計、`automation.daily_usd`・`.monthly_usd` は automation の Issue の run の合計 (これが無いと automation は起動しない)。`per_repository` に書けるのは `repositories` にあるものだけ。詳細は [期間予算](#期間予算と消費の表示-budgetscontroller-cost) |
+| automation_max_fires_per_hour | 4 | 1つの automation が宣言できる1時間あたりの起動回数の上限 (1〜12) |
+| automation_max_concurrent | 2 | 1つの automation が宣言できる同時実行数の上限 (1〜5) |
+| catch_up_window_minutes | 60 | schedule の予定時刻をどれだけ遅れて起動してよいか (分、1〜1440)。これより古い予定時刻は `stale_slot` として捨てる |
 | notifications.webhook_url_file | (なし) | Webhook の URL を1行で置いたファイルの絶対パス。書くと通知が有効になる。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は送信のときに検査する。詳細は [通知 (Webhook)](#通知-webhook) |
-| notifications.events | 全イベント | 送るイベントの配列 (`needs_info`・`blocked`・`pull_request_created`・`split_proposed`・`emergency_stop`・`emergency_resume`・`budget_cap_reached`)。書くと、その種類だけを送る |
+| notifications.events | 全イベント | 送るイベントの配列 (`needs_info`・`blocked`・`pull_request_created`・`split_proposed`・`emergency_stop`・`emergency_resume`・`budget_cap_reached`・`automation_discarded`)。書くと、その種類だけを送る |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
 
@@ -507,6 +593,7 @@ config.json の値で動く。
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 | verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
 | verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
+| automations | | controller が自分で Issue を作る条件 (最大10件)。各要素は `id` (`^[a-z0-9][a-z0-9-]{0,39}$`、リポジトリ内で一意)、`trigger` (`schedule.cron` か `ci_failure.workflows` のどちらか1つ)、任意の `preflight` (`commands` 1〜5件・各1000文字以内・制御文字不可、`timeout_seconds` 既定120・最大600)、`issue.title_template`・`issue.body_template` (各2000文字まで。差し込めるのは `{{trigger.<名前>}}` だけ)、任意の `limits` (`max_fires_per_hour` 既定1、`max_concurrent` 既定1、`max_usd`)。詳細は [automation](#automation-定時base-の-ci-失敗からの起動) |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
   runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている

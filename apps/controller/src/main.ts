@@ -7,11 +7,21 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
+  AutomationScheduler,
   Controller,
+  DEFAULT_HOST_AUTOMATION_LIMITS,
   FileRunArtifacts,
   FileRunStore,
-  RecordBudgetLedger,
+  hasAutomationCap,
+  holdsSlot,
+  isFireId,
+  isTerminalFire,
+  budgetLedgerFor,
   RepositoryConfigTable,
+  type AutomationDecision,
+  type AutomationStateStore,
+  type FireRecord,
+  type FireStore,
   type PullRequestPolicySource,
   type RepositoryConfigLoader,
   type IssueContext,
@@ -21,9 +31,10 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GitHubApp, GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource } from "@aidd-autopilot/adapter-github";
+import { GitHubApp, GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource, GitHubWorkflowRuns } from "@aidd-autopilot/adapter-github";
 import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import {
+  DockerPreflightRunner,
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,
   PREPARED_INPUT_DIRECTORY,
@@ -35,7 +46,7 @@ import {
   type DockerOptions,
   type HostResources,
 } from "@aidd-autopilot/platform-docker";
-import { controllerArtifactLimits, loadConfig, readGitHubAppPrivateKey, type ControllerConfig, type EgressAllowlist } from "./config.js";
+import { controllerArtifactLimits, DEFAULT_CATCH_UP_WINDOW_MINUTES, loadConfig, readGitHubAppPrivateKey, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 import { assertDispatchGates, evaluateDispatchGates, firstRefusedGate, localDispatchGates, type DispatchGateInput } from "./dispatch-gates.js";
 import { diagnose, doctorExitCode, renderDoctor, type DoctorEnvironment } from "./doctor.js";
@@ -48,6 +59,8 @@ import { buildCostReport, parseCostArguments, renderCostReport } from "./cost-re
 import { loadReportRuns } from "./run-report-source.js";
 import { workspacePathFor } from "./run-paths.js";
 import { HoldingNotifier } from "./holding-notifier.js";
+import { ContainerAutomationPreflight } from "./automation-preflight.js";
+import { automationFiresDirectory, automationsDirectory, FileAutomationStateStore, FileFireStore } from "./automation-store.js";
 import { WebhookNotifier } from "./webhook-notifier.js";
 import { assertRunId, isRunLockHeld, reportWorkerHandshake, runLockPath, spawnDetachedWorker, withRunLock, workerLogPath } from "./run-worker.js";
 import {
@@ -130,6 +143,12 @@ interface ControllerSystem {
   shadow?: ShadowIssueSource;
   /** Absent when no notification is configured, and always in shadow mode (dry-run notifies no one). */
   notifier?: HoldingNotifier;
+  /** Absent in compositions without automations (tests). dry-run evaluates without writing. */
+  automation?: {
+    scheduler: AutomationScheduler;
+    fires: FireStore;
+    states: AutomationStateStore;
+  };
 }
 
 /**
@@ -257,7 +276,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     repositories: config.repositories,
   });
   const controllerToken = (owner: string) => githubApp.controllerToken(owner);
-  const productionIssue = new GitHubIssueSource({ repositories: config.repositories, token: controllerToken });
+  const productionIssue = new GitHubIssueSource({ repositories: config.repositories, token: controllerToken, automationAuthor: () => githubApp.botLogin() });
   const branchProtection = new GitHubBranchProtection({ token: controllerToken });
   const shadow = shadowMode ? new ShadowIssueSource(productionIssue) : undefined;
   const issue = shadow ?? productionIssue;
@@ -307,6 +326,10 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     config.limits,
     config.maxConcurrentRuns,
     config.budgets,
+    {
+      max_fires_per_hour: config.automationMaxFiresPerHour ?? DEFAULT_HOST_AUTOMATION_LIMITS.max_fires_per_hour,
+      max_concurrent: config.automationMaxConcurrent ?? DEFAULT_HOST_AUTOMATION_LIMITS.max_concurrent,
+    },
   );
   const notifier = shadowMode || config.notifications === undefined
     ? undefined
@@ -338,6 +361,35 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     ...(config.budgets === undefined ? {} : { budgets: config.budgets }),
     createRunId: randomUUID,
   });
+  // dry-run reads the production automation state to show what the next tick would do; it never writes it.
+  const automationPath = join(config.dataDirectory, "production");
+  const fires = new FileFireStore(automationFiresDirectory(automationPath));
+  const states = new FileAutomationStateStore(automationsDirectory(automationPath));
+  // The preflight gets the stage limits and nothing else: no network, no proxy, no credential.
+  const preflight = new ContainerAutomationPreflight({
+    runner: new DockerPreflightRunner({
+      image: config.runnerImage,
+      runtime: config.containerRuntime,
+      runtimeArgv0: config.containerRuntimeArgv0,
+      limits: { cpus: config.containerCpus, memory: config.containerMemory, pidsLimit: config.containerPidsLimit, workspaceSize: config.workspaceSize, tmpSize: config.tmpSize },
+    }),
+    prepareBase: ({ repository, fireId, baseBranch }) => workspaceManager.prepare({ repository, runId: fireId, branch: fireId, baseBranch }),
+    workspacePath: (fireId) => workspaceManager.pathForRun(fireId),
+    artifactRoot,
+  });
+  const scheduler = new AutomationScheduler({
+    states,
+    fires,
+    issues: productionIssue,
+    workflowRuns: new GitHubWorkflowRuns({ token: controllerToken }),
+    preflight,
+    repositories: config.repositories,
+    repositoryConfig: (repository) => repositoryConfigs.get(repository),
+    automationCapConfigured: hasAutomationCap(config.budgets),
+    catchUpWindowMinutes: config.catchUpWindowMinutes ?? DEFAULT_CATCH_UP_WINDOW_MINUTES,
+    emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
+    ...(notifier === undefined ? {} : { notifier }),
+  });
   return {
     controller,
     pullRequestPolicy: branchProtection,
@@ -345,6 +397,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     stateDirectory,
     ...(shadow === undefined ? {} : { shadow }),
     ...(notifier === undefined ? {} : { notifier }),
+    automation: { scheduler, fires, states },
   };
 }
 
@@ -425,7 +478,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       // The tick that spawned this worker waits for the handshake, so it is sent before the run is advanced.
       const owned = await withRunLock(runLockPath(system.stateDirectory, workerRunId!), async () => {
         await reportWorkerHandshake("ready");
-        await system.controller.advance(workerRunId!);
+        await advanceOwned(system, workerRunId!);
       });
       if (!owned.acquired) await reportWorkerHandshake("busy");
       return 0;
@@ -443,7 +496,17 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
           verifyImages: dependencies.verifyImages ?? defaultVerifyImages,
           hostResources: dependencies.hostResources ?? defaultHostResources,
         }));
-        stdout.write(renderStatusReport({ records: scan.records, now: now(), emergencyStop: stop, gate, budgets: budgetUsages(config, scan.records, now()) }));
+        const automations = system.automation === undefined
+          ? undefined
+          : { states: await system.automation.states.list(), fires: await system.automation.fires.list() };
+        stdout.write(renderStatusReport({
+          records: scan.records,
+          now: now(),
+          emergencyStop: stop,
+          gate,
+          budgets: budgetUsages(config, scan.records, now()),
+          ...(automations === undefined ? {} : { automations }),
+        }));
       }
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "stop") {
@@ -477,7 +540,12 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       const { resumedStop, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
         const scan = await readStatuses(system.stateDirectory);
         return {
-          resumedStop: await resumeController({ dataDirectory: config.dataDirectory, records: scan.records, countLabeledResources: countLabeled }),
+          resumedStop: await resumeController({
+            dataDirectory: config.dataDirectory,
+            records: scan.records,
+            unfinishedFires: (await unfinishedFires(system)).map((fire) => fire.fire_id),
+            countLabeledResources: countLabeled,
+          }),
           unreadable: scan.unreadable,
         };
       });
@@ -514,6 +582,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       if (checks.some((check) => !check.ok)) return 1;
     } else {
       const runFailures: string[] = [];
+      const automationDecisions: AutomationDecision[] = [];
       const workers = dependencies.workers ?? (command === "dry-run" ? "inline" : "detached");
       const startWorker = typeof workers === "function"
         ? workers
@@ -527,12 +596,15 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
           verifyImages: dependencies.verifyImages ?? defaultVerifyImages,
           hostResources: dependencies.hostResources ?? defaultHostResources,
           startWorker,
+          automationDecisions,
         }));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
       }
       if (system.shadow !== undefined) {
+        // What the next tick would do with each automation. Nothing was written, run, or opened.
+        if (automationDecisions.length > 0) stdout.write(`${JSON.stringify({ automations: automationDecisions })}\n`);
         const projection = await persistShadowPrediction(system);
         stdout.write(`${JSON.stringify(projection ?? system.shadow.predictedTerminalResult())}\n`);
       }
@@ -716,6 +788,19 @@ async function runEmergencyStop(input: {
         });
       }
     }
+    // Automation fires end the same way: under their run lock here, else their worker sees its preflight fail and the stop.
+    for (const fire of await unfinishedFires(system)) {
+      try {
+        const claimed = await withRunLock(runLockPath(system.stateDirectory, fire.fire_id), () => system.automation!.scheduler.stop(fire.fire_id, emergencyStopMessage(marker)));
+        if (claimed.acquired) continue;
+        owned.push(fire.fire_id);
+        await removeRunContainers(resourceRunId(fire.fire_id), input.docker).catch((error: unknown) => {
+          removalErrors.push(`fire ${fire.fire_id}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      } catch (error: unknown) {
+        failures.push({ run_id: fire.fire_id, error });
+      }
+    }
     ownedByWorkers = owned;
   };
   // The blocks this stop delivers are notified only after every pass, so a slow webhook never delays cutting
@@ -765,7 +850,10 @@ async function runEmergencyStop(input: {
     }]);
   }
   const finalScan = await readStatuses(system.stateDirectory, { quarantine: false });
-  const pending = finalScan.records.filter(isUnfinished).map((record) => record.run_id);
+  const pending = [
+    ...finalScan.records.filter(isUnfinished).map((record) => record.run_id),
+    ...(await unfinishedFires(system)).map((fire) => fire.fire_id),
+  ];
   const runs = finalScan.records
     .filter((record) => initiallyUnfinished.includes(record.run_id))
     .map((record) => ({
@@ -786,6 +874,11 @@ async function runEmergencyStop(input: {
   };
 }
 
+/** Fires still to be finished: not terminal. Stop ends them; resume is refused while any remains. */
+async function unfinishedFires(system: Pick<ControllerSystem, "automation">): Promise<FireRecord[]> {
+  return (await system.automation?.fires.list() ?? []).filter((fire) => !isTerminalFire(fire.state));
+}
+
 /** Every id a run's containers may carry: its original id and each retry's execution id. */
 function executionIdsOf(record: RunRecord): string[] {
   return [...new Set([record.run_id, ...(record.execution_ids ?? []), ...(record.request === undefined ? [] : [record.request.run_id])])];
@@ -796,6 +889,8 @@ interface TickEnvironment {
   verifyImages: (config: ControllerConfig) => Promise<void>;
   hostResources: (config: ControllerConfig) => Promise<HostResources>;
   startWorker: (runId: string) => Promise<void>;
+  /** Filled with what the automation phase decided. dry-run prints it. */
+  automationDecisions?: AutomationDecision[];
 }
 
 /**
@@ -809,6 +904,11 @@ async function gatedTick(system: ControllerSystem, config: ControllerConfig, env
   const beforeGates = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
   runFailures.push(...(await adoptRuns(system.stateDirectory, beforeGates.records, environment.startWorker, "recovery")).map(describeRunFailure));
+  // A fire whose worker died mid-preflight or mid-Issue is recovered like a started run, before the gates.
+  // dry-run reads the production fires but never works on them: a fire worker opens a real Issue.
+  const dryRun = system.shadow !== undefined;
+  const firesBeforeGates = dryRun ? [] : await system.automation?.fires.list() ?? [];
+  runFailures.push(...(await adoptFires(system.stateDirectory, firesBeforeGates, environment.startWorker, "recovery")).map(describeRunFailure));
   let beforeDispatch: StatusScan = { records: [], unreadable: [] };
   await assertDispatchGates(dispatchGateInput(system, config, environment, async () => {
     beforeDispatch = await readStatuses(system.stateDirectory);
@@ -817,9 +917,51 @@ async function gatedTick(system: ControllerSystem, config: ControllerConfig, env
   runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));
   // A queued run that lost its worker before launch already holds its slot; dispatch counts it as active.
   runFailures.push(...(await adoptRuns(system.stateDirectory, beforeDispatch.records, environment.startWorker, "launch")).map(describeRunFailure));
+  const fires = await system.automation?.fires.list() ?? [];
+  if (!dryRun) runFailures.push(...(await adoptFires(system.stateDirectory, fires, environment.startWorker, "launch")).map(describeRunFailure));
+  const reservedSlots = fires.filter((fire) => !isTerminalFire(fire.state)).map((fire) => fire.repository);
   const owned = await ownedRuns(system.stateDirectory, beforeDispatch.records);
-  const dispatched = await system.controller.dispatch({ records: beforeDispatch.records, owned, maxConcurrentRuns: config.maxConcurrentRuns });
+  // People's Issues are dispatched first; automations take only the slots left after them.
+  const dispatched = await system.controller.dispatch({ records: beforeDispatch.records, owned, maxConcurrentRuns: config.maxConcurrentRuns, reservedSlots });
   runFailures.push(...(await startWorkers(dispatched, environment.startWorker)).map(describeRunFailure));
+  if (system.automation === undefined) return;
+  const afterDispatch = await readStatuses(system.stateDirectory);
+  const ownedAfter = await ownedRuns(system.stateDirectory, afterDispatch.records);
+  const activeByRepository = new Map<string, number>();
+  let held = reservedSlots.length;
+  for (const repository of reservedSlots) activeByRepository.set(repository, (activeByRepository.get(repository) ?? 0) + 1);
+  for (const record of afterDispatch.records) {
+    if (!holdsSlot(record, ownedAfter)) continue;
+    held += 1;
+    const repository = record.request?.task.repository;
+    if (repository !== undefined) activeByRepository.set(repository, (activeByRepository.get(repository) ?? 0) + 1);
+  }
+  const evaluation = await system.automation.scheduler.evaluate({
+    ledger: system.controller.budgetLedger(afterDispatch.records),
+    slots: { free: config.maxConcurrentRuns - held, activeByRepository, repositoryBound: (repository) => system.controller.repositoryBound(repository) },
+    dryRun,
+  });
+  environment.automationDecisions?.push(...evaluation.decisions);
+  runFailures.push(...evaluation.failures.map((failure) => describeRunFailure({ run_id: failure.id, error: failure.error })));
+  runFailures.push(...(await startWorkers(evaluation.fire_ids, environment.startWorker)).map(describeRunFailure));
+}
+
+/**
+ * Starts a worker for every unfinished fire whose run lock is free. "recovery" takes fires that were in the
+ * preflight or opening the Issue; "launch" takes queued fires, which start a container, only after the gates.
+ */
+async function adoptFires(
+  stateDirectory: string,
+  fires: readonly FireRecord[],
+  startWorker: (runId: string) => Promise<void>,
+  phase: "recovery" | "launch",
+): Promise<RunFailure[]> {
+  const orphaned: string[] = [];
+  for (const fire of fires) {
+    if (isTerminalFire(fire.state) || (phase === "launch") !== (fire.state === "queued")) continue;
+    if (!await isRunLockHeld(runLockPath(stateDirectory, fire.fire_id))) orphaned.push(fire.fire_id);
+  }
+  return startWorkers(orphaned, startWorker);
 }
 
 /** A run still has work for a worker: it is not terminal (retry_wait aside), its runner is not cleaned, or its notice is pending. */
@@ -881,7 +1023,17 @@ async function startWorkers(runIds: readonly string[], startWorker: (runId: stri
 
 /** The dry-run and test worker: the run is advanced in this process, under the same run lock a worker takes. */
 async function runInlineWorker(system: ControllerSystem, runId: string): Promise<void> {
-  await withRunLock(runLockPath(system.stateDirectory, runId), () => system.controller.advance(runId));
+  await withRunLock(runLockPath(system.stateDirectory, runId), () => advanceOwned(system, runId));
+}
+
+/** A worker advances a run, or an automation fire when the id is a fire's. Both use the same run lock directory. */
+async function advanceOwned(system: Pick<ControllerSystem, "controller" | "automation">, id: string): Promise<void> {
+  if (!isFireId(id)) {
+    await system.controller.advance(id);
+    return;
+  }
+  if (system.automation === undefined) throw new Error(`No automation scheduler for fire ${id}`);
+  await system.automation.scheduler.advance(id);
 }
 
 /** Spawns a detached `run-worker` that loads the same config file. A worker that reports busy already has an owner. */
@@ -1177,7 +1329,7 @@ const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images"
 function budgetUsages(config: ControllerConfig, records: readonly RunRecord[], now: Date) {
   const budgets = config.budgets;
   if (budgets === undefined) return [];
-  return new RecordBudgetLedger({ global: budgets, repository: (repository) => budgets.per_repository[repository] ?? {} }, records)
+  return budgetLedgerFor(budgets, (repository) => budgets.per_repository[repository] ?? {}, records)
     .usages(Object.keys(budgets.per_repository), now);
 }
 

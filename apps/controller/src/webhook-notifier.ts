@@ -254,8 +254,10 @@ function summary(event: NotificationEvent, issueUrl: string | undefined): string
     case "emergency_resume":
       return "emergency stop lifted: dispatch resumes.";
     case "budget_cap_reached":
-      return `budget cap reached (${event.period} ${escape(event.period_key)}${event.repository === undefined ? "" : `, ${escape(event.repository)}`}): `
+      return `budget cap reached (${event.automation === true ? "automation " : ""}${event.period} ${escape(event.period_key)}${event.repository === undefined ? "" : `, ${escape(event.repository)}`}): `
         + `spent $${event.spent_usd.toFixed(2)} + reserved $${event.reserved_usd.toFixed(2)} of $${event.cap_usd.toFixed(2)}`;
+    case "automation_discarded":
+      return `automation ${escape(event.repository)}:${escape(event.automation_id)} did not open its Issue (${event.reason}). See controller status.`;
   }
 }
 

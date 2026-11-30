@@ -141,6 +141,19 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   a git bundle, and the host never runs git inside the source workspace.
 - A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
   branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
+- Automations (`automations` in that file) only make the controller open an Issue; the Issue then takes the normal
+  route. Nothing fires unless the host sets `budgets.automation`, and automation runs pass the same dispatch gates and
+  BudgetLedger (plus the automation cap). The tick only writes a `queued` fire record and the automation state under
+  `<data_directory>/production/`; the fire's worker runs the preflight and opens the Issue under its run lock. Under an
+  emergency stop the tick decides nothing and moves no state, the worker re-checks the stop before the preflight
+  container starts and before the Issue is opened, stop finalizes unfinished fires, and resume is refused while one remains.
+  A fire held by a dead worker during the preflight fails closed.
+- The preflight container has `--network none`, no secret (stdin, environment, or mount), uid 10001, a read-only root,
+  dropped capabilities, `no-new-privileges`, the stage limits, and the fire's run label. Its output never reaches GitHub
+  or a notification; only the exit code and a sanitized 1 KiB stderr tail stay in the controller's own state.
+- An automation Issue's text is the repository owner's template plus escaped structured values the controller read
+  from GitHub (never CI logs). An Issue counts as an automation Issue only when it carries the marker and this App's bot
+  authored it.
 - Period caps (`budgets`, UTC day and month, overall and per repository) are checked in dispatch under the tick lock.
   A run is charged to the period of its `started_at` for its whole life, retries included; an unfinished run reserves
   its task budget less `consumed_usd`. A new Issue run is dispatched only if every applicable cap keeps
@@ -166,7 +179,8 @@ stage allowlists, and the production dispatch gate rejects open egress.
 
 Credentials are never placed in command arguments, container environment, labels, images,
 artifacts, or logs. They are sent on stdin as a single JSON line to the one stage that needs them.
-Use distinct least-privilege credentials:
+Use distinct least-privilege credentials (the controller's App token also carries Actions read, for the base-branch CI
+failure trigger of automations):
 
 - GitHub App: one App, whose private key file is owner-only (mode 0600 or 0400, owned by the
   controller user, not a symbolic link). Config load checks only the path; the key is read and

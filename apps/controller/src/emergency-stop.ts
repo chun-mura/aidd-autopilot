@@ -165,13 +165,15 @@ function errorCode(error: unknown): unknown {
 export async function resumeController(input: {
   dataDirectory: string;
   records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>;
+  /** Automation fires that are not terminal yet. They count like unfinished runs. */
+  unfinishedFires?: readonly string[];
   countLabeledResources: () => Promise<number>;
   /** Test seam: runs after the last check, right before the marker is removed. */
   hooks?: { beforeRemoval?: () => Promise<void> };
 }): Promise<string | undefined> {
   const validated = await readEmergencyStopText(input.dataDirectory);
   if (validated === undefined) return undefined;
-  const unfinished = input.records.filter(isUnfinished).map((record) => record.run_id);
+  const unfinished = [...input.records.filter(isUnfinished).map((record) => record.run_id), ...(input.unfinishedFires ?? [])];
   if (unfinished.length > 0) throw new Error(`Resume refused: runs not finished: ${unfinished.join(", ")}`);
   const labeled = await input.countLabeledResources();
   if (labeled > 0) throw new Error(`Resume refused: ${labeled} labeled run resource(s) still exist`);

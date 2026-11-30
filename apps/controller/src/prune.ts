@@ -1,6 +1,6 @@
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { chargedAt, periodKey, type RunRecord } from "@aidd-autopilot/core";
+import { chargedAt, isTerminalFire, periodKey, type FireState, type RunRecord } from "@aidd-autopilot/core";
 import { isUnfinished } from "./emergency-stop.js";
 import { workspacePathFor } from "./run-paths.js";
 import { pruneNotifications } from "./webhook-notifier.js";
@@ -51,6 +51,11 @@ export interface PruneResult {
   candidates: Array<{ mode: string; run_id: string; state_changed_at: string }>;
   /** Notification sent-id markers and failure-log lines older than the cutoff that were (or would be) removed. */
   notifications: { sent: number; failures: number };
+  /**
+   * Automation fire records: terminal ones older than the cutoff go with their artifact (limits.json) and fixed
+   * copy. Unfinished fires are never touched. Fires spend nothing, so no budget period keeps them.
+   */
+  fires: { deleted: number; kept_unfinished: number; candidates: string[] };
 }
 
 type RecordView = Pick<RunRecord, "run_id" | "state" | "state_changed_at" | "started_at" | "runner_cleanup_completed" | "pending_notice"> & {
@@ -74,6 +79,7 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
     kept_unreadable: 0,
     candidates: [],
     notifications: { sent: 0, failures: 0 },
+    fires: { deleted: 0, kept_unfinished: 0, candidates: [] },
   };
   for (const mode of PRUNE_MODES) {
     const runsDirectory = join(options.dataDirectory, mode, "runs");
@@ -128,7 +134,40 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
     }
   }
   result.notifications = await pruneNotifications({ dataDirectory: options.dataDirectory, cutoffMs, dryRun: options.dryRun });
+  await pruneFires(options, cutoffMs, result);
   return result;
+}
+
+const FIRE_ID = /^fire-[A-Za-z0-9-]{1,64}$/;
+
+async function pruneFires(options: PruneOptions, cutoffMs: number, result: PruneResult): Promise<void> {
+  const mode = join(options.dataDirectory, "production");
+  const firesDirectory = join(mode, "automation-fires");
+  for (const name of await listJsonFiles(firesDirectory)) {
+    const fireId = name.slice(0, -".json".length);
+    if (!FIRE_ID.test(fireId)) continue;
+    let record: { state?: unknown; state_changed_at?: unknown } | undefined;
+    try {
+      record = JSON.parse(await readFile(join(firesDirectory, name), "utf8")) as typeof record;
+    } catch {
+      continue;
+    }
+    if (typeof record?.state !== "string" || !isTerminalFire(record.state as FireState)) {
+      result.fires.kept_unfinished += 1;
+      continue;
+    }
+    const changedAt = typeof record?.state_changed_at === "string" ? Date.parse(record.state_changed_at) : Number.NaN;
+    if (Number.isNaN(changedAt) || changedAt > cutoffMs) continue;
+    result.fires.deleted += 1;
+    result.fires.candidates.push(fireId);
+    if (options.dryRun) continue;
+    const removeTree = options.removeTree ?? ((path: string) => rm(path, { recursive: true, force: true }));
+    await removeTree(join(mode, "artifacts", fireId));
+    await removeTree(workspacePathFor(join(mode, "workspaces"), fireId));
+    await rm(join(mode, "locks", `${fireId}.lock`), { force: true });
+    await rm(join(mode, "logs", `${fireId}.log`), { force: true });
+    await rm(join(firesDirectory, name), { force: true });
+  }
 }
 
 /** Every execution of a run: the original run id, then each retry's execution id. Only safe ids are kept. */

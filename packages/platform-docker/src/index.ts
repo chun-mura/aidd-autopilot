@@ -8,6 +8,13 @@ export {
 } from "./command-runner.js";
 export { DEFAULT_PROXY_LIMITS, RunEgress, type RunEgressOptions, type StartedProxy, type ProxyLimits } from "./egress-proxy.js";
 export { readDockerHostResources, runResourceDemand, type HostResources } from "./host-capacity.js";
+export {
+  DockerPreflightRunner,
+  preflightContainerName,
+  type DockerPreflightRunnerOptions,
+  type PreflightLimits,
+  type PreflightRun,
+} from "./preflight.js";
 export { parseDockerSize, type DockerSize } from "./docker-size.js";
 export {
   PREPARED_BASE_FILE,

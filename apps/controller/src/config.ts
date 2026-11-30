@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
 import {
+  DEFAULT_HOST_AUTOMATION_LIMITS,
   DEFAULT_RUN_ARTIFACT_LIMITS,
   NOTIFICATION_EVENT_TYPES,
   type HostBudgets,
@@ -70,8 +71,14 @@ export interface ControllerConfig {
   ingestTimeoutSeconds: number;
   /** Runs that may hold a slot at once across every repository. A repository config may only narrow it. */
   maxConcurrentRuns: number;
-  /** Daily and monthly USD caps (UTC periods), overall and per repository. Absent: no period caps. */
+  /** Daily and monthly USD caps (UTC periods), overall, per repository, and for automation runs. Absent: no period caps. */
   budgets?: HostBudgets;
+  /** The most fires per hour one automation may declare. Absent: 4. */
+  automationMaxFiresPerHour?: number;
+  /** The most unfinished Issues one automation may declare. Absent: 2. */
+  automationMaxConcurrent?: number;
+  /** How late a scheduled automation slot may still fire, in minutes. Absent: 60. */
+  catchUpWindowMinutes?: number;
   /** Absent when no notification is configured. */
   notifications?: NotificationsConfig;
   limits: {
@@ -115,6 +122,9 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "max_concurrent_runs",
   "budgets",
   "notifications",
+  "automation_max_fires_per_hour",
+  "automation_max_concurrent",
+  "catch_up_window_minutes",
 ]);
 
 export async function loadConfig(path: string): Promise<ControllerConfig> {
@@ -194,6 +204,9 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     maxConcurrentRuns: optionalPositiveInteger(value.max_concurrent_runs, 1, "max_concurrent_runs"),
     ...(budgets === undefined ? {} : { budgets }),
     ...(notifications === undefined ? {} : { notifications }),
+    automationMaxFiresPerHour: boundedInteger(value.automation_max_fires_per_hour, DEFAULT_HOST_AUTOMATION_LIMITS.max_fires_per_hour, 1, 12, "automation_max_fires_per_hour"),
+    automationMaxConcurrent: boundedInteger(value.automation_max_concurrent, DEFAULT_HOST_AUTOMATION_LIMITS.max_concurrent, 1, 5, "automation_max_concurrent"),
+    catchUpWindowMinutes: boundedInteger(value.catch_up_window_minutes, DEFAULT_CATCH_UP_WINDOW_MINUTES, 1, 24 * 60, "catch_up_window_minutes"),
     limits: {
       max_usd: optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task"),
       max_wall_clock_seconds: optionalPositiveInteger(value.max_wall_clock_seconds, 7200, "max_wall_clock_seconds"),
@@ -416,12 +429,16 @@ function isCalendarDate(value: string): boolean {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
-/** `budgets: { daily_usd?, monthly_usd?, per_repository?: { "<owner/repo>": { daily_usd?, monthly_usd? } } }` */
+/**
+ * `budgets: { daily_usd?, monthly_usd?, per_repository?: { "<owner/repo>": { daily_usd?, monthly_usd? } },
+ * automation?: { daily_usd?, monthly_usd? } }`
+ */
 function hostBudgets(value: unknown, repositories: readonly string[]): HostBudgets {
   if (!isRecord(value)) throw new Error("budgets must be an object");
   for (const key of Object.keys(value)) {
-    if (!["daily_usd", "monthly_usd", "per_repository"].includes(key)) throw new Error(`budgets has unknown key: ${key}`);
+    if (!["daily_usd", "monthly_usd", "per_repository", "automation"].includes(key)) throw new Error(`budgets has unknown key: ${key}`);
   }
+  const automation = value.automation === undefined ? undefined : periodCaps(value.automation, "budgets.automation");
   const perRepository = value.per_repository ?? {};
   if (!isRecord(perRepository)) throw new Error("budgets.per_repository must be an object");
   const repositoryCaps: Record<string, PeriodCaps> = {};
@@ -429,7 +446,11 @@ function hostBudgets(value: unknown, repositories: readonly string[]): HostBudge
     if (!repositories.includes(repository)) throw new Error(`budgets.per_repository names an unconfigured repository: ${repository}`);
     repositoryCaps[repository] = periodCaps(caps, `budgets.per_repository.${repository}`);
   }
-  return { ...periodCaps({ daily_usd: value.daily_usd, monthly_usd: value.monthly_usd }, "budgets"), per_repository: repositoryCaps };
+  return {
+    ...periodCaps({ daily_usd: value.daily_usd, monthly_usd: value.monthly_usd }, "budgets"),
+    per_repository: repositoryCaps,
+    ...(automation === undefined ? {} : { automation }),
+  };
 }
 
 function periodCaps(value: unknown, name: string): PeriodCaps {
@@ -499,6 +520,14 @@ function optionalPositiveNumber(value: unknown, fallback: number, name: string):
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) throw new Error(`${name} must be a positive number`);
   return value;
+}
+
+export const DEFAULT_CATCH_UP_WINDOW_MINUTES = 60;
+
+function boundedInteger(value: unknown, fallback: number, min: number, max: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) throw new Error(`${name} must be an integer from ${min} to ${max}`);
+  return value as number;
 }
 
 function optionalPositiveInteger(value: unknown, fallback: number, name: string): number {
