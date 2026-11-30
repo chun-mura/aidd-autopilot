@@ -76,6 +76,8 @@ export interface ControllerDependencies {
     pullRequests: PullRequestSource;
     /** The host policy. A repository config that declares `follow_up` narrows it. */
     policy: FollowUpPolicy;
+    /** Where a skipped ledger is reported. Defaults to stderr. */
+    warn?: (message: string) => void;
   };
   /**
    * The host's period caps. A new Issue run is dispatched only when it fits every cap that applies, and its
@@ -189,69 +191,109 @@ export class Controller {
     const followUps = this.dependencies.followUps;
     if (followUps === undefined) return [];
     const dispatched: string[] = [];
-    for (const stored of await followUps.ledger.list()) {
-      let ledger = reconcileLedger(stored, records);
-      if (ledger !== stored) await followUps.ledger.save(ledger);
-      if (ledger.halted !== undefined || ledger.closed !== undefined) continue;
-      if (followUpRecordsOf(ledger, records).some((record) => !isTerminalState(record.state) || record.pending_notice !== undefined)) continue;
-      const policy = this.followUpPolicy(ledger.repository);
-      if (policy === undefined) continue;
-      const now = this.now();
-      if (ledger.last_polled_at !== undefined && now.getTime() - Date.parse(ledger.last_polled_at) < policy.poll_interval_seconds * 1000) continue;
-      if (slots.free() <= 0 || !slots.fits(ledger.repository)) continue;
-      const pullRequest = await followUps.pullRequests.readPullRequest(ledger.repository, ledger.number);
-      const reviews = pullRequest.state === "open" && policy.review
-        ? await followUps.pullRequests.listChangesRequestedReviews(ledger.repository, ledger.number)
-        : [];
-      const decision = decideFollowUp({
-        ledger,
-        pullRequest,
-        reviews,
-        policy,
-        committedUsd: committedUsd(ledger, records),
-        taskMaxUsd: this.taskLimits(ledger.repository).max_usd,
-      });
-      const polled = now.toISOString();
-      switch (decision.kind) {
-        case "close":
-          ledger = { ...ledger, closed: { at: polled }, last_polled_at: polled };
-          break;
-        case "wait":
-          continue;
-        case "idle":
-          ledger = { ...ledger, last_polled_at: polled };
-          break;
-        case "halt":
-          ledger = await this.notifyOnce(ledger, haltKey(ledger, decision.reason), haltMessage(decision.reason, policy));
-          ledger = { ...ledger, halted: { reason: decision.reason, at: polled }, last_polled_at: polled };
-          break;
-        case "conflict":
-          ledger = { ...(await this.notifyOnce(ledger, decision.key, CONFLICT_MESSAGE)), last_polled_at: polled };
-          break;
-        case "dispatch": {
-          // The period caps hold a follow-up like a new Issue run. Its events stay unprocessed for a later poll.
-          const budget = await budgets.check({ repository: ledger.repository, origin: { kind: "follow_up" }, requested_usd: decision.max_usd, now });
-          if (!budget.allowed) {
-            await this.notifyBudgetCaps(budget.reached, now, emitted);
-            ledger = { ...ledger, last_polled_at: polled };
-            break;
-          }
-          const queued = await this.recordFollowUp(ledger, pullRequest, { ...decision, max_usd: budget.max_usd });
-          budgets.add(queued);
-          const runId = queued.run_id;
-          ledger = {
-            ...ledger,
-            runs: [...ledger.runs, { run_id: runId, event_ids: decision.event_ids }],
-            last_polled_at: polled,
-          };
-          slots.take(ledger.repository);
-          dispatched.push(runId);
-          break;
-        }
+    let ledgers: FollowUpLedger[];
+    try {
+      ledgers = await followUps.ledger.list();
+    } catch (error: unknown) {
+      this.warnFollowUp(errorMessage("Follow-up ledgers could not be listed; no follow-up this tick", error));
+      return [];
+    }
+    for (const stored of ledgers) {
+      // A ledger of a repository this host does not serve (removed from config) is left unread and unchanged.
+      if (this.dependencies.modelDataPolicy(stored.repository) === undefined) continue;
+      // One pull request's failure never holds the others or the Issues dispatched after follow-ups.
+      try {
+        await this.followUpLedger(stored, records, slots, budgets, emitted, dispatched);
+      } catch (error: unknown) {
+        this.warnFollowUp(errorMessage(`Follow-up for ${stored.repository}#${stored.number} skipped this tick`, error));
       }
-      await followUps.ledger.save(ledger);
     }
     return dispatched;
+  }
+
+  /** Polls one ledger's pull request and records what it decides. A dispatched run id is pushed as soon as it is recorded. */
+  private async followUpLedger(
+    stored: FollowUpLedger,
+    records: readonly RunRecord[],
+    slots: { free: () => number; fits: (repository: string) => boolean; take: (repository: string) => void },
+    budgets: RecordBudgetLedger,
+    emitted: Set<string>,
+    dispatched: string[],
+  ): Promise<void> {
+    const followUps = this.dependencies.followUps!;
+    let ledger = reconcileLedger(stored, records);
+    if (ledger !== stored) await followUps.ledger.save(ledger);
+    if (ledger.closed !== undefined) return;
+    const policy = this.followUpPolicy(ledger.repository);
+    const now = this.now();
+    const interval = (policy ?? followUps.policy).poll_interval_seconds;
+    if (ledger.last_polled_at !== undefined && now.getTime() - Date.parse(ledger.last_polled_at) < interval * 1000) return;
+    // A halted pull request starts nothing more, but it is still watched until it closes, so prune and status see it end.
+    if (ledger.halted !== undefined) {
+      const pullRequest = await followUps.pullRequests.readPullRequest(ledger.repository, ledger.number);
+      const polled = now.toISOString();
+      const open = pullRequest.state === "open" && !pullRequest.merged;
+      await followUps.ledger.save({ ...ledger, ...(open ? {} : { closed: { at: polled } }), last_polled_at: polled });
+      return;
+    }
+    if (followUpRecordsOf(ledger, records).some((record) => !isTerminalState(record.state) || record.pending_notice !== undefined)) return;
+    if (policy === undefined) return;
+    if (slots.free() <= 0 || !slots.fits(ledger.repository)) return;
+    const pullRequest = await followUps.pullRequests.readPullRequest(ledger.repository, ledger.number);
+    const reviews = pullRequest.state === "open" && policy.review
+      ? await followUps.pullRequests.listChangesRequestedReviews(ledger.repository, ledger.number)
+      : [];
+    const decision = decideFollowUp({
+      ledger,
+      pullRequest,
+      reviews,
+      policy,
+      committedUsd: committedUsd(ledger, records),
+      taskMaxUsd: this.taskLimits(ledger.repository).max_usd,
+    });
+    const polled = now.toISOString();
+    switch (decision.kind) {
+      case "close":
+        ledger = { ...ledger, closed: { at: polled }, last_polled_at: polled };
+        break;
+      case "wait":
+        return;
+      case "idle":
+        ledger = { ...ledger, last_polled_at: polled };
+        break;
+      case "halt":
+        ledger = await this.notifyOnce(ledger, haltKey(ledger, decision.reason), haltMessage(decision.reason, policy));
+        ledger = { ...ledger, halted: { reason: decision.reason, at: polled }, last_polled_at: polled };
+        break;
+      case "conflict":
+        ledger = { ...(await this.notifyOnce(ledger, decision.key, CONFLICT_MESSAGE)), last_polled_at: polled };
+        break;
+      case "dispatch": {
+        // The period caps hold a follow-up like a new Issue run. Its events stay unprocessed for a later poll.
+        const budget = await budgets.check({ repository: ledger.repository, origin: { kind: "follow_up" }, requested_usd: decision.max_usd, now });
+        if (!budget.allowed) {
+          await this.notifyBudgetCaps(budget.reached, now, emitted);
+          ledger = { ...ledger, last_polled_at: polled };
+          break;
+        }
+        const queued = await this.recordFollowUp(ledger, pullRequest, { ...decision, max_usd: budget.max_usd });
+        budgets.add(queued);
+        const runId = queued.run_id;
+        ledger = {
+          ...ledger,
+          runs: [...ledger.runs, { run_id: runId, event_ids: decision.event_ids }],
+          last_polled_at: polled,
+        };
+        slots.take(ledger.repository);
+        dispatched.push(runId);
+        break;
+      }
+    }
+    await followUps.ledger.save(ledger);
+  }
+
+  private warnFollowUp(message: string): void {
+    (this.dependencies.followUps?.warn ?? ((text: string) => process.stderr.write(`${text}\n`)))(message);
   }
 
   /** Posts a fixed comment on the ledger's pull request once per key. GitHub dedups by the marker as well. */
@@ -1077,6 +1119,8 @@ export class Controller {
       }
     }
     await this.notifyBlocked(record, message);
+    // Like an Issue run's block: the notification carries only the code's fixed text, never the model's message.
+    await this.notifyRunBlocked(record, request.task, result.status === "failed" ? "workflow_failed" : "workflow_blocked");
     await this.dependencies.store.save({
       ...transition(record, { type: "result_received", status: result.status === "failed" ? "failed" : "blocked" }, this.now()),
       block_reason: message,

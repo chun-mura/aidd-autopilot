@@ -228,7 +228,7 @@ controller は同じ PR の branch に修正の commit を足す run (follow-up 
 - follow-up run が止まった (`blocked`・`failed`・質問) ときは PR にコメントする。Issue のラベルは変えない (`aidd:done` のまま)。
   実行中は PR に `aidd:running` が付く
 - 上限: PR ごとに3回 (`max_runs_per_pull_request`)、合計 `max_usd_per_task` 分の予算 (`max_usd_per_pull_request`)、連続2回の失敗 (`max_consecutive_failures`)。
-  どれかに達すると PR にコメントを1回書き、その PR では以後起動しない
+  どれかに達すると PR にコメントを1回書き、その PR では以後起動しない。止まった PR も閉じたかどうかは同じ間隔で読み、閉じたら台帳を閉じる (prune の対象になる)
 - PR が base とコンフリクトしている (`mergeable_state` が `dirty`) ときは起動せず、人に解消を頼むコメントを書く (先頭と base の組み合わせごとに1回)
 - 止まった PR を再開するコマンドは無い。再開するには、その PR の台帳のファイルを消す (回数・予算・処理済みの review も消えるので、
   消した後は既存の「変更を求める」review でも再び起動しうる)

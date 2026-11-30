@@ -114,11 +114,11 @@ export class GitHubPullRequestSource implements PullRequestSource {
     const parameters = { ...this.repository(repository), issue_number: number };
     const marker = markerFor(idempotencyKey);
     const existing = await this.paginate<GitHubComment>("/repos/{owner}/{repo}/issues/{issue_number}/comments", parameters);
-    if (existing.some((comment) => comment.body?.includes(marker) === true)) return;
+    if (existing.some((comment) => postedWith(comment, marker))) return;
     await this.transport.request({
       method: "POST",
       path: "/repos/{owner}/{repo}/issues/{issue_number}/comments",
-      parameters: { ...parameters, body: `${body}\n\n${AGENT_MARKER} ${marker}` },
+      parameters: { ...parameters, body: withMarker(body, marker) },
     });
   }
 
@@ -126,11 +126,11 @@ export class GitHubPullRequestSource implements PullRequestSource {
     const parameters = { ...this.repository(repository), pull_number: number };
     const marker = markerFor(idempotencyKey);
     const existing = await this.paginate<GitHubComment>("/repos/{owner}/{repo}/pulls/{pull_number}/comments", parameters);
-    if (existing.some((comment) => comment.body?.includes(marker) === true)) return;
+    if (existing.some((comment) => postedWith(comment, marker))) return;
     await this.transport.request({
       method: "POST",
       path: "/repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies",
-      parameters: { ...parameters, comment_id: commentId, body: `${body}\n\n${AGENT_MARKER} ${marker}` },
+      parameters: { ...parameters, comment_id: commentId, body: withMarker(body, marker) },
     });
   }
 
@@ -194,6 +194,19 @@ export class GitHubPullRequestSource implements PullRequestSource {
 
 function isTrustedAssociation(association: string | undefined): boolean {
   return association === "OWNER" || association === "MEMBER" || association === "COLLABORATOR";
+}
+
+/**
+ * The body as posted: any HTML comment opener in the text (model rationale, review quotes) is broken up, so the only
+ * marker in a posted comment is the one appended here, on its last line.
+ */
+function withMarker(body: string, marker: string): string {
+  return `${body.replace(/<!--/g, "<! --")}\n\n${AGENT_MARKER} ${marker}`;
+}
+
+/** A comment counts as posted for a key only when it ends with that key's marker line, as withMarker writes it. */
+function postedWith(comment: GitHubComment, marker: string): boolean {
+  return comment.body?.trimEnd().endsWith(`${AGENT_MARKER} ${marker}`) === true;
 }
 
 function markerFor(idempotencyKey: string): string {

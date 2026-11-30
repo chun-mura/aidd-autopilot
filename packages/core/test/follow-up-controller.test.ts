@@ -15,6 +15,8 @@ import {
   PullRequestHeadMovedError,
   type FollowUpLedger,
   type HostBudgets,
+  type NotificationEvent,
+  type Notifier,
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
@@ -78,6 +80,9 @@ function system(options: {
   ledgers?: MemoryLedgerStore;
   repositoryConfig?: (repository: string) => RepositoryConfigResolution;
   budgets?: HostBudgets;
+  /** Repositories with a model data policy (configured ones). Default: all. */
+  configured?: string[];
+  notifier?: Notifier;
 } = {}) {
   const store = new MemoryRunStore();
   const issues = new RecordingIssues();
@@ -89,6 +94,7 @@ function system(options: {
   const runner = options.runner ?? new FakeRunnerLauncher((run: { run_id: string }) => result(run.run_id));
   let sequence = 1;
   let stopChecks = 0;
+  const warnings: string[] = [];
   const controller = new Controller({
     issue: issues,
     runner,
@@ -103,8 +109,11 @@ function system(options: {
     },
     limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 },
     workspace: (_task, runId) => ({ branch: `aidd/${runId}`, artifact_dir: `/artifacts/${runId}` }),
-    modelDataPolicy: () => ({ classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" }),
-    followUps: { ledger: ledgers, pullRequests, policy: defaultFollowUpPolicy(5) },
+    modelDataPolicy: (repository) => options.configured !== undefined && !options.configured.includes(repository)
+      ? undefined
+      : { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" },
+    followUps: { ledger: ledgers, pullRequests, policy: defaultFollowUpPolicy(5), warn: (message) => warnings.push(message) },
+    ...(options.notifier === undefined ? {} : { notifier: options.notifier }),
     ...(options.repositoryConfig === undefined ? {} : { repositoryConfig: options.repositoryConfig }),
     ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
     emergencyStop: async () => {
@@ -114,7 +123,7 @@ function system(options: {
     createRunId: () => `run-${++sequence}`,
     now: () => NOW,
   });
-  return { controller, store, issues, ledgers, pullRequests, artifacts, runner };
+  return { controller, store, issues, ledgers, pullRequests, artifacts, runner, warnings };
 }
 
 function withReview(pullRequests: FakePullRequestSource): void {
@@ -227,12 +236,14 @@ describe("follow-up dispatch", () => {
   });
 
   it("never starts the same event twice when the ledger write failed after the RunRecord was saved", async () => {
-    const { controller, ledgers, pullRequests, store } = system();
+    const { controller, ledgers, pullRequests, store, warnings } = system();
     withReview(pullRequests);
     await ledgers.save(autopilotLedger());
     ledgers.failSaves = 1;
 
-    await expect(dispatchAll(controller)).rejects.toThrow("ledger write failed");
+    // The recorded run still goes to a worker; the failed ledger write is reported, not thrown.
+    expect(await dispatchAll(controller)).toEqual(["run-2"]);
+    expect(warnings).toEqual([expect.stringContaining("ledger write failed")]);
     expect(store.all().map((record) => record.run_id)).toEqual(["run-2"]);
 
     // The run finished, and its RunRecord is all that names its event.
@@ -276,6 +287,49 @@ describe("follow-up dispatch", () => {
     expect(ledgers.get("owner/repo", 12)?.halted).toEqual({ reason: "max_runs", at: NOW.toISOString() });
     expect(await dispatchAll(controller)).toEqual([]);
     expect(pullRequests.comments).toEqual([{ number: 12, body: expect.stringContaining("上限 (3 回)"), key: "follow-up-halted:owner/repo#12:max_runs" }]);
+  });
+
+  it("keeps dispatching queued Issues when one ledger's pull request cannot be read", async () => {
+    const { controller, ledgers, pullRequests, issues, warnings } = system();
+    pullRequests.readPullRequest = async () => { throw new Error("GitHub 502"); };
+    await ledgers.save(autopilotLedger());
+    issues.queued = [{ provider: "github", repository: "owner/repo", issue_number: 30 }];
+
+    const dispatched = await dispatchAll(controller, [], 2);
+
+    expect(dispatched).toHaveLength(1);
+    expect(warnings).toEqual([expect.stringContaining("owner/repo#12 skipped this tick")]);
+    expect(warnings[0]).toContain("GitHub 502");
+  });
+
+  it("leaves a ledger of an unconfigured repository unread and goes on with the rest", async () => {
+    const { controller, ledgers, pullRequests, store } = system({ configured: ["owner/repo"] });
+    withReview(pullRequests);
+    await ledgers.save(autopilotLedger({ repository: "owner/removed", number: 99 }));
+    await ledgers.save(autopilotLedger());
+
+    expect(await dispatchAll(controller)).toEqual(["run-2"]);
+    expect(pullRequests.calls).not.toContain("read:99");
+    expect(ledgers.get("owner/removed", 99)).toEqual(autopilotLedger({ repository: "owner/removed", number: 99 }));
+    expect(store.records.get("run-2")?.follow_up?.pull_request.number).toBe(12);
+  });
+
+  it("still closes a halted ledger once its pull request is merged, and dispatches nothing for it", async () => {
+    const { controller, ledgers, pullRequests, store } = system();
+    withReview(pullRequests);
+    const halted = autopilotLedger({ halted: { reason: "max_runs", at: "2026-11-29T00:00:00.000Z" } });
+    await ledgers.save(halted);
+
+    expect(await dispatchAll(controller)).toEqual([]);
+    expect(ledgers.get("owner/repo", 12)).toMatchObject({ halted: halted.halted, last_polled_at: NOW.toISOString() });
+    expect(ledgers.get("owner/repo", 12)?.closed).toBeUndefined();
+
+    pullRequests.pullRequests.set(12, autopilotPullRequest({ state: "closed", merged: true }));
+    await ledgers.save(withoutPoll(ledgers.get("owner/repo", 12)!));
+    expect(await dispatchAll(controller)).toEqual([]);
+    expect(ledgers.get("owner/repo", 12)?.closed).toEqual({ at: NOW.toISOString() });
+    expect(store.records.size).toBe(0);
+    expect(pullRequests.comments).toEqual([]);
   });
 
   it("comments on a conflict once per head and base, and starts nothing", async () => {
@@ -379,6 +433,20 @@ describe("follow-up worker", () => {
     expect(f.pullRequests.comments).toEqual([expect.objectContaining({ body: expect.stringContaining("verification failed") })]);
     expect(f.pullRequests.calls).toContain("running:12:false");
     expect(f.issues.calls).toEqual([]);
+  });
+
+  it("sends the blocked notification with the fixed code text, not the model's message", async () => {
+    const events: NotificationEvent[] = [];
+    const f = await dispatched({
+      notifier: { notify: async (event) => { events.push(event); } },
+      result: (runId) => ({ schema_version: 1, run_id: runId, status: "failed", finished_at: NOW.toISOString(), artifacts: { message: "model text" } }),
+    });
+
+    await f.controller.advance(f.runId);
+
+    expect(f.store.records.get(f.runId)?.state).toBe("failed");
+    expect(events).toEqual([expect.objectContaining({ type: "blocked", id: `${f.runId}:blocked`, reason_code: "workflow_failed" })]);
+    expect(JSON.stringify(events)).not.toContain("model text");
   });
 
   it("starts nothing and gives the event back when the head moved after dispatch", async () => {

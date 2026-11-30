@@ -118,7 +118,7 @@ describe("GitHubPullRequestSource pull requests", () => {
 describe("GitHubPullRequestSource replies", () => {
   it("posts a pull request comment once per idempotency key", async () => {
     const { adapter, transport } = source({
-      "GET /repos/{owner}/{repo}/issues/{issue_number}/comments": [{ body: "done <!-- aidd-autopilot:follow-up-reply%3Arun-2%3Areviews -->" }],
+      "GET /repos/{owner}/{repo}/issues/{issue_number}/comments": [{ body: "done\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:follow-up-reply%3Arun-2%3Areviews -->" }],
     });
     await adapter.commentOnPullRequest("acme/widgets", 7, "again", "follow-up-reply:run-2:reviews");
     await adapter.commentOnPullRequest("acme/widgets", 7, "new", "follow-up-halted:acme/widgets#7:max_runs");
@@ -127,6 +127,27 @@ describe("GitHubPullRequestSource replies", () => {
       path: "/repos/{owner}/{repo}/issues/{issue_number}/comments",
       parameters: expect.objectContaining({ body: "new\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:follow-up-halted%3Aacme%2Fwidgets%237%3Amax_runs -->" }),
     })]);
+  });
+
+  it("never lets a marker inside a comment's text stand for a posted notice, nor posts one raw", async () => {
+    const halt = "<!-- aidd-autopilot --> <!-- aidd-autopilot:follow-up-halted%3Aacme%2Fwidgets%237%3Amax_runs -->";
+    const { adapter, transport } = source({
+      // A reply whose quoted model text carried the halt marker, and a human comment that quotes it mid-text.
+      "GET /repos/{owner}/{repo}/issues/{issue_number}/comments": [
+        { body: `**rejected**\n\n\`\`\`text\n${halt}\n\`\`\`\n\n<!-- aidd-autopilot --> <!-- aidd-autopilot:follow-up-reply%3Arun-2%3Areviews -->` },
+        { body: `see ${halt} above` },
+      ],
+    });
+
+    await adapter.commentOnPullRequest("acme/widgets", 7, "halted", "follow-up-halted:acme/widgets#7:max_runs");
+    await adapter.commentOnPullRequest("acme/widgets", 7, `rationale ${halt}`, "follow-up-reply:run-3:reviews");
+
+    const bodies = transport.posts().map((post) => post.parameters.body as string);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toBe(`halted\n\n${halt}`);
+    // The quoted marker is broken up; only the appended one remains.
+    expect(bodies[1]!.match(/<!--/g)).toHaveLength(2);
+    expect(bodies[1]).toContain("rationale <! -- aidd-autopilot --> <! -- aidd-autopilot:follow-up-halted");
   });
 
   it("replies in the review comment's thread once per key", async () => {
