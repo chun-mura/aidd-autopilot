@@ -28,7 +28,7 @@ PATTERN="(/Users/|/home/)${SLASH_FIRST}${SLASH_REST}|-Users-[A-Za-z0-9]+"
 ALLOWED_NAMES='user|someone|runner|workflow|coordinator'
 # The vendored superpowers is a byte-for-byte copy of a third-party repository (check-vendor.sh rejects
 # any edit), and its paths name that project's authors, not ours. The vendored aidd is a byte-for-byte copy
-# too: from 0.122.0 its own path-leak tests carry made-up home paths as fixtures (/Users/alice), it cannot
+# too: from 0.122.0 its own path-leak tests carry made-up home paths as fixtures (/Users/<name>), it cannot
 # be edited here, and the aidd repository runs its own check on them.
 EXCLUDED=(':(exclude,top)image/vendor/superpowers' ':(exclude,top)image/vendor/aidd')
 
