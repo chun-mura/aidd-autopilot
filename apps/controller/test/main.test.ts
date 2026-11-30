@@ -10,7 +10,8 @@ import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { testGitHubApp, testGitHubAppKeyPem } from "../../../fixtures/github-app.js";
 import { loadConfig, readGitHubAppPrivateKey, type ControllerConfig } from "../src/config.js";
-import { readPreparedBase } from "@aidd-autopilot/platform-docker";
+import { readPreparedBase, writeRunProgress } from "@aidd-autopilot/platform-docker";
+import { workspacePathFor } from "../src/run-paths.js";
 import { adoptRuns, composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, runCli, runNeedsWorker, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 import { runLockPath, withRunLock } from "../src/run-worker.js";
 
@@ -579,6 +580,57 @@ describe("production command gate", () => {
     const statusExitCode = await runCli(["status", "--json"], { load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, stdout: status.stream, stderr: captureStream().stream });
     expect(statusExitCode).toBe(0);
     expect(JSON.parse(status.text()).map((record: { run_id: string }) => record.run_id)).toEqual(["run-healthy"]);
+  });
+
+  it("shows each live run's stage and its elapsed time from the runner parent's progress file, and unknown otherwise", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-status-stage-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    const liveRecord = (runId: string, executionId: string) => ({
+      run_id: runId,
+      state: "running",
+      state_changed_at: "2026-11-30T11:00:00.000Z",
+      started_at: "2026-11-30T11:00:00.000Z",
+      attempt: 1,
+      workflow: { id: "aidd", version: "1" },
+      runner_image_digest: `sha256:${"a".repeat(64)}`,
+      adapter_versions: {},
+      request: { run_id: executionId, task: { provider: "github", repository: "owner/repo", issue_number: 79 } },
+    });
+    await writeFile(join(stateDirectory, "run-known.json"), JSON.stringify(liveRecord("run-known", "exec-known")), { mode: 0o600 });
+    await writeFile(join(stateDirectory, "run-invalid.json"), JSON.stringify(liveRecord("run-invalid", "exec-invalid")), { mode: 0o600 });
+    await writeFile(join(stateDirectory, "run-absent.json"), JSON.stringify(liveRecord("run-absent", "exec-absent")), { mode: 0o600 });
+    const workspaces = join(directory, "production", "workspaces");
+    await mkdir(workspacePathFor(workspaces, "exec-known"), { recursive: true });
+    await writeRunProgress(workspacePathFor(workspaces, "exec-known"), { stage: "agent", started_at: "2026-11-30T11:45:00.000Z" });
+    await mkdir(workspacePathFor(workspaces, "exec-invalid"), { recursive: true });
+    await writeFile(join(workspacePathFor(workspaces, "exec-invalid"), "progress.json"), "{\"stage\":\"implement\"}");
+    const cli = async (arguments_: string[]) => {
+      const stdout = captureStream();
+      const exitCode = await runCli(arguments_, {
+        load: async () => config, verifyImages: imagesPinned, hostResources: hostFits,
+        now: () => new Date("2026-11-30T12:00:00.000Z"), stdout: stdout.stream, stderr: captureStream().stream,
+      });
+      return { exitCode, text: stdout.text() };
+    };
+
+    const json = await cli(["status", "--json"]);
+    expect(json.exitCode).toBe(0);
+    const progressById = Object.fromEntries((JSON.parse(json.text) as Array<{ run_id: string; progress: unknown }>).map((record) => [record.run_id, record.progress]));
+    expect(progressById).toEqual({
+      "run-known": { stage: "agent", stage_started_at: "2026-11-30T11:45:00.000Z", stage_elapsed_seconds: 900 },
+      "run-invalid": null,
+      "run-absent": null,
+    });
+
+    const table = await cli(["status"]);
+    expect(table.exitCode).toBe(0);
+    const row = (runId: string) => table.text.split("\n").find((line) => line.includes(runId));
+    expect(row("run-known")).toMatch(/running\s+agent\s+15m\s+1h00m/);
+    expect(row("run-invalid")).toMatch(/running\s+不明\s+不明/);
+    expect(row("run-absent")).toMatch(/running\s+不明\s+不明/);
   });
 
   it("checks the ruleset on each repository's resolved base branch and skips invalid configs", async () => {

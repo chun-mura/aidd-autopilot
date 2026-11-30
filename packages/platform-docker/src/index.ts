@@ -23,6 +23,7 @@ export {
   readPreparedBase,
   type PreparedBase,
 } from "./prepared-base.js";
+export { RUN_PROGRESS_FILE, readRunProgress, writeRunProgress, type RunProgress } from "./run-progress.js";
 export {
   RUN_ID_LABEL,
   RUN_STAGES,

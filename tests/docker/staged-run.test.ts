@@ -10,6 +10,8 @@ import { prepareBaseBundle } from "../../apps/controller/src/main.js";
 import { reviewRiskOutcome } from "../../packages/core/src/index.js";
 import {
   RUN_ID_LABEL,
+  RUN_PROGRESS_FILE,
+  readRunProgress,
   runDocker,
   StagedDockerRunner,
   teardownRun,
@@ -126,6 +128,9 @@ describe.skipIf(!enabled)("staged run on real Docker", () => {
     expect(JSON.stringify(limits)).not.toMatch(/"Env"/);
     expect(((agentHostConfig.CapAdd ?? []) as string[]).map((name) => name.replace(/^CAP_/, "")).sort()).toEqual(["SETGID", "SETUID"]);
     expect(JSON.stringify(limits)).not.toContain(MODEL_SECRET);
+    // The runner parent left the last stage it started in the workspace, outside every container mount.
+    expect(await readRunProgress(prepared.directory)).toMatchObject({ stage: "publish" });
+    expect(await readdir(artifactDirectory)).not.toContain(RUN_PROGRESS_FILE);
 
     const listed = await runDocker({}, ["ps", "-aq", "--filter", `label=${RUN_ID_LABEL}=${resourceNameFor(runId)}`]);
     expect(listed.stdout.trim()).toBe("");

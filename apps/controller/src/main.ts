@@ -56,6 +56,7 @@ import {
   StagedDockerRunner,
   countLabeledRunResources,
   readDockerHostResources,
+  readRunProgress,
   removeRunContainers,
   resourceRunId,
   type DockerOptions,
@@ -66,7 +67,7 @@ import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 import { assertDispatchGates, evaluateDispatchGates, firstRefusedGate, localDispatchGates, type DispatchGateInput } from "./dispatch-gates.js";
 import { diagnose, doctorExitCode, renderDoctor, type DoctorEnvironment } from "./doctor.js";
 import { runInit, type InitPrompt } from "./init.js";
-import { renderStatusReport } from "./status-report.js";
+import { isLiveRun, renderStatusReport, stageProgressOf, type StageProgress } from "./status-report.js";
 import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
 import { pruneTerminalRuns } from "./prune.js";
 import { buildRunReport, parseReportArguments, renderRunReportMarkdown } from "./run-report.js";
@@ -551,11 +552,16 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     if (command === "status") {
       const stop = await readEmergencyStop(config.dataDirectory);
       const scan = await readStatuses(system.stateDirectory);
+      const now = dependencies.now ?? (() => new Date());
+      const progress = await readLiveProgress(scan.records, join(config.dataDirectory, "production", "workspaces"));
       if (statusOptions!.json) {
         if (stop !== undefined) stderr.write(`Emergency stop active since ${stop.stopped_at}: ${stop.reason}\n`);
-        stdout.write(`${JSON.stringify(scan.records)}\n`);
+        const at = now();
+        stdout.write(`${JSON.stringify(scan.records.map((record) => {
+          const stage = stageProgressOf(record, progress, at);
+          return stage === undefined ? record : { ...record, progress: stage };
+        }))}\n`);
       } else {
-        const now = dependencies.now ?? (() => new Date());
         const gate = await firstRefusedGate(localDispatchGates({
           config,
           verifyImages: dependencies.verifyImages ?? defaultVerifyImages,
@@ -568,7 +574,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
           .filter((ledger) => ledger.halted !== undefined && ledger.closed === undefined)
           .map((ledger) => ({ repository: ledger.repository, number: ledger.number, reason: ledger.halted!.reason }));
         stdout.write(renderStatusReport({
-          records: scan.records, now: now(), emergencyStop: stop, gate, haltedPullRequests, budgets: budgetUsages(config, scan.records, now()),
+          records: scan.records, now: now(), emergencyStop: stop, gate, haltedPullRequests, budgets: budgetUsages(config, scan.records, now()), progress,
           ...(config.knowledgeProposals === true && system.knowledgePullRequests !== undefined
             ? { knowledgePullRequests: await openKnowledgePullRequests(system.knowledgePullRequests, config.repositories) }
             : {}),
@@ -1403,6 +1409,22 @@ function budgetUsages(config: ControllerConfig, records: readonly RunRecord[], n
   if (budgets === undefined) return [];
   return budgetLedgerFor(budgets, (repository) => budgets.per_repository[repository] ?? {}, records)
     .usages(Object.keys(budgets.per_repository), now);
+}
+
+/**
+ * The progress file the runner parent wrote in each live run's workspace. The path comes from the execution id,
+ * the way the controller created the workspace, not from the record. A run whose file is absent or invalid is left
+ * out, and status shows it as unknown.
+ */
+async function readLiveProgress(records: readonly RunRecord[], workspaceRoot: string): Promise<Map<string, StageProgress>> {
+  const progress = new Map<string, StageProgress>();
+  for (const record of records) {
+    const executionId = record.request?.run_id;
+    if (!isLiveRun(record) || typeof executionId !== "string") continue;
+    const entry = await readRunProgress(workspacePathFor(workspaceRoot, executionId));
+    if (entry !== undefined) progress.set(record.run_id, entry);
+  }
+  return progress;
 }
 
 /** Parses the optional `--json` flag of `status`. Returns undefined for anything else. */

@@ -7,8 +7,10 @@ import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { isPermanentFailure } from "@aidd-autopilot/core";
 import {
   EmergencyStopError,
+  RUN_PROGRESS_FILE,
   RuntimeUnavailableError,
   StagedDockerRunner,
+  readRunProgress,
   type CommandInvocation,
   type CommandResult,
   type CommandRunner,
@@ -69,6 +71,8 @@ interface FakeBehavior {
   agentClaimsRiskPathMatches?: string[];
   /** What the ingest report says about risk path matches (default: the field is absent). */
   ingestRiskPathMatches?: unknown;
+  /** Called as each stage container starts, before the fake answers for it. */
+  onStageRun?: (stage: string) => Promise<void>;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -128,6 +132,7 @@ class FakeDocker implements CommandRunner {
     if (args[0] === "run" && args.includes("-d")) return result(0, "proxy-container-id\n");
     if (args[0] === "run") {
       const stage = stageOf(args);
+      if (stage !== undefined) await this.behavior.onStageRun?.(stage);
       if (stage === "agent") {
         await this.onAgent();
         if (this.behavior.agentStderr !== undefined) return result(1, "", this.behavior.agentStderr);
@@ -645,6 +650,34 @@ describe("StagedDockerRunner", () => {
     expect(requested).toContain("publish");
     expect(docker.stageRuns("ingest")).toHaveLength(1);
     expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it("records each stage in the workspace's progress file right before that stage's container starts", async () => {
+    const seen: Array<{ stage: string; progress: unknown }> = [];
+    let workspace = "";
+    const { launcher, requestPath, prepared, artifactDirectory } = await fixture({
+      behavior: { onStageRun: async (stage) => { seen.push({ stage, progress: await readRunProgress(workspace) }); } },
+    });
+    workspace = prepared;
+
+    await launcher.collect(await launcher.launch(requestPath));
+
+    const startedAt = "2026-11-28T00:00:00.000Z";
+    expect(seen).toEqual(["seed", "deps", "agent", "ingest", "publish"].map((stage) => ({ stage, progress: { stage, started_at: startedAt } })));
+    expect((await stat(join(prepared, RUN_PROGRESS_FILE))).mode & 0o777).toBe(0o600);
+    // The progress file stays out of the verified artifact directory.
+    expect(await readdir(artifactDirectory)).not.toContain(RUN_PROGRESS_FILE);
+  });
+
+  it("keeps the run outcome when the progress file cannot be written, and warns without the host path", async () => {
+    const warnings: string[] = [];
+    const { launcher, requestPath, prepared } = await fixture({ warn: (message) => warnings.push(message) });
+    // A non-empty directory in the file's place makes every rename onto it fail.
+    await mkdir(join(prepared, RUN_PROGRESS_FILE, "occupied"), { recursive: true });
+
+    await expect(launcher.collect(await launcher.launch(requestPath))).resolves.toMatchObject({ status: "succeeded" });
+    expect(warnings.some((warning) => warning.includes(`Run progress for run ${RUN_ID} could not be written`))).toBe(true);
+    expect(warnings.join("\n")).not.toContain(prepared);
   });
 
   it("refuses to launch when the prepared bundle no longer matches its recorded digest", async () => {

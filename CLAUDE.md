@@ -113,6 +113,11 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   never recorded.
 - The runner parent owns event, manifest, and result finalization. `result.json` is the commit
   marker and refers to an immutable `manifest.<sha256>.json`.
+- Right before it starts each stage container, the runner parent atomically replaces `progress.json`
+  (stage from the fixed stage list, start time; owner-only) in the run's workspace root, which no
+  container mounts. `controller status` reads only that file for a live run's stage and treats
+  anything absent or malformed as unknown. It never reads container output before ingest, so the
+  workflow phase is not shown.
 - Ingest validates the agent output in its own container and the host reads only verified,
   size-bounded regular files. A zero-commit success or split proposal and any change to an automatically executed
   path (`DEFAULT_AUTO_EXEC_PATHS` in `packages/runner/src/ingest.ts`, including `.claude/` directories and `.mcp.json`

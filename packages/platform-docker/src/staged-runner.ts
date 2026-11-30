@@ -44,6 +44,7 @@ import {
   type RunResourceNames,
   type RunStage,
 } from "./run-resources.js";
+import { writeRunProgress } from "./run-progress.js";
 
 /**
  * Per-run staged runtime. One run is a sequence of short-lived containers (seed, deps, agent,
@@ -897,6 +898,7 @@ export class StagedDockerRunner implements RunnerLauncher {
     spec: StageSpec,
   ): Promise<{ exitCode: number; timedOut: boolean; stderrTail: string; outcome: string; knowledge: string }> {
     if (await this.options.emergencyStopRequested?.(spec.stage) === true) throw new EmergencyStopError(spec.stage);
+    await this.recordProgress(context, spec.stage);
     const name = context.names.stageContainer(spec.stage);
     const memory = this.options.limits.memory;
     const argv = [
@@ -953,6 +955,15 @@ export class StagedDockerRunner implements RunnerLauncher {
     const outcome = spec.stage === "publish" ? publishOutcome(exited.stdout) : "";
     const knowledge = spec.stage === "publish" ? publishKnowledgeOutcome(exited.stdout) : "";
     return { exitCode: exited.exitCode, timedOut, stderrTail, outcome, knowledge };
+  }
+
+  /** Progress is for status only, so a failed write is a warning and never changes the run outcome. */
+  private async recordProgress(context: RunContext, stage: RunStage): Promise<void> {
+    try {
+      await writeRunProgress(context.root, { stage, started_at: this.now().toISOString() });
+    } catch (error: unknown) {
+      (this.options.warn ?? warnOnStderr)(`Run progress for run ${context.runId} could not be written: ${this.causeOf(error, context)}`);
+    }
   }
 
   /** Reads the effective HostConfig before removal. Config.Env is never read or stored. */

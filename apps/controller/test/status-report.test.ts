@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunRecord } from "@aidd-autopilot/core";
-import { displayWidth, formatDuration, renderStatusReport, truncateDisplay } from "../src/status-report.js";
+import { displayWidth, formatDuration, renderStatusReport, stageProgressOf, truncateDisplay } from "../src/status-report.js";
 
 const now = new Date("2026-11-30T12:00:00Z");
 
@@ -196,6 +196,43 @@ describe("renderStatusReport rows", () => {
     const row = text.split("\n").find((line) => line.includes("run-long"));
     expect(row).toContain("…");
     expect(row).not.toContain(longReason);
+  });
+});
+
+describe("renderStatusReport stage", () => {
+  const live = record({ run_id: "run-live", state: "running", started_at: "2026-11-10T00:00:00.000Z", ...withTask("owner/repo", 32) });
+
+  it("puts a stage and stage-elapsed column in the header", () => {
+    const header = render([live]).split("\n").find((line) => line.startsWith("対象"));
+    expect(header).toMatch(/^対象\s+状態\s+stage\s+stage 経過\s+経過\s+消費額\s+run\s+理由$/);
+  });
+
+  it("shows a live run's stage and how long it has been in that stage", () => {
+    const text = render([live], { progress: new Map([["run-live", { stage: "agent", started_at: "2026-11-30T11:48:00.000Z" }]]) });
+    const row = text.split("\n").find((line) => line.includes("run-live"));
+    expect(row).toMatch(/running\s+agent\s+12m\s+20d12h/);
+  });
+
+  it("shows unknown for a live run without readable progress, and a dash for runs that are not live", () => {
+    const text = render([
+      live,
+      record({ run_id: "run-queued", state: "queued", ...withTask("owner/repo", 1) }),
+      record({ run_id: "run-blocked", state: "blocked", ...withTask("owner/repo", 2) }),
+    ], { progress: new Map([["run-queued", { stage: "agent", started_at: "2026-11-30T11:48:00.000Z" }]]) });
+    const row = (runId: string) => text.split("\n").find((line) => line.includes(runId));
+    expect(row("run-live")).toMatch(/running\s+不明\s+不明\s+/);
+    expect(row("run-queued")).toMatch(/queued\s+-\s+-\s+/);
+    expect(row("run-blocked")).toMatch(/blocked\s+-\s+-\s+/);
+  });
+
+  it("gives JSON the same stage and elapsed seconds, null for unknown, and nothing for runs that are not live", () => {
+    const progress = new Map([["run-live", { stage: "ingest", started_at: "2026-11-30T11:58:30.000Z" }]]);
+    expect(stageProgressOf(live, progress, now)).toEqual({ stage: "ingest", stage_started_at: "2026-11-30T11:58:30.000Z", stage_elapsed_seconds: 90 });
+    expect(stageProgressOf(live, new Map(), now)).toBeNull();
+    expect(stageProgressOf(record({ run_id: "run-live", state: "succeeded" }), progress, now)).toBeUndefined();
+    // A start in the future (clock change) never shows a negative time.
+    expect(stageProgressOf(live, new Map([["run-live", { stage: "agent", started_at: "2026-11-30T13:00:00.000Z" }]]), now))
+      .toMatchObject({ stage_elapsed_seconds: 0 });
   });
 });
 
