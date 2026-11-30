@@ -155,16 +155,17 @@ export function reconcileLedger(ledger: FollowUpLedger, records: readonly RunRec
     if (entry === undefined) {
       entry = { run_id: record.run_id, event_ids: [...(record.follow_up?.trigger.event_ids ?? [])] };
       runs.push(entry);
-      const ci = record.follow_up?.trigger.ci;
-      if (ci !== undefined) {
-        lastCiSignature = ci.signature;
-        ciRepeats = ci.repeats;
-      }
       changed = true;
     }
     if (entry.outcome !== undefined || !isTerminal(record.state) || record.pending_notice !== undefined) continue;
     entry.outcome = record.follow_up?.superseded === true ? "superseded" : record.state === "succeeded" ? "succeeded" : "failed";
     entry.consumed_usd = record.consumed_usd ?? 0;
+    // A CI attempt counts only once it ran: a superseded run started nothing, so it leaves the repeat count alone.
+    const ci = record.follow_up?.trigger.ci;
+    if (ci !== undefined && entry.outcome !== "superseded") {
+      lastCiSignature = ci.signature;
+      ciRepeats = ci.repeats;
+    }
     if (entry.outcome === "succeeded") failures = 0;
     else if (entry.outcome === "failed") failures += 1;
     changed = true;

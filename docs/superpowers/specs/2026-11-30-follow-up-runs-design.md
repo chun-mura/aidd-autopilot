@@ -241,9 +241,11 @@
 - イベント id は `ci:<head sha>` の1つ (run id を含めない)。同じ sha では1回しか起動しない。workflow ごとに最新の run だけを見るので、
   re-run で直った workflow は失敗に数えない。
 - 「先頭の commit の push から 120 秒」は、push の時刻を読まず、最新の run の作成から 120 秒で代える。
-- 同じ失敗の連続: CI の follow-up を記録するときに署名と回数 (`repeats`) を RunRecord の `follow_up.trigger.ci` と台帳の
-  `last_ci_signature`・`consecutive_failures.ci` に残す。前の CI の follow-up と同じ署名なら回数を 1 足し、`max_consecutive_failures`
-  に達したら `ci_repeated` で止める。成功した follow-up でも CI の回数は 0 に戻さない (戻すと、直らない失敗が回数の上限まで回り続ける)。
+- 同じ失敗の連続: CI の follow-up を記録するときに、署名と回数 (`repeats`) を RunRecord の `follow_up.trigger.ci` に残す。台帳の
+  `last_ci_signature`・`consecutive_failures.ci` には、その run が実際に動いて終わった (成功または失敗した) ときに移す。superseded
+  (起動の前に先頭が動いた・PR が閉じた) の run は何も起動していないので数えない。前に動いた CI の follow-up と同じ署名なら回数を 1 足し、
+  `max_consecutive_failures` に達したら `ci_repeated` で止める。成功した follow-up でも CI の回数は 0 に戻さない
+  (戻すと、直らない失敗が回数の上限まで回り続ける)。
 - 失敗した job の名前は dispatch (tick lock の中) で読み、署名に使う。ログは worker が launch の直前に読む。
 - ログの redirect は API の応答の `location` を1回だけ、https のときだけたどり、GitHub の token を付けない。2回目の redirect は
   fetch の `redirect: "error"` で拒否する。
