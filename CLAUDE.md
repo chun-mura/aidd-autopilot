@@ -187,6 +187,19 @@ Use distinct least-privilege credentials:
 Model traffic carries workspace contents and the Issue body to the model API. Treat that as an
 external transfer and record its approval in `repository_model_data_policies`.
 
+Notifications (`notifications` in config.json) are sent by the controller on the host, not by a container, so
+no stage allowlist applies. The webhook host receives metadata only: repository, Issue and pull-request numbers
+and URLs, state, a reason code, and the controller's fixed text for that code. Never add the Issue body,
+comments, code, the pull-request body, model output, the Issue block message, or the operator's stop reason to a
+`NotificationEvent`. The webhook URL is a secret: it lives in an owner-only file (`webhook_url_file`, same checks
+as the App key), is read when an event is sent, and never appears in config JSON, logs, RunRecords, artifacts,
+or errors (failures are recorded by code in `data_directory/notifications/failures.jsonl`). Delivery is best
+effort (5 s timeout, one retry) and never stops or changes a transition; sent ids are recorded so a repeated
+transition does not notify twice. Dry-run never notifies. `controller stop` holds notifications for its whole
+run and releases them (with `emergency_stop`, also sent when the marker write failed) in parallel after every
+pass, bounded in total, so a slow webhook never delays cutting off in-flight work. `prune` removes notification
+records older than its cutoff.
+
 Configuration and controller data directories are owner-only because they contain secrets or
 repository/run metadata.
 

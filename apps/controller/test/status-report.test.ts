@@ -126,7 +126,7 @@ describe("renderStatusReport rows", () => {
         run_id: "run-blocked",
         state: "blocked",
         state_changed_at: "2026-11-30T11:00:00.000Z",
-        pending_notice: { kind: "blocked", message: "Emergency stop: token leak" },
+        pending_notice: { kind: "blocked", code: "emergency_stop", message: "Emergency stop: token leak" },
         ...withTask("owner/repo", 3),
       }),
     ]);
@@ -162,7 +162,7 @@ describe("renderStatusReport rows", () => {
 
   it("truncates a long reason by display width and keeps the row on one line", () => {
     const longReason = "理由".repeat(60);
-    const text = render([record({ run_id: "run-long", state: "blocked", pending_notice: { kind: "blocked", message: longReason }, ...withTask("owner/repo", 6) })]);
+    const text = render([record({ run_id: "run-long", state: "blocked", pending_notice: { kind: "blocked", code: "reconcile_failed", message: longReason }, ...withTask("owner/repo", 6) })]);
     const row = text.split("\n").find((line) => line.includes("run-long"));
     expect(row).toContain("…");
     expect(row).not.toContain(longReason);
