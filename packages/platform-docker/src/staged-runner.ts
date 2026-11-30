@@ -522,7 +522,7 @@ export class StagedDockerRunner implements RunnerLauncher {
     }
     const report = await readIngestReport(quarantine, context.highRiskPaths);
     if (report === undefined) throw new PermanentRunnerError("Ingest stage wrote no report");
-    if (report.verdict === "accept") context.riskPathMatches = report.riskPathMatches;
+    if (report.verdict === "accept" && report.riskPathMatches !== undefined) context.riskPathMatches = report.riskPathMatches;
 
     if (report.verdict !== "accept") {
       return this.writeBlockedResult(context, blockedCodeFor(agent), report.reason);
@@ -1023,10 +1023,12 @@ export class StagedDockerRunner implements RunnerLauncher {
       await writeFile(join(verifiedDirectory, file), manifestBytes, { flag: "wx", mode: 0o600 });
       await rm(join(verifiedDirectory, reference.manifestFile), { force: true });
     }
+    // The agent's own path match is never kept: only ingest's, or none, which the controller reads as high.
+    const { risk_path_matches: _agentClaim, ...result } = reference.result;
     await writeFile(
       reference.resultPath,
       `${JSON.stringify({
-        ...reference.result,
+        ...result,
         artifacts: resultArtifacts,
         manifest: { file, sha256 },
         egress_denied_count: record.count,
@@ -1276,7 +1278,8 @@ interface IngestReport {
     touched_paths: string[];
     proposal?: { verdict: "accept" | "reject"; tip?: string; reason?: string; files: Array<{ path: string; added_lines: number }> };
   };
-  riskPathMatches: string[];
+  /** Undefined when ingest wrote no match field; the controller then treats the paths as high, never as no match. */
+  riskPathMatches?: string[];
 }
 
 async function readIngestReport(quarantine: string, highRiskPaths: readonly string[]): Promise<IngestReport | undefined> {
@@ -1295,15 +1298,15 @@ async function readIngestReport(quarantine: string, highRiskPaths: readonly stri
   const knowledge = readKnowledgeReport(value.knowledge);
   // Only rules this run handed to ingest (or the always-high ones) can come back, each once.
   const allowed = new Set([...ALWAYS_HIGH_RISK_PATHS, ...highRiskPaths]);
-  const matches = value.risk_path_matches ?? [];
-  if (!Array.isArray(matches) || !matches.every((rule) => typeof rule === "string" && allowed.has(rule)) || new Set(matches).size !== matches.length) {
+  const matches = value.risk_path_matches;
+  if (matches !== undefined && (!Array.isArray(matches) || !matches.every((rule) => typeof rule === "string" && allowed.has(rule)) || new Set(matches).size !== matches.length)) {
     throw new PermanentRunnerError("Ingest report has invalid risk path matches");
   }
   return {
     verdict: value.verdict,
     ...(tip === undefined ? {} : { tip }),
     ...(reason === undefined ? {} : { reason }),
-    riskPathMatches: matches as string[],
+    ...(matches === undefined ? {} : { riskPathMatches: matches as string[] }),
     ...(knowledge === undefined ? {} : { knowledge }),
   };
 }

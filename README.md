@@ -489,7 +489,8 @@ config.json の `budgets` で、日次・月次の上限 (USD) を全体とリ�
 
 `automation` の上限は automation の Issue の run (RunRecord の `origin.kind` が `automation`) だけを数え、全体・リポジトリの上限と
 一緒に効く。automation は、起動を決める前 (fire 記録を書く前) と、作った Issue の dispatch の前の両方で上限を確かめる。
-起動を決める前の確認では、まだ RunRecord の無い仕事 (進行中の fire と、作ったがまだ dispatch していない automation の Issue)
+起動を決める前の確認では、終わっていない RunRecord の無い仕事 (進行中の fire と、作ったがまだ dispatch していない automation の Issue。
+終わった run しか無い open の Issue も、次の run を予算に数えるため含む)
 と同じ tick で先に起動を決めたものを、その automation の1 run の予算 (`limits.max_usd`、無ければリポジトリの `max_usd`) で予約として数える。
 これが無いと automation は起動しない ([automation](#automation-定時base-の-ci-失敗からの起動))。
 
@@ -713,7 +714,7 @@ config.json の値で動く。
   (レビューもハーネス検証も通っていない変更が PR に入るのを防ぐため)。これは「判定の失敗で run を止めない」の唯一の例外
 - 変更パスの照合はモデルの外で行う。ingest stage が、ブランチの**すべてのコミット**が触れたパスを `.aidd/autopilot.json` (常に高リスク) と
   固定した `review_risk.high_risk_paths` に照らし、一致した規則を報告する。runner の親がそれを `result.json` の `risk_path_matches` に書く
-  (agent が書いた同名の値は上書きする)。controller はこの値と、モデルの判定だけで判定を決める。agent stage の workflow も同じ照合を成果物 `review_risk` に
+  (agent が書いた同名の値は捨てる。ingest の報告にこの欄が無ければ書かず、controller は高リスクとして扱う)。controller はこの値と、モデルの判定だけで判定を決める。agent stage の workflow も同じ照合を成果物 `review_risk` に
   残すが、参考情報で判定には使わない
 - 方針は run request (controller が default branch から読んで固定したもの) からだけ取る。作業ブランチで `.aidd/autopilot.json` を書き換えても判定には効かない
   (ingest はこのファイルの変更をそもそも拒否する)
@@ -721,7 +722,8 @@ config.json の値で動く。
   次のどれかなら高リスク: ingest の一致がある、ingest の結果が無いか固定した方針の外の規則を含む、モデルが `high`、成果物が無い・読めない・schema に合わない。
   理由は区分だけを書く。モデルの文の `<` は無害化し、不可視の文字は除く
 - 判定は振り分けのためだけなので、`risk` フェーズの失敗 (モデル・不正な出力・予算) では run を止めない。成果物 `review_risk_error` に区分を残し、高リスクとして扱う。
-  タスクの実行時間の残りが 15 秒未満なら `risk` フェーズを飛ばし (`risk_skipped_time`)、同じく高リスクとして扱う
+  タスクの実行時間の残りが 60 秒未満なら `risk` フェーズを飛ばし (`risk_skipped_time`)、同じく高リスクとして扱う。
+  始めた場合もモデルは締め切りの 15 秒前に止め、止めたら `risk_time_exhausted` を残して高リスクとして扱う
 - `label` モードでは、PR を作ったあと Issue を done にする前に、controller がラベルを付ける。付けるのは `aidd:risk-low` / `aidd:risk-high` だけで、
   リポジトリに無ければ作る (作成・付与とも繰り返しても同じ結果)。必要な権限は既存の Issues write だけ。
   **ラベルの作成・付与が失敗した場合は「止めない」の対象外**で、PR は開いたまま Issue は done にならず、次の tick の reconcile でやり直す

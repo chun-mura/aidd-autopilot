@@ -164,6 +164,26 @@ describe("init", () => {
     expect(await readdir(parent)).toEqual([]);
   });
 
+  it.each([
+    ["is open to group or others", async (parent: string) => { await mkdir(parent); await chmod(parent, 0o755); }, "chmod 700"],
+    ["is a file", async (parent: string) => { await writeFile(parent, ""); }, "not a directory"],
+  ])("refuses a config directory that %s before asking for anything on a terminal", async (_case, prepare, message) => {
+    const root = await directory();
+    const parent = join(root, "parent");
+    await prepare(parent);
+    const asked: string[] = [];
+    const prompt: InitPrompt = {
+      ask: async (question) => { asked.push(question); return ""; },
+      askSecret: async (question) => { asked.push(question); return MODEL_TOKEN; },
+    };
+
+    const result = await init([], { tty: true, prompt, configPath: join(parent, "config.json") });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(asked).toEqual([]);
+  });
+
   it("asks for missing values on a terminal and reads the token with the hidden prompt", async () => {
     const root = await directory();
     const configPath = join(root, "home", "config.json");

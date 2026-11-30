@@ -88,7 +88,7 @@ HTTPS 試験 (AC-PRIV-007 / AC-PRIV-005 の結合部分) の内容: publish stag
 | 項目 | 測定 | 出典 |
 |---|---|---|
 | ENOSPC | tmpfs 8 MiB (`size=8m`) に 32 MiB を書くと、書込みは 8,388,608 B で止まり `No space left on device` (exit 1)。書込み量は上限と一致 | `limits.test.ts` (AIDD_W5_MEASUREMENTS の出力) |
-| OOM | `--memory 64m --memory-swap 64m` の node プロセスは、最後に出力した時点で 56 MiB 確保し、`OOMKilled=true`・exit 137。StartedAt → FinishedAt は約 75 ms | 一時の測定試験 (1 回) |
+| OOM | `--memory 64m --memory-swap 64m` で `dd if=/dev/zero of=/dev/null bs=256M count=1` (256 MiB の匿名バッファを1回の read で埋める) は `OOMKilled=true`・exit 137。StartedAt → FinishedAt は約 77 ms。当初の測定は node プロセス (56 MiB 確保時点、約 75 ms) で取ったが、node の試験は全体実行で 120 秒の timeout に当たることがあり、2026-11-30 に dd に替えた ([2026-11-30-review-cleanup.md](2026-11-30-review-cleanup.md)) | `limits.test.ts` と一時の測定 (1 回) |
 | pids | `--pids-limit 32` で、sleep の fork は 31 件まで成功し、32 件目で `Cannot fork`。sh は exit 2 | 一時の測定試験 (1 回) |
 | cgroup (コンテナ内から見た値) | cpu.max = `100000 100000` (1 CPU)、memory.max = `268435456` (256 MiB)、pids.max = `64`。cpu.max への書込みは `Read-only file system` で拒否 | 一時の測定試験 (1 回) |
 | deny の応答時間 (プロキシの CONNECT) | `example.com:443` (許可) 200 / 135 ms。`203.0.113.7:443` (IP 直指定) 403 / 2 ms。`169.254.169.254:443` (metadata) 403 / 1 ms。`github.com:443` (許可外) 403 / 42 ms。`example.com:80` (非 443) 403 / 1 ms | 一時の測定試験 (1 回、コンテナ内の node から) |
@@ -128,7 +128,7 @@ OOM・pids・deny の応答時間は各 1 回の測定であり、ばらつき�
 設計書の本文は元の方針のまま残し、この作業で入れた実装上の変更をここに記す。
 
 1. **bundle の上限を分離** (`max_bundle_bytes`、既定 512 MiB)。上限は ingest (`--max-bundle-bytes`)・host の検証・controller の FileRunArtifacts に同じ値で入る。
-   `output_size` の既定は 768m に上げた。`output_size >= max_bundle_bytes + max_artifact_bytes` は dispatch gate (`assertProductionReleaseConfig`) で検証する。runner の constructor では検証しないので、status と reconcile は小さい `output_size` でも動く。
+   `output_size` の既定は 768m に上げた。`output_size >= max_bundle_bytes + max_artifact_bytes` は dispatch gate (`output_size`、`assertOutputSize`) で検証する。runner の constructor では検証しないので、status と reconcile は小さい `output_size` でも動く。
    ingest の scratch tmpfs は `2 * max_bundle_bytes + max_artifact_bytes` で決める。総量の上限は base..tip のオブジェクトだけを数える。
 2. **初回の失敗の分類**: agent の container が起動する前の失敗は、model を呼んでいないため `failed` (`retryable_external`、`total_cost: 0`) の結果にする。
    core の再試行の上限と backoff で扱う。missing runtime と container の消失は恒久的なままにした。

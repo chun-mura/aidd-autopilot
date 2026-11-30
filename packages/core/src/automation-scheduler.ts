@@ -18,7 +18,7 @@ import {
   type TriggerData,
   type WorkflowRunSummary,
 } from "./automation.js";
-import type { BudgetLedger, RecordBudgetLedger } from "./budget.js";
+import { reservesBudget, type BudgetLedger, type RecordBudgetLedger } from "./budget.js";
 import type { Notifier } from "./notifications.js";
 import type { RunRecord } from "./run-record.js";
 import type {
@@ -112,7 +112,7 @@ export class AutomationScheduler {
    */
   async evaluate(input: {
     ledger: AutomationLedger;
-    /** The RunRecords the ledger was built from: an automation Issue with a run is already counted there. */
+    /** The RunRecords the ledger was built from: an automation Issue with an unfinished run is already reserved there. */
     records: readonly RunRecord[];
     slots: AutomationSlots;
     dryRun?: boolean;
@@ -149,7 +149,9 @@ export class AutomationScheduler {
     }
     for (const { repository, resolution, pending } of ready) {
       for (const issue of pending) {
-        if (input.records.some((record) => record.request?.task.repository === repository && record.request.task.issue_number === issue.issue_number)) continue;
+        // Only an unfinished run already reserves this Issue's budget. A finished one charges what it spent, and
+        // an Issue labeled again for another run would spend once more.
+        if (input.records.some((record) => record.request?.task.repository === repository && record.request.task.issue_number === issue.issue_number && reservesBudget(record))) continue;
         input.ledger.reserve({ repository, origin: { kind: "automation", automation_id: issue.automation_id }, usd: runBudget(resolution, issue.automation_id), at: now });
       }
     }

@@ -828,7 +828,7 @@ describe("StagedDockerRunner bundle and volume sizing", () => {
   });
 
   it("constructs with an output volume too small for the caps, so status and reconcile stay available", async () => {
-    // Composition runs for every command. The size relation is a dispatch gate (assertProductionReleaseConfig),
+    // Composition runs for every command. The size relation is a dispatch gate (assertOutputSize),
     // not a constructor check, so an existing explicit output_size does not stop recovery.
     await expect(fixture({ limits: { outputSize: "256m", maxBundleBytes: 512 * 1024 * 1024 } })).resolves.toBeDefined();
   });
@@ -1103,13 +1103,24 @@ describe("StagedDockerRunner outcome is never changed by the denial record", () 
     expect(collected).toMatchObject({ status: "succeeded", risk_path_matches: ["src/auth/**"] });
   });
 
-  it("drops an agent's own risk_path_matches when ingest reports none", async () => {
-    const { launcher, requestPath } = await fixture({ behavior: { agentClaimsRiskPathMatches: ["src/auth/**"] } });
+  it("drops an agent's own risk_path_matches when ingest matched none", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { agentClaimsRiskPathMatches: ["src/auth/**"], ingestRiskPathMatches: [] } });
 
     const run = await launcher.launch(requestPath);
     const collected = await launcher.collect(run) as RunResult;
 
     expect(collected).toMatchObject({ status: "succeeded", risk_path_matches: [] });
+  });
+
+  it("leaves risk_path_matches out when the ingest report has no such field, so the controller treats the paths as high", async () => {
+    // A missing field is not "no match": reading it as [] would let a report that skipped the check pass as low risk.
+    const { launcher, requestPath } = await fixture({ behavior: { agentClaimsRiskPathMatches: [] } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected.status).toBe("succeeded");
+    expect(collected).not.toHaveProperty("risk_path_matches");
   });
 
   it.each([

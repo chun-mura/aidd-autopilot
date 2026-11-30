@@ -29,15 +29,18 @@ if any(not entry.startswith("/") for entry in entries):
   --bundle --platform=node --format=esm --outfile="$AP_ROOT/apps/controller/dist/main.js"
 
 mkdir -p "$AP_HOME" "$UNIT_DIRECTORY"
+# The single-quoted Python source contains a literal $ for systemd, not a shell expansion.
+# shellcheck disable=SC2016
 AP_ROOT="$AP_ROOT" NODE_BIN="$NODE_BIN" AP_PATH="$AP_PATH" UNIT_DIRECTORY="$UNIT_DIRECTORY" python3 -c '
 import os, sys
 from pathlib import Path
 
 def quote(value):
-    # systemd unit syntax: double-quoted words, with % doubled (specifiers) and \ and " escaped.
+    # ExecStart word: double-quoted, with % doubled (specifiers), \ and " escaped, and $ doubled because
+    # command lines expand $VAR. Environment= does not expand $, so escape() leaves it alone there.
     if "\n" in value:
         sys.exit("unit values must not contain newlines")
-    return "\"" + escape(value) + "\""
+    return "\"" + escape(value).replace("$", "$$") + "\""
 
 def escape(value):
     return value.replace("%", "%%").replace("\\", "\\\\").replace("\"", "\\\"")
