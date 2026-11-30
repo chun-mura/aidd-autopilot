@@ -1,3 +1,4 @@
+import type { NotificationEvent } from "./notifications.js";
 import type { RunRecord } from "./run-record.js";
 
 /**
@@ -177,6 +178,25 @@ export function budgetCapReason(reached: readonly CapUsage[]): string {
   return reached
     .map((usage) => `budget_cap reached: ${usage.scope === "global" ? usage.period : `repository ${usage.period} (${usage.repository})`}`)
     .join("; ");
+}
+
+/**
+ * The notification for a cap that holds dispatch. Numbers and names only. The id is the same for one cap within
+ * one period, so a notifier that records sent ids tells a human once per cap and period.
+ */
+export function budgetCapReachedEvent(cap: CapUsage, now: Date): Extract<NotificationEvent, { type: "budget_cap_reached" }> {
+  const scope = cap.scope === "global" ? "global" : `repository:${cap.repository}`;
+  return {
+    type: "budget_cap_reached",
+    id: `budget_cap_reached:${scope}:${cap.period}:${cap.period_key}`,
+    occurred_at: now.toISOString(),
+    period: cap.period,
+    period_key: cap.period_key,
+    ...(cap.repository === undefined ? {} : { repository: cap.repository }),
+    cap_usd: cap.cap_usd,
+    spent_usd: cap.spent_usd,
+    reserved_usd: cap.reserved_usd,
+  };
 }
 
 /** True when this cap no longer admits a run of the minimum budget. */

@@ -4,6 +4,15 @@ export { FileRunStore, type FileRunStoreDependencies } from "./file-run-store.js
 export { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts, readVerifiedRunArtifact, verifyRunArtifactDirectory, type RunArtifactLimits } from "./file-run-artifacts.js";
 export { PermanentRunnerError, isPermanentFailure } from "./failure.js";
 export { Controller, LEGACY_PULL_REQUEST_BASE, type ControllerDependencies, type DispatchInput } from "./controller.js";
+export {
+  BLOCK_REASONS,
+  NOTIFICATION_EVENT_TYPES,
+  type BlockReasonCode,
+  type NotificationEvent,
+  type NotificationEventType,
+  type NotificationIssue,
+  type Notifier,
+} from "./notifications.js";
 export type {
   PullRequestPolicySource,
   IssueContext,
@@ -31,6 +40,7 @@ export {
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";
 export {
+  budgetCapReachedEvent,
   budgetCapReason,
   chargedAt,
   isCapReached,
@@ -49,4 +59,3 @@ export {
   type RunOrigin,
   type SpendingRow,
 } from "./budget.js";
-export { budgetCapReachedEvent, type BudgetCapReachedEvent, type ControllerEvent, type ControllerEventSink } from "./events.js";

@@ -2,7 +2,15 @@ import { createPrivateKey, type KeyObject } from "node:crypto";
 import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
-import { DEFAULT_RUN_ARTIFACT_LIMITS, type HostBudgets, type ModelDataPolicy, type PeriodCaps, type RunArtifactLimits } from "@aidd-autopilot/core";
+import {
+  DEFAULT_RUN_ARTIFACT_LIMITS,
+  NOTIFICATION_EVENT_TYPES,
+  type HostBudgets,
+  type ModelDataPolicy,
+  type NotificationEventType,
+  type PeriodCaps,
+  type RunArtifactLimits,
+} from "@aidd-autopilot/core";
 import { parseDockerSize, runResourceDemand, type HostResources } from "@aidd-autopilot/platform-docker";
 
 export interface EgressAllowlist {
@@ -21,6 +29,17 @@ export interface GitHubAppConfig {
   privateKeyPath: string;
   /** Installation id per repository owner. */
   installations: Record<string, number>;
+}
+
+export interface NotificationsConfig {
+  /**
+   * Absolute path of the owner-only file that holds the webhook URL. The URL is a secret and never sits in this
+   * config. Only the path is checked at load: the file is read when an event is sent, so a bad file never stops
+   * the controller.
+   */
+  webhookUrlFile: string;
+  /** Event types to send. Undefined sends every type. */
+  events?: NotificationEventType[];
 }
 
 export interface ControllerConfig {
@@ -53,6 +72,8 @@ export interface ControllerConfig {
   maxConcurrentRuns: number;
   /** Daily and monthly USD caps (UTC periods), overall and per repository. Absent: no period caps. */
   budgets?: HostBudgets;
+  /** Absent when no notification is configured. */
+  notifications?: NotificationsConfig;
   limits: {
     max_usd: number;
     max_wall_clock_seconds: number;
@@ -93,6 +114,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "max_attempts",
   "max_concurrent_runs",
   "budgets",
+  "notifications",
 ]);
 
 export async function loadConfig(path: string): Promise<ControllerConfig> {
@@ -143,6 +165,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   }
   const egressAllowlist = egressAllowlistStages(value.egress_allowlist);
   const budgets = value.budgets === undefined ? undefined : hostBudgets(value.budgets, repositories);
+  const notifications = notificationsConfig(value.notifications);
 
   return {
     repositories,
@@ -170,6 +193,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
     maxConcurrentRuns: optionalPositiveInteger(value.max_concurrent_runs, 1, "max_concurrent_runs"),
     ...(budgets === undefined ? {} : { budgets }),
+    ...(notifications === undefined ? {} : { notifications }),
     limits: {
       max_usd: optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task"),
       max_wall_clock_seconds: optionalPositiveInteger(value.max_wall_clock_seconds, 7200, "max_wall_clock_seconds"),
@@ -435,6 +459,22 @@ function egressAllowlistStages(value: unknown): EgressAllowlist {
     stages[stage] = [...new Set(domains as string[])];
   }
   return stages;
+}
+
+function notificationsConfig(value: unknown): NotificationsConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error("notifications must be an object with webhook_url_file and optional events");
+  for (const key of Object.keys(value)) {
+    if (!["webhook_url_file", "events"].includes(key)) throw new Error(`notifications has unknown key: ${key}`);
+  }
+  const webhookUrlFile = absolutePath(value.webhook_url_file, "notifications.webhook_url_file");
+  if (value.events === undefined) return { webhookUrlFile };
+  const events = value.events;
+  if (!Array.isArray(events) || events.length === 0
+    || !events.every((event) => (NOTIFICATION_EVENT_TYPES as readonly unknown[]).includes(event))) {
+    throw new Error(`notifications.events must be a non-empty array of: ${NOTIFICATION_EVENT_TYPES.join(", ")}`);
+  }
+  return { webhookUrlFile, events: [...new Set(events as NotificationEventType[])] };
 }
 
 function absolutePath(value: unknown, name: string): string {

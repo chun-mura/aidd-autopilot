@@ -5,11 +5,11 @@ import {
   RecordBudgetLedger,
   resolveRepositoryConfig,
   summarizeSpending,
-  type ControllerEvent,
   type HostBudgets,
   type IssueContext,
   type IssueSource,
   type LaunchedRun,
+  type NotificationEvent,
   type RepositoryConfigResolution,
   type RunArtifacts,
   type RunRecord,
@@ -74,7 +74,7 @@ function system(options: {
   repositoryConfig?: (repository: string) => RepositoryConfigResolution;
 }) {
   const store = new MemoryRunStore();
-  const events: ControllerEvent[] = [];
+  const events: NotificationEvent[] = [];
   let sequence = 0;
   const controller = new Controller({
     issue: options.issue,
@@ -91,7 +91,7 @@ function system(options: {
     createRunId: () => `run-${++sequence}`,
     now: () => options.clock.now,
     ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
-    events: { emit: async (event) => { events.push(event); } },
+    notifier: { notify: async (event) => { events.push(event); } },
     ...(options.repositoryConfig === undefined ? {} : { repositoryConfig: options.repositoryConfig }),
   });
   return { controller, store, events };
@@ -138,9 +138,13 @@ describe("period budgets at dispatch", () => {
     expect(store.all()).toEqual([]);
     expect(events).toEqual([{
       type: "budget_cap_reached",
-      key: "budget_cap_reached:global:daily:2026-11-30",
+      id: "budget_cap_reached:global:daily:2026-11-30",
       occurred_at: "2026-11-30T23:59:00.000Z",
-      cap: { scope: "global", period: "daily", period_key: "2026-11-30", cap_usd: 10, spent_usd: 9.8, reserved_usd: 0, remaining_usd: 0.2 },
+      period: "daily",
+      period_key: "2026-11-30",
+      cap_usd: 10,
+      spent_usd: 9.8,
+      reserved_usd: 0,
     }]);
 
     clock.now = new Date("2026-12-01T00:00:01.000Z");
@@ -234,7 +238,7 @@ describe("period budgets at dispatch", () => {
 
     const dispatched = await controller.dispatch({ records, owned: new Set(), maxConcurrentRuns: 2 });
     expect(dispatched.map((runId) => store.records.get(runId)?.request?.task.repository)).toEqual(["o/free"]);
-    expect(events.map((event) => event.key)).toEqual(["budget_cap_reached:repository:o/capped:daily:2026-11-30"]);
+    expect(events.map((event) => event.id)).toEqual(["budget_cap_reached:repository:o/capped:daily:2026-11-30"]);
   });
 
   it("applies a repository's declared cap when the host sets no budgets at all", async () => {

@@ -80,7 +80,7 @@ describe("stopRuns", () => {
       record("live", { state: "collecting", runner_cleanup_completed: false }),
       record("waiting", { state: "retry_wait", runner_cleanup_completed: true }),
       record("blocked-uncleaned", { state: "blocked", runner_cleanup_completed: false }),
-      record("pending", { state: "blocked", pending_notice: { kind: "blocked", message: "x" } }),
+      record("pending", { state: "blocked", pending_notice: { kind: "blocked", code: "reconcile_failed", message: "x" } }),
     ], "Emergency stop: test");
 
     expect(failures).toEqual([]);
