@@ -65,17 +65,20 @@ export function knowledgePullRequestBody(input: {
   ].join("\n");
 }
 
+/** Line breaks Markdown or a renderer may honour: CRLF, a bare CR or LF, and the Unicode line and paragraph separators. */
+const LINE_BREAK = /\r\n|[\r\n\u2028\u2029]/;
+/** Other control characters, and the invisible bidi and zero-width characters that can make quoted text read as something else. */
+const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+
 /**
- * The model's summary as an inert quote: cut to the length limit, `@` made unable to mention, `<` escaped so no HTML
- * comment or tag can hide text, and every line quoted.
+ * The model's summary as an inert quote: cut to the length limit, control and invisible characters removed, `@` made
+ * unable to mention, `<` escaped so no HTML comment or tag can hide text, and every line (however it was broken) quoted.
  */
 export function quoteSummary(summary: string): string {
   const shortened = [...summary].slice(0, MAX_KNOWLEDGE_SUMMARY_CHARACTERS).join("");
   return shortened
-    .replaceAll("@", "@​")
-    .replaceAll("<", "&lt;")
-    .split(/\r?\n/)
-    .map((line) => `> ${line}`)
+    .split(LINE_BREAK)
+    .map((line) => `> ${line.replace(INVISIBLE, "").replaceAll("@", "@\u200b").replaceAll("<", "&lt;")}`)
     .join("\n");
 }
 

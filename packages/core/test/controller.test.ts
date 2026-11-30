@@ -1466,7 +1466,7 @@ describe("knowledge proposals", () => {
     expect(input.body.startsWith("この PR は次の run から読まれる指示を変えます。自動ではマージされません。")).toBe(true);
     expect(input.body).toContain("- 作業の PR: https://example.test/o/r/pull/1");
     expect(input.body).toContain("`CLAUDE.md` (+3 行)");
-    expect(input.body).toContain("> lint の違いを足す @​someone &lt;!-- hidden -->");
+    expect(input.body).toContain("> lint の違いを足す @\u200bsomeone &lt;!-- hidden -->");
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "succeeded", knowledge_pull_request: { url: "https://example.test/o/r/pull/2" } });
   });
 
