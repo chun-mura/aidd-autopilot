@@ -119,6 +119,15 @@ describe("ClaudeCodeExecutor cost accounting", () => {
       "--no-session-persistence",
     ]);
   });
+
+  it("gives a read-only phase no tool that writes, runs a command, or starts an agent, and keeps project instructions loaded", () => {
+    const argv = buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25, jsonSchema: summarySchema, readOnly: true });
+    expect(argv[argv.indexOf("--tools") + 1]).toBe("Read,Glob,Grep,Skill");
+    expect(argv[argv.indexOf("--allowedTools") + 1]).toBe("Read,Glob,Grep");
+    // The next run reads merged knowledge through the project's CLAUDE.md: nothing may switch project settings off.
+    expect(argv).not.toContain("--setting-sources");
+    expect(buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25, jsonSchema: summarySchema })).not.toContain("--setting-sources");
+  });
 });
 
 const summarySchema = { type: "object", required: ["summary"] };

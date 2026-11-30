@@ -15,6 +15,8 @@ export interface ModelExecutionInput {
   maxBudgetUsd: number;
   /** Schema the phase artifact must match. The model executor asks the model to return a conforming object. */
   jsonSchema: JsonSchema;
+  /** Only read tools (and Skill) are available, so the phase cannot edit files or run commands. */
+  readOnly?: boolean;
 }
 
 export interface ModelExecutor {

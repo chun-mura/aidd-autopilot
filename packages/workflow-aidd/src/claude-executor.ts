@@ -126,7 +126,7 @@ function runClaude(
   });
 }
 
-export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number; jsonSchema: JsonSchema }): string[] {
+export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number; jsonSchema: JsonSchema; readOnly?: boolean }): string[] {
   if (!Number.isFinite(input.maxBudgetUsd) || input.maxBudgetUsd <= 0) {
     throw new Error("Claude max budget must be positive");
   }
@@ -139,8 +139,9 @@ export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: nu
     "--permission-mode", "acceptEdits",
     // --allowedTools only skips permission prompts; it does not limit which tools exist. --tools does.
     // Skill and Agent stay available because the phase prompts run plugin skills and the reviewer agent.
-    "--tools", "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent",
-    "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash",
+    // A read-only phase (knowledge) gets no tool that can write a file, run a command, or start an agent.
+    "--tools", input.readOnly === true ? "Read,Glob,Grep,Skill" : "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent",
+    "--allowedTools", input.readOnly === true ? "Read,Glob,Grep" : "Read,Write,Edit,Glob,Grep,Bash",
     "--disallowedTools", "WebFetch,WebSearch",
     // No MCP server may be attached: the workflow has no connector, browser, or network tool.
     "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
