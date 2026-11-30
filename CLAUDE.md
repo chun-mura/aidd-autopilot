@@ -108,7 +108,9 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   marker and refers to an immutable `manifest.<sha256>.json`.
 - Ingest validates the agent output in its own container and the host reads only verified,
   size-bounded regular files. A zero-commit success or split proposal and any change to an automatically executed
-  path are rejected.
+  path (`DEFAULT_AUTO_EXEC_PATHS` in `packages/runner/src/ingest.ts`, including `.claude/**` and `.mcp.json`) are
+  rejected, so an Issue that needs such a change is not processable by autopilot and a human makes it. Plain
+  instruction documents such as `CLAUDE.md` are only read and stay allowed.
 - Every `RunRecord` pins workflow version, runner image digest, and adapter versions.
 - An emergency stop (`controller stop`) writes `emergency-stop.json` (with a unique `id`) before it touches any run,
   and it waits for neither the tick lock nor any run lock to cut off in-flight work. While the marker exists, tick and dry-run refuse

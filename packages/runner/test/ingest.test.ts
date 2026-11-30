@@ -399,6 +399,49 @@ describe("ingestRun", () => {
     expect(reasons).toContain("auto-exec-path:.vscode/tasks.json");
   });
 
+  it("rejects Claude Code project configuration and local git hook managers", async () => {
+    const run = await produceRun({
+      roots,
+      branchFiles: {
+        ".claude/settings.json": "{}\n",
+        ".claude/commands/x.md": "x\n",
+        ".claude/agents/x.md": "x\n",
+        ".claude/skills/x/SKILL.md": "x\n",
+        ".claude/hooks/x.sh": "x\n",
+        ".mcp.json": "{}\n",
+        ".githooks/pre-commit": "x\n",
+        ".pre-commit-config.yaml": "repos: []\n",
+        "lefthook.yml": "x\n",
+        ".lefthook.yml": "x\n",
+      },
+    });
+
+    const reasons = reasonsOf(await expectReject(run));
+    for (const path of [
+      ".claude/settings.json",
+      ".claude/commands/x.md",
+      ".claude/agents/x.md",
+      ".claude/skills/x/SKILL.md",
+      ".claude/hooks/x.sh",
+      ".mcp.json",
+      ".githooks/pre-commit",
+      ".pre-commit-config.yaml",
+      "lefthook.yml",
+      ".lefthook.yml",
+    ]) {
+      expect(reasons).toContain(`auto-exec-path:${path}`);
+    }
+  });
+
+  it("accepts a change to instruction documents that Claude Code only reads", async () => {
+    const run = await produceRun({ roots, branchFiles: { "CLAUDE.md": "x\n", "AGENTS.md": "x\n", "docs/.claude-notes.md": "x\n" } });
+
+    const report = await ingestRun(optionsFor(run));
+
+    expect(report.reasons).toEqual([]);
+    expect(report.verdict).toBe("accept");
+  });
+
   it("rejects a change to the repository config but not to other files under .aidd", async () => {
     const run = await produceRun({ roots, branchFiles: { ".aidd/autopilot.json": "{}\n" } });
     expect(reasonsOf(await expectReject(run))).toContain("auto-exec-path:.aidd/autopilot.json");

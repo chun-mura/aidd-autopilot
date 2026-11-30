@@ -81,7 +81,7 @@ stage ごとに proxy を作り直す (許可リストは起動時の環境変�
   - 通常ファイルのみ (symlink・hardlink・device・FIFO を拒否)、相対で `..` を含まない名前
   - manifest の digest と各ファイルの一致、余分なファイルの拒否
   - `branch.bundle` を tmpfs の bare repo に `git bundle verify` と fetch で展開し、上限を超えたら拒否 (圧縮爆弾は tmpfs の size と memory で止まる)。base の子孫で、commit が1つ以上あること (0 commit の succeeded を拒否する)
-  - 自動実行されるパスの変更を拒否する (既定: `.github/workflows/**`・`.github/actions/**`・`.gitmodules`・`.envrc`・`.vscode/**`・`.devcontainer/**`・`.husky/**`)。CI やエディタで、人の確認の前に動くため
+  - 自動実行されるパスの変更を拒否する (既定: `.github/workflows/**`・`.github/actions/**`・`.gitmodules`・`.envrc`・`.vscode/**`・`.devcontainer/**`・`.husky/**`・`.githooks/**`・`.pre-commit-config.yaml`・`lefthook.yml`・`.lefthook.yml`・`.claude/**`・`.mcp.json`)。CI・エディタ・git hook・Claude Code で、人の確認の前に動くため
 - host は quarantine のファイルを、O_NOFOLLOW と通常ファイルの確認をしてから、上限を付けて読み、manifest の digest をもう一度照合する。host は成果物を展開も実行もしない。
 
 ### 通信 (AC-PRIV-005)

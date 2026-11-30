@@ -44,6 +44,16 @@ export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
   ".vscode/**",
   ".devcontainer/**",
   ".husky/**",
+  // Local git hook managers: a hook installed on a developer's machine runs whatever these define on the next commit.
+  ".githooks/**",
+  ".pre-commit-config.yaml",
+  "lefthook.yml",
+  ".lefthook.yml",
+  // Claude Code project configuration: hooks, commands, agents, skills and MCP servers are loaded and run by the
+  // next session in the repository, on a developer's machine or in the next run's agent stage. Instruction
+  // documents such as CLAUDE.md are only read and stay allowed.
+  ".claude/**",
+  ".mcp.json",
   // The repository's own settings: only its owners change them, never an agent-authored pull request.
   ".aidd/autopilot.json",
 ];
