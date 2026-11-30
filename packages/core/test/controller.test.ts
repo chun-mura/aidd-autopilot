@@ -228,6 +228,102 @@ describe("Controller", () => {
     expect(undeclared.artifacts.requests[0]).not.toHaveProperty("setup");
   });
 
+  describe("harness verification", () => {
+    const verify = { commands: ["npm run lint", "npm test"], timeout_seconds: 600 };
+    const passingRuns = {
+      runs: [
+        { attempt: 1, commands: [{ command: "npm run lint", exit_code: 2, timed_out: false, duration_ms: 900 }] },
+        {
+          attempt: 2,
+          commands: [
+            { command: "npm run lint", exit_code: 0, timed_out: false, duration_ms: 1200 },
+            { command: "npm test", exit_code: 0, timed_out: false, duration_ms: 34_567 },
+          ],
+        },
+      ],
+    };
+    const withHarness = (runs: unknown) => {
+      const result = succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } });
+      return { ...result, artifacts: { ...result.artifacts, harness_verification: JSON.stringify(runs) } };
+    };
+    const declaredPorts = (result: unknown) => ({
+      ...makePorts(result),
+      repositoryConfig: (_repository: string) => ({ ...resolvedConfig(), verify }),
+    });
+
+    it("pins the declared verify commands into the request, and leaves them out when none are declared", async () => {
+      const declared = declaredPorts(withHarness(passingRuns));
+      await tick(new Controller(declared));
+      expect(declared.artifacts.requests[0]?.verify).toEqual(verify);
+
+      const undeclared = { ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })), repositoryConfig: () => resolvedConfig() };
+      await tick(new Controller(undeclared));
+      expect(undeclared.artifacts.requests[0]).not.toHaveProperty("verify");
+    });
+
+    it("lists the declared commands and their results in a fixed section of the PR body", async () => {
+      const ports = declaredPorts(withHarness(passingRuns));
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests[0]?.body).toBe([
+        "y",
+        "",
+        "## 検証",
+        "",
+        "ハーネスが `.aidd/autopilot.json` の `verify.commands` を順に実行し、すべて終了コード 0 で終わりました (2 回目の実行)。",
+        "",
+        "- `npm run lint`: 成功 (1.2 秒)",
+        "- `npm test`: 成功 (34.6 秒)",
+        "",
+        "それまでの実行:",
+        "- 1 回目: `npm run lint` が終了コード 2 で失敗",
+      ].join("\n"));
+    });
+
+    it("states in the PR body that harness verification was not declared", async () => {
+      const ports = { ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })), repositoryConfig: () => resolvedConfig() };
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests[0]?.body).toContain("## 検証\n\nハーネス検証は宣言されていません");
+    });
+
+    it.each([
+      ["the artifact is missing", succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })],
+      ["the last run failed", withHarness({ runs: [passingRuns.runs[0]] })],
+      ["the last run skipped a declared command", withHarness({ runs: [{ attempt: 1, commands: [passingRuns.runs[1]!.commands[0]] }] })],
+      ["a command differs from the declaration", withHarness({ runs: [{ attempt: 1, commands: [
+        { command: "npm run lint", exit_code: 0, timed_out: false, duration_ms: 1 },
+        { command: "true", exit_code: 0, timed_out: false, duration_ms: 1 },
+      ] }] })],
+      ["a timed-out command reports exit 0", withHarness({ runs: [{ attempt: 1, commands: [
+        { command: "npm run lint", exit_code: 0, timed_out: true, duration_ms: 1 },
+        { command: "npm test", exit_code: 0, timed_out: false, duration_ms: 1 },
+      ] }] })],
+    ])("blocks without opening a pull request when %s, whatever the run status says", async (_case, result) => {
+      const ports = declaredPorts(result);
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests).toEqual([]);
+      expect(ports.issue.blocked[0]?.message).toContain("Harness verification did not pass");
+      expect(ports.issue.blocked[0]?.message).toContain("branch aidd/issue-7 was pushed");
+    });
+
+    it("quotes a command that contains backticks without breaking the code span", async () => {
+      const tricky = { commands: ["echo `date`"], timeout_seconds: 60 };
+      const ports = {
+        ...makePorts(withHarness({ runs: [{ attempt: 1, commands: [{ command: "echo `date`", exit_code: 0, timed_out: false, duration_ms: 10 }] }] })),
+        repositoryConfig: () => ({ ...resolvedConfig(), verify: tricky }),
+      };
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests[0]?.body).toContain("- `` echo `date` ``: 成功 (0.0 秒)");
+    });
+  });
+
   it("blocks an Issue whose repository config is invalid without launching a runner", async () => {
     const ports = {
       ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
@@ -934,7 +1030,7 @@ describe("Controller", () => {
       branch: "aidd/issue-7",
       base: "main",
       title: "x",
-      body: "y",
+      body: expect.stringMatching(/^y\n\n## 検証\n/),
       idempotency_key: "run-1",
     }]);
     expect(ports.runner.collectedRuns).toHaveLength(1);
