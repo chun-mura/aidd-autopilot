@@ -35,26 +35,64 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 - `gh` `jq` `python3` (`brew install gh jq`。python3 は `scripts/install-launchd.sh` と `scripts/install-systemd.sh` が使う)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
 
-### GitHub token
+### GitHub App
 
-controller と runner には、別々の PAT を用意する。runner PAT を Issue/PR 操作に使ったり、
-controller PAT を runner に渡したりしない。
+GitHub の認証は GitHub App 1つで行う。PAT は使わない。controller は App の秘密鍵から
+installation access token (有効期限1時間) を自分で発行する。
 
-| 設定キー | 種類 | 付与する権限 |
-|---|---|---|
-| `controller_github_token` | controller 専用の fine-grained PAT | Issues / Pull requests の Read+Write、Contents の Read、Administration の Read+Write |
-| `runner_github_token` | runner 専用の別 PAT | 作業 branch の Contents Read+Write だけ |
+- controller 自身の token: 設定した repository だけに絞り、下表の controller 用の権限で発行する。
+  メモリ上にだけ置き、期限の10分前に発行し直す。ファイルにもログにも書かない。どのコンテナにも渡さない
+- runner の token: publish stage の直前に run ごとに発行する。その run の repository 1つだけ、
+  Contents Read+Write だけに絞る (`repositories: [<repo>]`、`permissions: {"contents": "write"}`)。
+  publish stage にだけ stdin で渡す。agent stage が長くても、token の寿命はそこで減らない。
+  期限が publish stage の上限 (300秒) と余裕60秒より短ければ、publish stage を起動せずに run を止める。
+  publish stage が終わったあと (起動しなかった場合も) `DELETE /installation/token` で失効させる。
+  失効に失敗しても run の結果は変えず、token を含まない警告を stderr に出す
+- GitHub が返した token の権限と repository が要求と一致しなければ、その token は使わない
+  (GitHub が暗黙に付ける Metadata Read は、応答にあってもなくてもよい)
+- 秘密鍵は config の読み込み時には読まない。token が最初に要るときと、dispatch 前の release gate で読んで検査する。
+  鍵ファイルが壊れていても dispatch が止まるだけで、`status`・`stop`・`resume`・`prune`、
+  既存 run の reconcile とコンテナの片付けは動く (GitHub への書き込みが要る後始末は、鍵を直すまで失敗する)
 
-controller は main の保護を確かめるために ruleset の `bypass_actors` を取得する。
-Metadata Read だけではこのフィールドを確認できず、PAT の権限に加えて発行ユーザーにも次の権限が要る。
+App に付与する repository permission (installation token はこの範囲からさらに絞って発行する):
 
-- repository-level ruleset: repository admin、または `edit repository rules` カスタムロール
-- org / enterprise から継承した ruleset: その親 ruleset への write access も必要。
-  repository admin と `edit repository rules` が対象とするのは repository-level ruleset だけであり、
-  親 ruleset の権限を付与しない
+| 権限 | レベル | 使う側 | 理由 |
+|---|---|---|---|
+| Issues | Read and write | controller | ラベル・コメントの操作 |
+| Pull requests | Read and write | controller | PR の作成と検索 |
+| Contents | Read and write | controller は Read、runner は Write | `.aidd/autopilot.json` の読み取り、作業 branch の push |
+| Administration | Read and write | controller | ruleset の `bypass_actors` は、ruleset に write できる呼び出し元にだけ返る |
+| Metadata | Read | 両方 | GitHub が必須にする |
 
-runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339 で書く。期限が切れている、
-または1 run が終わる前に切れる場合、production dispatch は拒否される。
+Workflows 権限は付けない。runner の token は `.github/workflows/` を変える push ができない。
+org / enterprise から継承した ruleset の `bypass_actors` は、App に Organization の Administration
+権限が無いと見えない可能性がある (実 GitHub では未確認)。release gate は bypass actor が空だと確かめられない
+ruleset を合格にしない (その場合は classic protection が条件を満たすときだけ通る) ので、どちらでも拒否側に倒れる。
+App を ruleset の bypass actor に入れない (入れると release gate が dispatch を拒否する)。
+
+作り方:
+
+1. GitHub の Settings → Developer settings → GitHub Apps → New GitHub App (org の場合は org の Settings) で作る。
+   Webhook は使わないので Active を外す。Callback URL も不要。
+   "Where can this GitHub App be installed?" は "Only on this account" にする
+2. 上表の repository permission を付ける。それ以外の権限と event は付けない
+3. 作成後の画面で App ID を控え、"Generate a private key" で秘密鍵 (PEM) をダウンロードする
+4. 秘密鍵を controller の利用者だけが読める場所に置く。controller は symlink、group / other に読める鍵、
+   別の利用者が所有する鍵を release gate で拒否する:
+
+   ```bash
+   install -m 600 ~/Downloads/<app-name>.*.private-key.pem ~/.aidd-autopilot/github-app.pem
+   rm ~/Downloads/<app-name>.*.private-key.pem
+   ```
+
+5. App の "Install App" から、対象 repository を持つ user / org に install する。
+   "Only select repositories" で対象 repository だけを選ぶ
+6. install 後の URL (`https://github.com/settings/installations/<id>`、org の場合は
+   `https://github.com/organizations/<org>/settings/installations/<id>`) の数字が installation id。
+   owner ごとに `github_app.installations` に書く
+
+鍵が漏れた疑いがあるときは、App の設定画面で鍵を削除して新しい鍵を作り、`private_key_path` の中身を置き換える。
+発行済みの installation token は最長1時間で切れる。
 
 ### 対象リポジトリ
 
@@ -82,9 +120,11 @@ runner PAT には期限があり、`runner_github_token_expires_at` に RFC 3339
          "approved_on": "2026-11-28"
        }
      },
-     "controller_github_token": "<Issues/PR write, Contents read, Administration write PAT>",
-     "runner_github_token": "<runner 専用の Contents write PAT>",
-     "runner_github_token_expires_at": "2027-01-31T00:00:00Z",
+     "github_app": {
+       "app_id": 123456,
+       "private_key_path": "/absolute/path/to/.aidd-autopilot/github-app.pem",
+       "installations": {"<owner>": 12345678}
+     },
      "runner_model_token": "<Claude OAuth token or API key>",
      "runner_model_auth_mode": "oauth",
      "runner_image": "sha256:<64 hex Docker image ID>",
@@ -265,8 +305,10 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 
 - モデル token を回転しても、起動済みの run は止まらない (token は起動時に1回だけ渡されるため)。
   進行中の run を遮断するには `controller stop` を使う
-- runner token の期限が publish 時点で切れていれば、その run は push せずに blocked になる。
-  別の credential には切り替えない
+- runner token は publish の直前に発行する。発行できない、または publish stage が終わる前に切れる token
+  しか得られなければ、その run は push せずに止まる。別の credential には切り替えない
+- App の秘密鍵を作り直すと、古い鍵では controller も runner も token を発行できなくなる
+- runner token は publish のあとに失効させる。失効に失敗しても最長1時間で切れる
 
 ## 設定項目 (config.json)
 
@@ -275,9 +317,9 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | repositories | (必須) | 監視対象リポジトリの配列 |
 | repository_workspaces | (必須) | 各 repository と基準 checkout 絶対パスの対応。origin を照合し、run ごとに固定コピーを作る |
 | repository_model_data_policies | (必須) | 各 repository の `classification`・`approved_by`・`approved_on` (`YYYY-MM-DD`)。repository と過不足なく1対1で対応させる。release gate はこれが無い repository を dispatch しない |
-| controller_github_token | (必須) | controller 専用の Issue / PR credential。必要な権限は [GitHub token](#github-token) |
-| runner_github_token | (必須) | runner 専用の作業 branch credential。publish stage にだけ stdin で渡す。Contents Read+Write だけを付与する。controller token と同じ値は不可 |
-| runner_github_token_expires_at | (必須) | runner token の期限 (RFC 3339、offset 必須)。期限切れ、または1 run が終わる前に切れる場合は dispatch を拒否する。publish が失敗しても、別の token には切り替えない |
+| github_app.app_id | (必須) | GitHub App の App ID (正の整数)。作り方は [GitHub App](#github-app) |
+| github_app.private_key_path | (必須) | App の秘密鍵 (RSA、PEM) の絶対パス。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は release gate と最初の token 発行で検査する |
+| github_app.installations | (必須) | owner ごとの installation id。`repositories` の owner と過不足なく対応させる |
 | runner_model_token | (必須) | runner 専用のモデル credential。agent stage にだけ stdin で渡す |
 | runner_model_auth_mode | (必須) | `oauth` または `api_key` |
 | container_runtime | (必須) | 実行可能ファイルの絶対パス。起動時に symlink を解決し、canonical path を固定する。実行は canonical path で行い、argv0 には宣言したパスの basename（例: `docker`）を渡す（OrbStack の `docker-tools` は argv0 で動作を分岐するため） |
@@ -358,7 +400,7 @@ run の label が付いたものを全部削除し、残数が 0 であること
 | deps | 依存レジストリだけ (proxy 経由) | なし | `.aidd/autopilot.json` の `setup.commands` があればそれを順に実行する。無ければ lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
 | agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
 | ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
-| publish | GitHub だけ (proxy 経由) | runner token (stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
+| publish | GitHub だけ (proxy 経由) | その run の repository だけに効く Contents write の installation token (直前に発行し、stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
 
 コンテナの制限:
 

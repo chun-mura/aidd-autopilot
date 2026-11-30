@@ -1,3 +1,4 @@
+import { createPrivateKey, type KeyObject } from "node:crypto";
 import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
@@ -10,11 +11,21 @@ export interface EgressAllowlist {
   publish: string[];
 }
 
+export interface GitHubAppConfig {
+  appId: number;
+  /**
+   * Absolute path of the owner-only key file. Only the path is checked at load: the key is read when a
+   * token is first needed and by the release gate, so stop, status, resume, prune, and container cleanup
+   * keep working while the key file is bad.
+   */
+  privateKeyPath: string;
+  /** Installation id per repository owner. */
+  installations: Record<string, number>;
+}
+
 export interface ControllerConfig {
   repositories: string[];
-  controllerGithubToken: string;
-  runnerGithubToken: string;
-  runnerGithubTokenExpiresAt: string;
+  githubApp: GitHubAppConfig;
   runnerModelToken: string;
   runnerModelAuthMode: "oauth" | "api_key";
   runnerImage: string;
@@ -47,15 +58,13 @@ export interface ControllerConfig {
 
 const DIGEST_PINNED_IMAGE = /^(?:sha256:[0-9a-f]{64}|[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_.-]+)?@sha256:[0-9a-f]{64})$/;
 const DOMAIN = /^(?:\*\.)?(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
-const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const MAX_PRIVATE_KEY_BYTES = 16 * 1024;
 const EGRESS_STAGES = ["deps", "agent", "publish"] as const;
 const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "repositories",
   "repository_workspaces",
   "repository_model_data_policies",
-  "controller_github_token",
-  "runner_github_token",
-  "runner_github_token_expires_at",
+  "github_app",
   "runner_model_token",
   "runner_model_auth_mode",
   "runner_image",
@@ -108,16 +117,11 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   if (repositories.length === 0 || !repositories.every(isRepository)) throw new Error("At least one valid repository is required");
   const repositoryWorkspaces = workspaceMappings(value.repository_workspaces, repositories);
   const repositoryModelDataPolicies = modelDataPolicies(value.repository_model_data_policies, repositories);
-  const controllerGithubToken = credential(value.controller_github_token, "controller GitHub credential");
-  const runnerGithubToken = credential(value.runner_github_token, "runner GitHub credential");
-  const runnerGithubTokenExpiresAt = rfc3339(value.runner_github_token_expires_at, "runner_github_token_expires_at");
+  const githubApp = githubAppConfig(value.github_app, repositories);
   const runnerModelToken = credential(value.runner_model_token, "runner model credential");
   const runnerModelAuthMode = value.runner_model_auth_mode;
   if (runnerModelAuthMode !== "oauth" && runnerModelAuthMode !== "api_key") {
     throw new Error("runner_model_auth_mode must be oauth or api_key");
-  }
-  if (controllerGithubToken === runnerGithubToken) {
-    throw new Error("Controller and runner GitHub credentials must be separate");
   }
   const runnerImage = string(value.runner_image, "runner_image");
   if (!DIGEST_PINNED_IMAGE.test(runnerImage)) throw new Error("runner_image must use an immutable sha256 digest");
@@ -135,9 +139,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
 
   return {
     repositories,
-    controllerGithubToken,
-    runnerGithubToken,
-    runnerGithubTokenExpiresAt,
+    githubApp,
     runnerModelToken,
     runnerModelAuthMode,
     runnerImage,
@@ -167,7 +169,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   };
 }
 
-export function assertProductionReleaseConfig(config: ControllerConfig, now: Date = new Date()): void {
+export function assertProductionReleaseConfig(config: ControllerConfig): void {
   if (config.egress !== "allowlist") throw new Error("Production dispatch requires egress allowlist mode");
   if (!DIGEST_PINNED_IMAGE.test(config.runnerImage) || !DIGEST_PINNED_IMAGE.test(config.proxyImage)) {
     throw new Error("Production dispatch requires immutable runner and proxy image digests");
@@ -179,11 +181,6 @@ export function assertProductionReleaseConfig(config: ControllerConfig, now: Dat
   const requiredOutputBytes = config.maxBundleBytes + config.maxArtifactBytes;
   if (output === undefined || output.bytes < requiredOutputBytes) {
     throw new Error(`Production dispatch refused: output_size (${config.outputSize}) must hold max_bundle_bytes plus max_artifact_bytes (${requiredOutputBytes} bytes); raise output_size or lower max_bundle_bytes or max_artifact_bytes`);
-  }
-  const expiresAt = Date.parse(config.runnerGithubTokenExpiresAt);
-  const requiredUntil = now.getTime() + config.limits.max_wall_clock_seconds * 1000 + 60 * 60 * 1000;
-  if (!(expiresAt > requiredUntil)) {
-    throw new Error("Production dispatch refused: runner_github_token_expires_at is expired or expires before one run can finish");
   }
   for (const repository of config.repositories) {
     if (config.repositoryModelDataPolicies[repository] === undefined) {
@@ -227,12 +224,64 @@ function credential(value: unknown, name: string): string {
   return value;
 }
 
-function rfc3339(value: unknown, name: string): string {
-  if (typeof value !== "string" || !RFC3339.test(value) || Number.isNaN(Date.parse(value))) {
-    throw new Error(`${name} is required and must be an RFC3339 timestamp`);
+function githubAppConfig(value: unknown, repositories: readonly string[]): GitHubAppConfig {
+  if (!isRecord(value)) throw new Error("github_app is required: app_id, private_key_path, and installations");
+  for (const key of Object.keys(value)) {
+    if (!["app_id", "private_key_path", "installations"].includes(key)) throw new Error(`github_app has unknown key: ${key}`);
   }
-  return value;
+  const appId = value.app_id;
+  if (!Number.isInteger(appId) || (appId as number) < 1) throw new Error("github_app.app_id must be a positive integer");
+  const privateKeyPath = absolutePath(value.private_key_path, "github_app.private_key_path");
+  if (!isRecord(value.installations)) throw new Error("github_app.installations must map every repository owner to an installation id");
+  const owners = [...new Set(repositories.map((repository) => repository.split("/")[0]!))].sort();
+  const configured = Object.keys(value.installations).sort();
+  if (configured.length !== owners.length || configured.some((owner, index) => owner !== owners[index])) {
+    throw new Error("github_app.installations must name exactly the owners of the configured repositories");
+  }
+  const installations: Record<string, number> = {};
+  for (const owner of owners) {
+    const id = value.installations[owner];
+    if (!Number.isInteger(id) || (id as number) < 1) throw new Error(`github_app.installations.${owner} must be a positive integer`);
+    installations[owner] = id as number;
+  }
+  return { appId: appId as number, privateKeyPath, installations };
 }
+
+/**
+ * Reads the App private key. The file must be a regular file, not a link, owned by the controller user
+ * and closed to group and others, and hold an RSA key. A KeyObject never serializes its key material.
+ */
+export async function readGitHubAppPrivateKey(path: string): Promise<KeyObject> {
+  let text: string;
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const metadata = await file.stat();
+      if (!metadata.isFile()) throw new Error("not a regular file");
+      if ((metadata.mode & 0o077) !== 0) throw new KeyFileError("github_app.private_key_path must be owner-only (mode 0600 or 0400)");
+      if (typeof process.getuid === "function" && metadata.uid !== process.getuid()) {
+        throw new KeyFileError("github_app.private_key_path must be owned by the controller user");
+      }
+      if (metadata.size > MAX_PRIVATE_KEY_BYTES) throw new Error("too large");
+      text = await file.readFile("utf8");
+    } finally {
+      await file.close();
+    }
+  } catch (error: unknown) {
+    if (error instanceof KeyFileError) throw error;
+    throw new Error("github_app.private_key_path must be a readable regular file, not a symbolic link", { cause: error });
+  }
+  let key: KeyObject;
+  try {
+    key = createPrivateKey(text);
+  } catch {
+    throw new Error("github_app.private_key_path must hold an RSA private key in PEM form");
+  }
+  if (key.asymmetricKeyType !== "rsa") throw new Error("github_app.private_key_path must hold an RSA private key in PEM form");
+  return key;
+}
+
+class KeyFileError extends Error {}
 
 function stringArray(value: unknown, name: string): string[] {
   if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string" && entry.length > 0)) {

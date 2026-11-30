@@ -136,6 +136,8 @@ const SETUP_COMMANDS_SCRIPT = [
 
 const DEFAULT_STAGE_TIMEOUT_MS = { seed: 300_000, deps: 900_000, publish: 300_000 } as const;
 const DEFAULT_GRACE_SECONDS = 60;
+/** Clock skew allowance between the host and GitHub on top of the publish stage's own timeout. */
+const CREDENTIAL_EXPIRY_MARGIN_MS = 60_000;
 
 // Root owns the config directory, and the workflow group may write in it. The setgid bit makes
 // every entry the runner copies there inherit the workflow group (the runner has no CAP_CHOWN).
@@ -182,9 +184,19 @@ export interface StagedRunnerOptions {
   /** Model credential. Sent to the agent stage on stdin only. */
   modelToken: string;
   modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_API_KEY";
-  /** Runner credential. Sent to the publish stage on stdin only. */
-  runnerGitHubToken: string;
-  runnerGitHubTokenExpiresAt: string;
+  /**
+   * Issues the publish stage's credential for one repository. It is asked for right before that stage,
+   * after the emergency-stop check, so a long agent stage never uses up its lifetime. The credential
+   * goes to the publish stage on stdin only.
+   */
+  runnerGitHubCredential: (repository: string) => Promise<RunnerGitHubCredential>;
+  /**
+   * Revokes the credential once the publish stage has finished or was refused before it started. A
+   * failed revocation is reported through `warn` without the token and does not change the run outcome.
+   */
+  revokeRunnerGitHubCredential: (credential: RunnerGitHubCredential) => Promise<void>;
+  /** Operator warnings that do not change a run's outcome. Defaults to stderr. */
+  warn?: (message: string) => void;
   /** Shadow runs never publish a branch. */
   shadowMode?: boolean;
   commandRunner?: CommandRunner;
@@ -202,6 +214,11 @@ export interface StagedRunnerOptions {
    * and in particular the publish stage. A true answer ends the run with EmergencyStopError.
    */
   emergencyStopRequested?: (stage: RunStage) => Promise<boolean>;
+}
+
+export interface RunnerGitHubCredential {
+  token: string;
+  expires_at: string;
 }
 
 export interface StageLimits {
@@ -234,6 +251,8 @@ interface RunContext {
   setup: RunRequest["setup"];
   /** One entry per proxy stage, read before that proxy is removed. A read that failed is recorded as unavailable. */
   stageLogs: StageLog[];
+  /** Credentials issued for this run only. Kept out of arguments and redacted like the configured ones. */
+  secrets: string[];
 }
 
 interface StageSpec {
@@ -296,8 +315,8 @@ export class StagedDockerRunner implements RunnerLauncher {
       commandRunner: this.commandRunner,
       environment: this.environment,
     });
-    this.secrets = [options.modelToken, options.runnerGitHubToken].filter((value) => value.length > 0);
-    if (this.secrets.length === 0) throw new Error("Model credential is required");
+    if (options.modelToken.length === 0) throw new Error("Model credential is required");
+    this.secrets = [options.modelToken];
   }
 
   async launch(requestPath: string): Promise<LaunchedRun> {
@@ -337,6 +356,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       agentStarted: false,
       setup: request.setup,
       stageLogs: [],
+      secrets: [],
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -378,7 +398,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       return await this.settle(context);
     } catch (error: unknown) {
       if (error instanceof PermanentRunnerError) throw error;
-      throw new PermanentRunnerError(this.causeOf(error));
+      throw new PermanentRunnerError(this.causeOf(error, context));
     }
   }
 
@@ -409,7 +429,7 @@ export class StagedDockerRunner implements RunnerLauncher {
           failure_code: "runner_infrastructure",
           failure_kind: "retryable_external",
           total_cost: "0",
-          message: `Runner infrastructure failed before the agent stage started: ${this.causeOf(primary)}`,
+          message: `Runner infrastructure failed before the agent stage started: ${this.causeOf(primary, context)}`,
         });
       }
       // A stop decides the run's outcome in the controller, and a missing runtime is an operator fault that
@@ -418,7 +438,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       if (primary instanceof EmergencyStopError || primary instanceof RuntimeUnavailableError) throw asPermanent(primary);
       return this.writeTerminalResult(context, "failed", {
         failure_code: "runner_stage_failed",
-        message: `Runner stage failed before a result was produced: ${this.causeOf(primary)}`,
+        message: `Runner stage failed before a result was produced: ${this.causeOf(primary, context)}`,
       });
     }
     if (teardownFailed) throw new PermanentRunnerError(`Run teardown failed: ${context.runId}`);
@@ -434,9 +454,9 @@ export class StagedDockerRunner implements RunnerLauncher {
    * replaced, and a fixed length bound. Pre-agent errors can carry a seed or deps stderr tail, which
    * is the only stage output that reaches here; the agent and publish stages never do.
    */
-  private causeOf(error: unknown): string {
+  private causeOf(error: unknown, context: RunContext): string {
     let text = (error instanceof Error ? error.message : "unknown failure").replace(/[^\x20-\x7e]/g, "");
-    for (const secret of this.secrets) text = text.split(secret).join("[redacted]");
+    for (const secret of [...this.secrets, ...context.secrets]) text = text.split(secret).join("[redacted]");
     // The Issue receives this text, so no absolute path of the host may appear in it.
     text = text.replace(HOST_PATH, "[path]");
     return text.slice(0, MAX_CAUSE_LENGTH);
@@ -616,7 +636,7 @@ export class StagedDockerRunner implements RunnerLauncher {
     };
   }
 
-  private publishSpec(context: RunContext, proxyUrl: string, publishDirectory: string, tip: string): StageSpec {
+  private publishSpec(context: RunContext, proxyUrl: string, publishDirectory: string, tip: string, credential: RunnerGitHubCredential): StageSpec {
     const testing = this.options.testing;
     const localRemote = testing !== undefined && "localPublishRemote" in testing ? testing.localPublishRemote : undefined;
     const testRemote = testing !== undefined && "publishRemote" in testing ? testing.publishRemote : undefined;
@@ -653,11 +673,8 @@ export class StagedDockerRunner implements RunnerLauncher {
         tmpMount(this.options.limits.tmpSize),
         `${CONTAINER_COORDINATOR_HOME}:rw,nosuid,nodev,uid=${COORDINATOR_UID},gid=${COORDINATOR_UID},mode=0700,size=${this.options.limits.tmpSize}`,
       ],
-      stdin: envelopeLine({
-        token: this.options.runnerGitHubToken,
-        expires_at: this.options.runnerGitHubTokenExpiresAt,
-      }),
-      timeoutMs: this.options.stageTimeoutsMs?.publish ?? DEFAULT_STAGE_TIMEOUT_MS.publish,
+      stdin: envelopeLine({ token: credential.token, expires_at: credential.expires_at }),
+      timeoutMs: this.publishTimeoutMs(),
     };
   }
 
@@ -666,14 +683,49 @@ export class StagedDockerRunner implements RunnerLauncher {
     await mkdir(publishDirectory, { recursive: true, mode: 0o755 });
     await copyFile(join(verifiedDirectory, BRANCH_BUNDLE_FILE), join(publishDirectory, BRANCH_BUNDLE_FILE), constants.COPYFILE_EXCL);
     await chmod(join(publishDirectory, BRANCH_BUNDLE_FILE), 0o444);
-    const result = await this.withProxy(context, "publish", this.options.egress.publish, (proxy) => this.runStage(
-      context,
-      this.publishSpec(context, proxy, publishDirectory, tip),
-    ));
+    // runStage checks the stop again; this check keeps a credential from being issued under a stop.
+    if (await this.options.emergencyStopRequested?.("publish") === true) throw new EmergencyStopError("publish");
+    const credential = await this.issueRunnerCredential(context);
+    let result: Awaited<ReturnType<StagedDockerRunner["runStage"]>>;
+    try {
+      this.assertCredentialLifetime(credential);
+      result = await this.withProxy(context, "publish", this.options.egress.publish, (proxy) => this.runStage(
+        context,
+        this.publishSpec(context, proxy, publishDirectory, tip, credential),
+      ));
+    } finally {
+      await this.options.revokeRunnerGitHubCredential(credential).catch((error: unknown) => {
+        (this.options.warn ?? warnOnStderr)(`Runner GitHub credential for run ${context.runId} could not be revoked: ${this.causeOf(error, context)}`);
+      });
+    }
     if (result.exitCode !== 0) {
       const outcome = result.outcome === "" ? "" : ` (${result.outcome})`;
       throw new PermanentRunnerError(`Publish stage failed with exit ${result.exitCode}${outcome}`);
     }
+  }
+
+  /** Issues the run's credential and registers its token for argument checks and redaction. */
+  private async issueRunnerCredential(context: RunContext): Promise<RunnerGitHubCredential> {
+    let credential: RunnerGitHubCredential;
+    try {
+      credential = await this.options.runnerGitHubCredential(context.repository);
+    } catch (error: unknown) {
+      throw new PermanentRunnerError(`Runner GitHub credential could not be issued: ${this.causeOf(error, context)}`);
+    }
+    context.secrets.push(credential.token);
+    return credential;
+  }
+
+  /** Refuses a credential that could expire while the publish stage is still allowed to run. */
+  private assertCredentialLifetime(credential: RunnerGitHubCredential): void {
+    const requiredUntil = this.now().getTime() + this.publishTimeoutMs() + CREDENTIAL_EXPIRY_MARGIN_MS;
+    if (!(Date.parse(credential.expires_at) > requiredUntil)) {
+      throw new PermanentRunnerError("Runner GitHub credential expires before the publish stage could finish");
+    }
+  }
+
+  private publishTimeoutMs(): number {
+    return this.options.stageTimeoutsMs?.publish ?? DEFAULT_STAGE_TIMEOUT_MS.publish;
   }
 
   private async verifyQuarantine(context: RunContext, verifiedDirectory: string): Promise<RunResult> {
@@ -774,7 +826,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       this.options.image,
       ...spec.arguments,
     ];
-    this.assertNoSecretInArguments(argv);
+    this.assertNoSecretInArguments(argv, context);
 
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -984,8 +1036,8 @@ export class StagedDockerRunner implements RunnerLauncher {
     return request;
   }
 
-  private assertNoSecretInArguments(argv: readonly string[]): void {
-    for (const secret of this.secrets) {
+  private assertNoSecretInArguments(argv: readonly string[], context: RunContext): void {
+    for (const secret of [...this.secrets, ...context.secrets]) {
       if (argv.some((argument) => argument.includes(secret))) throw new Error("Secret value must not appear in container arguments");
     }
   }
@@ -1023,6 +1075,10 @@ function isRetryableBeforeAgent(context: RunContext, error: unknown): boolean {
 function asPermanent(error: unknown): Error {
   if (error instanceof PermanentRunnerError) return error;
   return new PermanentRunnerError(error instanceof Error ? error.message : "Runner pipeline failed");
+}
+
+function warnOnStderr(message: string): void {
+  process.stderr.write(`${message}\n`);
 }
 
 function resourceRunIdFor(runId: string): string {

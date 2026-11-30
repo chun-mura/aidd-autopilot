@@ -7,6 +7,7 @@ import type { IssueContext, IssueSource, PullRequestInput, TaskRef } from "../..
 import type { StagedRunnerOptions } from "../../../packages/platform-docker/src/index.js";
 import type { ControllerConfig } from "../../../apps/controller/src/config.js";
 import { DOCKER_ENABLED, PROXY_IMAGE, RUNNER_IMAGE, RUNTIME, dockerOk, fakeSecret, repositoryRoot } from "./harness.js";
+import { testGitHubApp } from "../../../fixtures/github-app.js";
 
 // Shared fixtures for the emergency-stop and credential-revocation drills. Everything here runs on a
 // local bare remote with fake credentials; no GitHub or model API is contacted.
@@ -56,8 +57,11 @@ export function drillOptions(input: {
   remote: string;
   expiresAt?: string;
   testing?: boolean;
-}): StagedRunnerOptions {
+}): StagedRunnerOptions & { runnerToken: string } {
+  const runnerToken = fakeSecret();
+  const expiresAt = input.expiresAt ?? FUTURE;
   return {
+    runnerToken,
     image: input.image,
     proxyImage: PROXY_IMAGE,
     runtime: RUNTIME,
@@ -77,8 +81,8 @@ export function drillOptions(input: {
     },
     modelToken: fakeSecret(),
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
-    runnerGitHubToken: fakeSecret(),
-    runnerGitHubTokenExpiresAt: input.expiresAt ?? FUTURE,
+    runnerGitHubCredential: async () => ({ token: runnerToken, expires_at: expiresAt }),
+    revokeRunnerGitHubCredential: async () => undefined,
     testing: { localPublishRemote: input.remote },
   };
 }
@@ -183,9 +187,7 @@ export async function expectOwnerOnlyTree(root: string, secrets: string[]): Prom
 export function drillConfig(dataDirectory: string, repository: DrillRepository, runnerImage: string): ControllerConfig {
   return {
     repositories: [REPOSITORY],
-    controllerGithubToken: "controller-token",
-    runnerGithubToken: "runner-token",
-    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    githubApp: testGitHubApp(),
     runnerModelToken: "model-token",
     runnerModelAuthMode: "oauth",
     runnerImage,

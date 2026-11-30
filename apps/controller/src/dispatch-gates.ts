@@ -1,4 +1,4 @@
-import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, type ControllerConfig } from "./config.js";
+import { assertContainerRuntimeAvailable, assertProductionReleaseConfig, readGitHubAppPrivateKey, type ControllerConfig } from "./config.js";
 import { readEmergencyStop } from "./emergency-stop.js";
 import type { RefusedGate } from "./status-report.js";
 
@@ -14,10 +14,9 @@ export interface DispatchGate {
  */
 export function localDispatchGates(input: {
   config: ControllerConfig;
-  now: () => Date;
   verifyImages: (config: ControllerConfig) => Promise<void>;
 }): DispatchGate[] {
-  const { config, now, verifyImages } = input;
+  const { config, verifyImages } = input;
   return [
     {
       name: "emergency_stop",
@@ -28,7 +27,18 @@ export function localDispatchGates(input: {
         }
       },
     },
-    { name: "release_config", check: async () => assertProductionReleaseConfig(config, now()) },
+    {
+      name: "release_config",
+      check: async () => {
+        assertProductionReleaseConfig(config);
+        // Dispatch fails closed on a bad key; recovery and cleanup ran before this gate and do not need it.
+        try {
+          await readGitHubAppPrivateKey(config.githubApp.privateKeyPath);
+        } catch (error: unknown) {
+          throw new Error(`Production dispatch refused: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+        }
+      },
+    },
     { name: "container_runtime", check: () => assertContainerRuntimeAvailable(config.containerRuntime) },
     { name: "image_pins", check: () => verifyImages(config) },
   ];

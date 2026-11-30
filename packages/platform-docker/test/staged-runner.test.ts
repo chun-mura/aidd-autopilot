@@ -201,7 +201,7 @@ async function writeIngestReject(directory: string): Promise<void> {
   })}\n`);
 }
 
-async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"] } = {}) {
+async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"]; runnerGitHubCredential?: StagedRunnerOptions["runnerGitHubCredential"]; revokeRunnerGitHubCredential?: StagedRunnerOptions["revokeRunnerGitHubCredential"]; warn?: StagedRunnerOptions["warn"] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
   temporaryDirectories.push(root);
   const artifactRoot = join(root, "artifacts");
@@ -263,8 +263,9 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     },
     modelToken: MODEL_SECRET,
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
-    runnerGitHubToken: GITHUB_SECRET,
-    runnerGitHubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    runnerGitHubCredential: options.runnerGitHubCredential ?? (async () => ({ token: GITHUB_SECRET, expires_at: "2099-01-01T00:00:00Z" })),
+    revokeRunnerGitHubCredential: options.revokeRunnerGitHubCredential ?? (async () => undefined),
+    warn: options.warn ?? (() => undefined),
     commandRunner: docker,
     environment: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
     now: () => new Date("2026-11-28T00:00:00.000Z"),
@@ -473,6 +474,116 @@ describe("StagedDockerRunner", () => {
     expect(docker.stageRuns("publish")).toEqual([]);
   });
 
+  it("asks for the runner credential once, for the run repository, only after ingest accepted the branch", async () => {
+    const minted: Array<{ repository: string; stagesBefore: number }> = [];
+    let docker: Awaited<ReturnType<typeof fixture>>["docker"] | undefined;
+    const built = await fixture({
+      runnerGitHubCredential: async (repository) => {
+        minted.push({ repository, stagesBefore: docker?.stageRuns("ingest").length ?? -1 });
+        return { token: GITHUB_SECRET, expires_at: "2026-11-28T01:00:00Z" };
+      },
+    });
+    docker = built.docker;
+
+    await built.launcher.collect(await built.launcher.launch(built.requestPath));
+
+    expect(minted).toEqual([{ repository: "owner/repo", stagesBefore: 1 }]);
+    expect(built.docker.stageRuns("publish")[0]!.input)
+      .toBe(`${JSON.stringify({ schema: "aidd-runner-secrets/v1", token: GITHUB_SECRET, expires_at: "2026-11-28T01:00:00Z" })}\n`);
+  });
+
+  it.each([
+    ["a shadow run", { shadowMode: true }],
+    ["a rejected branch", { behavior: { ingestVerdict: "reject" as const } }],
+    ["a stop before publish", { emergencyStopRequested: async (stage: string) => stage === "publish" }],
+  ])("mints no runner credential for %s", async (_, options) => {
+    let minted = 0;
+    const { launcher, requestPath } = await fixture({
+      ...options,
+      runnerGitHubCredential: async () => { minted += 1; return { token: GITHUB_SECRET, expires_at: "2099-01-01T00:00:00Z" }; },
+    });
+
+    await launcher.collect(await launcher.launch(requestPath)).catch(() => undefined);
+
+    expect(minted).toBe(0);
+  });
+
+  it("does not start the publish stage when the runner credential expires before the stage could finish", async () => {
+    // The fixture clock is 2026-11-28T00:00:00Z and the publish stage may take 300 s.
+    const { launcher, docker, requestPath } = await fixture({
+      runnerGitHubCredential: async () => ({ token: GITHUB_SECRET, expires_at: "2026-11-28T00:05:30Z" }),
+    });
+
+    const collected = await launcher.collect(await launcher.launch(requestPath)) as RunResult;
+
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("expires before the publish stage");
+    expect(JSON.stringify(collected)).not.toContain(GITHUB_SECRET);
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it.each([
+    ["after a successful publish", {}, true],
+    ["after a failed publish", { publishExitCode: 1 }, false],
+  ])("revokes the runner credential %s", async (_, behavior, succeeds) => {
+    const revoked: string[] = [];
+    const { launcher, docker, requestPath } = await fixture({
+      behavior,
+      revokeRunnerGitHubCredential: async (credential) => {
+        revoked.push(`${credential.token}:${docker.stageRuns("publish").length}`);
+      },
+    });
+
+    const collected = await launcher.collect(await launcher.launch(requestPath)) as RunResult;
+
+    expect(collected.status).toBe(succeeds ? "succeeded" : "failed");
+    expect(revoked).toEqual([`${GITHUB_SECRET}:1`]);
+  });
+
+  it("revokes a runner credential that was refused for its expiry, and none that was never issued", async () => {
+    const revoked: string[] = [];
+    const short = await fixture({
+      runnerGitHubCredential: async () => ({ token: GITHUB_SECRET, expires_at: "2026-11-28T00:05:30Z" }),
+      revokeRunnerGitHubCredential: async (credential) => { revoked.push(credential.token); },
+    });
+    await short.launcher.collect(await short.launcher.launch(short.requestPath)).catch(() => undefined);
+    expect(revoked).toEqual([GITHUB_SECRET]);
+
+    const failed = await fixture({
+      runnerGitHubCredential: async () => { throw new Error("HTTP 422"); },
+      revokeRunnerGitHubCredential: async (credential) => { revoked.push(credential.token); },
+    });
+    await failed.launcher.collect(await failed.launcher.launch(failed.requestPath)).catch(() => undefined);
+    expect(revoked).toEqual([GITHUB_SECRET]);
+  });
+
+  it("keeps the run outcome when revocation fails, and warns without the token", async () => {
+    const warnings: string[] = [];
+    const { launcher, requestPath } = await fixture({
+      revokeRunnerGitHubCredential: async () => { throw new Error(`revocation refused for ${GITHUB_SECRET}`); },
+      warn: (message) => warnings.push(message),
+    });
+
+    const collected = await launcher.collect(await launcher.launch(requestPath));
+
+    expect(collected).toMatchObject({ status: "succeeded" });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("could not be revoked");
+    expect(warnings[0]).not.toContain(GITHUB_SECRET);
+  });
+
+  it("ends the run as a failed result without a publish container when the runner credential cannot be issued", async () => {
+    const { launcher, docker, requestPath } = await fixture({
+      runnerGitHubCredential: async () => { throw new Error("GitHub App installation token request for owner failed with HTTP 422"); },
+    });
+
+    const collected = await launcher.collect(await launcher.launch(requestPath)) as RunResult;
+
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("HTTP 422");
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
   it("starts no stage after a stop is in force, and the run ends as an emergency stop with nothing published", async () => {
     const requested: string[] = [];
     const { launcher, docker, requestPath } = await fixture({
@@ -595,7 +706,7 @@ describe("StagedDockerRunner failures before and after the agent stage", () => {
   });
 
   it.each([
-    ["the seed stage", { seedExitCode: 1, seedStderr: `fetch refused ${GITHUB_SECRET}` }, GITHUB_SECRET],
+    ["the seed stage", { seedExitCode: 1, seedStderr: `fetch refused ${MODEL_SECRET}` }, MODEL_SECRET],
     ["the deps stage", { depsExitCode: 1, depsStderr: `install echoed ${MODEL_SECRET}` }, MODEL_SECRET],
   ])("never puts a credential into the retryable message when %s prints one", async (_, behavior, secret) => {
     const { launcher, requestPath } = await fixture({ behavior });

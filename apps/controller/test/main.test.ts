@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RepositoryConfigResolution, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
-import { loadConfig, type ControllerConfig } from "../src/config.js";
+import { testGitHubApp, testGitHubAppKeyPem } from "../../../fixtures/github-app.js";
+import { loadConfig, readGitHubAppPrivateKey, type ControllerConfig } from "../src/config.js";
 import { readPreparedBase } from "@aidd-autopilot/platform-docker";
 import { composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
 
@@ -20,18 +21,20 @@ afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
-async function configFile(overrides: Record<string, unknown> = {}): Promise<string> {
+async function configFile(overrides: Record<string, unknown> = {}, keyMode = 0o600): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "aidd-controller-config-"));
   temporaryDirectories.push(directory);
   const path = join(directory, "config.json");
+  const keyPath = join(directory, "github-app-key");
+  await writeFile(keyPath, testGitHubAppKeyPem(), { mode: keyMode });
+  await chmod(keyPath, keyMode);
+  const owners = [...new Set(((overrides.repositories ?? ["owner/repo"]) as string[]).map((repository) => repository.split("/")[0]!))];
   await writeFile(path, `${JSON.stringify({
     repositories: ["owner/repo"],
-    controller_github_token: "controller-token",
-    runner_github_token: "runner-token",
+    github_app: { app_id: 123, private_key_path: keyPath, installations: Object.fromEntries(owners.map((owner, index) => [owner, 456 + index])) },
     runner_model_token: "model-token",
     runner_model_auth_mode: "oauth",
     runner_image: "registry.example/aidd-runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    runner_github_token_expires_at: "2099-01-01T00:00:00Z",
     repository_workspaces: { "owner/repo": "/work/repo" },
     repository_model_data_policies: { "owner/repo": modelDataPolicy() },
     data_directory: "/private/controller",
@@ -56,13 +59,72 @@ describe("controller configuration", () => {
       "rubygems.org",
     ]));
   });
-  it("loads a mode-0600 config with three separately named credentials", async () => {
+  it("loads a mode-0600 config with the GitHub App and a separate model credential", async () => {
     const config = await loadConfig(await configFile());
 
-    expect(config.controllerGithubToken).toBe("controller-token");
-    expect(config.runnerGithubToken).toBe("runner-token");
+    expect(config.githubApp.appId).toBe(123);
+    expect(config.githubApp.installations).toEqual({ owner: 456 });
+    expect(config.githubApp.privateKeyPath).toMatch(/github-app-key$/);
+    expect(JSON.stringify(config)).not.toContain("PRIVATE KEY");
     expect(config.runnerModelToken).toBe("model-token");
     expect(config.limits.max_attempts).toBe(2);
+  });
+
+  it.each(["controller_github_token", "runner_github_token", "runner_github_token_expires_at"])("rejects the removed PAT key %s", async (key) => {
+    await expect(loadConfig(await configFile({ [key]: "value" }))).rejects.toThrow(`unknown configuration key: ${key}`);
+  });
+
+  it("loads the config without reading the key file, so a bad key does not stop the operator commands", async () => {
+    const path = await configFile({}, 0o644);
+    const app = (privateKeyPath: string) => ({ github_app: { app_id: 123, private_key_path: privateKeyPath, installations: { owner: 456 } } });
+
+    await expect(loadConfig(path)).resolves.toBeDefined();
+    await expect(loadConfig(await configFile(app(join(path, "..", "missing"))))).resolves.toBeDefined();
+    await expect(loadConfig(await configFile(app("relative/key")))).rejects.toThrow("absolute");
+  });
+
+  it.each([0o640, 0o604, 0o644])("refuses a GitHub App private key file with mode %o", async (mode) => {
+    const path = await configFile({}, mode);
+    await expect(readGitHubAppPrivateKey(join(path, "..", "github-app-key"))).rejects.toThrow("owner-only");
+  });
+
+  it("reads an owner-only RSA private key, also a read-only one", async () => {
+    const path = await configFile({}, 0o400);
+    const key = await readGitHubAppPrivateKey(join(path, "..", "github-app-key"));
+    expect(key.type).toBe("private");
+    expect(key.asymmetricKeyType).toBe("rsa");
+  });
+
+  it("refuses a GitHub App private key path that is a symbolic link, missing, or not a private key", async () => {
+    const path = await configFile();
+    const directory = join(path, "..");
+    const link = join(directory, "key-link");
+    await symlink(join(directory, "github-app-key"), link);
+    const notKey = join(directory, "not-a-key");
+    await writeFile(notKey, "hello", { mode: 0o600 });
+
+    await expect(readGitHubAppPrivateKey(link)).rejects.toThrow("private_key_path");
+    await expect(readGitHubAppPrivateKey(join(directory, "missing"))).rejects.toThrow("private_key_path");
+    await expect(readGitHubAppPrivateKey(notKey)).rejects.toThrow("RSA private key");
+  });
+
+  it("requires a positive integer app id and exactly one installation for every repository owner", async () => {
+    const keyed = async (githubApp: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const path = await configFile();
+      return configFile({ github_app: { private_key_path: join(path, "..", "github-app-key"), ...githubApp }, ...extra });
+    };
+    await expect(loadConfig(await keyed({ app_id: "123", installations: { owner: 456 } }))).rejects.toThrow("app_id");
+    await expect(loadConfig(await keyed({ app_id: 0, installations: { owner: 456 } }))).rejects.toThrow("app_id");
+    await expect(loadConfig(await keyed({ app_id: 123, installations: {} }))).rejects.toThrow("installations");
+    await expect(loadConfig(await keyed({ app_id: 123, installations: { owner: 456, stranger: 1 } }))).rejects.toThrow("installations");
+    await expect(loadConfig(await keyed({ app_id: 123, installations: { owner: -1 } }))).rejects.toThrow("installations.owner");
+    await expect(loadConfig(await keyed({ app_id: 123, installations: { owner: 456 }, client_secret: "x" }))).rejects.toThrow("github_app has unknown key");
+    await expect(loadConfig(await keyed({ app_id: 123, installations: { owner: 456, other: 789 } }, {
+      repositories: ["owner/repo", "other/repo"],
+      repository_workspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
+      repository_model_data_policies: { "owner/repo": modelDataPolicy(), "other/repo": modelDataPolicy() },
+    }))).resolves.toMatchObject({ githubApp: { installations: { owner: 456, other: 789 } } });
+    await expect(loadConfig(await configFile({ github_app: undefined }))).rejects.toThrow("github_app");
   });
 
   it("rejects a config readable by group or other users", async () => {
@@ -72,16 +134,8 @@ describe("controller configuration", () => {
     await expect(loadConfig(path)).rejects.toThrow("mode 0600");
   });
 
-  it.each([
-    ["controller_github_token", ""],
-    ["runner_github_token", ""],
-    ["runner_model_token", ""],
-  ])("rejects a missing %s", async (field, value) => {
-    await expect(loadConfig(await configFile({ [field]: value }))).rejects.toThrow("credential");
-  });
-
-  it("rejects reusing the controller credential as the runner credential", async () => {
-    await expect(loadConfig(await configFile({ runner_github_token: "controller-token" }))).rejects.toThrow("separate");
+  it("rejects a missing runner_model_token", async () => {
+    await expect(loadConfig(await configFile({ runner_model_token: "" }))).rejects.toThrow("credential");
   });
 
   it("requires an explicit workspace mapping for every configured repository", async () => {
@@ -92,15 +146,6 @@ describe("controller configuration", () => {
       repository_model_data_policies: { "owner/repo": modelDataPolicy(), "other/repo": modelDataPolicy() },
     }))).resolves.toMatchObject({
       repositoryWorkspaces: { "owner/repo": "/work/repo", "other/repo": "/work/other" },
-    });
-  });
-
-  it("requires a runner token expiry in RFC3339 form", async () => {
-    await expect(loadConfig(await configFile({ runner_github_token_expires_at: undefined }))).rejects.toThrow("runner_github_token_expires_at");
-    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "tomorrow" }))).rejects.toThrow("runner_github_token_expires_at");
-    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "2099-01-01" }))).rejects.toThrow("runner_github_token_expires_at");
-    await expect(loadConfig(await configFile({ runner_github_token_expires_at: "2099-01-01T00:00:00+09:00" }))).resolves.toMatchObject({
-      runnerGithubTokenExpiresAt: "2099-01-01T00:00:00+09:00",
     });
   });
 
@@ -645,16 +690,45 @@ describe("production command gate", () => {
     expect(await readFile(join(stateDirectory, "run-untimed.json.unreadable"), "utf8")).toBe(JSON.stringify({ run_id: "run-untimed", state: "running" }));
   });
 
-  it("refuses dispatch when the runner token cannot outlive one run plus the margin", async () => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-token-gate-")));
+  it("reconciles existing runs but refuses dispatch when the GitHub App key file is not usable", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-key-gate-")));
     temporaryDirectories.push(directory);
-    const config = { ...controllerConfigAt(directory), runnerGithubTokenExpiresAt: "2026-11-28T10:30:00Z" };
+    const keyPath = join(directory, "bad-key");
+    await writeFile(keyPath, "not a key", { mode: 0o644 });
+    await chmod(keyPath, 0o644);
+    const base = controllerConfigAt(directory);
+    const config = { ...base, githubApp: { ...base.githubApp, privateKeyPath: keyPath } };
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await writeFile(join(stateDirectory, "run-live.json"), JSON.stringify({ run_id: "run-live", state: "running", state_changed_at: "2026-11-28T09:00:00Z" }));
 
-    const result = await runGate("tick", config, { now: new Date("2026-11-28T10:00:00Z") });
+    const result = await runGate("tick", config);
 
     expect(result.exitCode).toBe(1);
-    expect(result.calls).toEqual([]);
-    expect(result.stderr).toContain("runner_github_token_expires_at");
+    expect(result.calls).toEqual(["reconcile:run-live"]);
+    expect(result.stderr).toContain("Production dispatch refused: github_app.private_key_path must be owner-only");
+  });
+
+  it("keeps status, stop, resume, and prune working when the GitHub App key file is missing", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-key-ops-")));
+    temporaryDirectories.push(directory);
+    const base = controllerConfigAt(directory);
+    const config = { ...base, githubApp: { ...base.githubApp, privateKeyPath: join(directory, "missing-key") } };
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    const cli = (arguments_: string[]) => runCli(arguments_, {
+      load: async () => config,
+      compose: (loaded) => ({ ...composeController(loaded), stateDirectory }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+      countLabeledResources: async () => 0,
+      verifyImages: imagesPinned,
+    });
+
+    expect(await cli(["status", "--json"])).toBe(0);
+    expect(await cli(["stop", "--reason", "key drill"])).toBe(0);
+    expect(await cli(["resume"])).toBe(0);
+    expect(await cli(["prune", "--older-than", "30"])).toBe(0);
   });
 
   it("refuses dispatch for a repository without an approved model data policy", async () => {
@@ -1114,9 +1188,7 @@ function modelDataPolicy() {
 function controllerConfigAt(dataDirectory: string): ControllerConfig {
   return {
     repositories: ["owner/repo"],
-    controllerGithubToken: "controller-token",
-    runnerGithubToken: "runner-token",
-    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    githubApp: testGitHubApp(),
     runnerModelToken: "model-token",
     runnerModelAuthMode: "oauth",
     runnerImage: `sha256:${"a".repeat(64)}`,

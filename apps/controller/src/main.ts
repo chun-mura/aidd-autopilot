@@ -21,7 +21,7 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource } from "@aidd-autopilot/adapter-github";
+import { GitHubApp, GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource } from "@aidd-autopilot/adapter-github";
 import {
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,
@@ -32,7 +32,7 @@ import {
   resourceRunId,
   type DockerOptions,
 } from "@aidd-autopilot/platform-docker";
-import { controllerArtifactLimits, loadConfig, type ControllerConfig, type EgressAllowlist } from "./config.js";
+import { controllerArtifactLimits, loadConfig, readGitHubAppPrivateKey, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
 import { firstRefusedGate, localDispatchGates } from "./dispatch-gates.js";
 import { renderStatusReport } from "./status-report.js";
@@ -234,8 +234,16 @@ export async function prepareBaseBundle(input: {
 }
 
 export function composeController(config: ControllerConfig, shadowMode = false): ControllerSystem {
-  const productionIssue = new GitHubIssueSource({ repositories: config.repositories, token: config.controllerGithubToken });
-  const branchProtection = new GitHubBranchProtection({ token: config.controllerGithubToken });
+  // One App: the controller's own token stays in this process; the runner gets a per-run token minted right before publish.
+  const githubApp = new GitHubApp({
+    appId: config.githubApp.appId,
+    privateKey: () => readGitHubAppPrivateKey(config.githubApp.privateKeyPath),
+    installations: config.githubApp.installations,
+    repositories: config.repositories,
+  });
+  const controllerToken = (owner: string) => githubApp.controllerToken(owner);
+  const productionIssue = new GitHubIssueSource({ repositories: config.repositories, token: controllerToken });
+  const branchProtection = new GitHubBranchProtection({ token: controllerToken });
   const shadow = shadowMode ? new ShadowIssueSource(productionIssue) : undefined;
   const issue = shadow ?? productionIssue;
   const modeDirectory = shadowMode ? "shadow" : "production";
@@ -273,13 +281,13 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     },
     modelToken: config.runnerModelToken,
     modelEnvironmentName: config.runnerModelAuthMode === "oauth" ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY",
-    runnerGitHubToken: config.runnerGithubToken,
-    runnerGitHubTokenExpiresAt: config.runnerGithubTokenExpiresAt,
+    runnerGitHubCredential: (repository) => githubApp.mintRunnerCredential(repository),
+    revokeRunnerGitHubCredential: (credential) => githubApp.revokeInstallationToken(credential.token),
     shadowMode,
   });
   const runner = new PreparingRunnerLauncher(staged, workspaceManager);
   const repositoryConfigs = new RepositoryConfigTable(
-    new GitHubRepositoryConfigSource({ token: config.controllerGithubToken }),
+    new GitHubRepositoryConfigSource({ token: controllerToken }),
     config.repositories,
     config.limits,
   );
@@ -354,7 +362,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         stdout.write(`${JSON.stringify(scan.records)}\n`);
       } else {
         const now = dependencies.now ?? (() => new Date());
-        const gate = await firstRefusedGate(localDispatchGates({ config, now, verifyImages: dependencies.verifyImages ?? defaultVerifyImages }));
+        const gate = await firstRefusedGate(localDispatchGates({ config, verifyImages: dependencies.verifyImages ?? defaultVerifyImages }));
         stdout.write(renderStatusReport({ records: scan.records, now: now(), emergencyStop: stop, gate }));
       }
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
@@ -419,7 +427,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       const runFailures: string[] = [];
       try {
         // dry-run is the same tick against shadow adapters: same lock, same gates, same recovery order.
-        await withTickLock(config.dataDirectory, () => gatedTick(system, config, dependencies.now ?? (() => new Date()), runFailures, dependencies.verifyImages ?? defaultVerifyImages));
+        await withTickLock(config.dataDirectory, () => gatedTick(system, config, runFailures, dependencies.verifyImages ?? defaultVerifyImages));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
@@ -559,7 +567,6 @@ function executionIdsOf(record: RunRecord): string[] {
 async function gatedTick(
   system: ControllerSystem,
   config: ControllerConfig,
-  now: () => Date,
   runFailures: string[],
   verifyImages: (config: ControllerConfig) => Promise<void>,
 ): Promise<void> {
@@ -567,7 +574,7 @@ async function gatedTick(
   const beforeGates = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
   runFailures.push(...(await reconcileExistingRuns(system.controller, beforeGates.records)).map(describeRunFailure));
-  for (const gate of localDispatchGates({ config, now, verifyImages })) await gate.check();
+  for (const gate of localDispatchGates({ config, verifyImages })) await gate.check();
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   const repositoryConfigs = await system.repositoryConfigs.load();
   const beforeDispatch = await readStatuses(system.stateDirectory);
