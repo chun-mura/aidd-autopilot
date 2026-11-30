@@ -32,7 +32,8 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 ### 環境
 
 - macOS + Docker (または OrbStack)。Linux + Docker でも controller を動かせる (`scripts/install-systemd.sh`)。ただし Docker の境界試験 (`npm run test:docker`) は macOS でしか実行していない
-- `gh` `jq` `python3` (`brew install gh jq`。python3 は `scripts/install-launchd.sh` と `scripts/install-systemd.sh` が使う)
+- Node.js 22 以上、git
+- `jq` `python3`、任意で `gh` (`brew install jq gh`。jq は `scripts/build-image.sh` が config に digest を書くときに使う。python3 は `scripts/install-launchd.sh` と `scripts/install-systemd.sh` が使う)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
 
 ### GitHub App
@@ -105,57 +106,79 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 
 ## セットアップ
 
-1. 設定ファイルを作る (各キーの意味は [設定項目](#設定項目-configjson)):
+[前提](#前提) の GitHub App と対象リポジトリの準備が済んでいること。手順は `init` で config を作り、`doctor` が NG を出さなくなるまで直し、最後に watcher を常駐させる。
+
+1. 依存を入れて controller をビルドする:
 
    ```bash
-   mkdir -p ~/.aidd-autopilot
-   cat > ~/.aidd-autopilot/config.json <<'EOF'
-   {
-     "repositories": ["<owner>/<repo>"],
-     "repository_workspaces": {"<owner>/<repo>": "/absolute/path/to/target"},
-     "repository_model_data_policies": {
-       "<owner>/<repo>": {
-         "classification": "<データ分類>",
-         "approved_by": "<承認者>",
-         "approved_on": "2026-11-28"
-       }
-     },
-     "github_app": {
-       "app_id": 123456,
-       "private_key_path": "/absolute/path/to/.aidd-autopilot/github-app.pem",
-       "installations": {"<owner>": 12345678}
-     },
-     "runner_model_token": "<Claude OAuth token or API key>",
-     "runner_model_auth_mode": "oauth",
-     "runner_image": "sha256:<64 hex Docker image ID>",
-     "proxy_image": "sha256:<64 hex Docker image ID>",
-     "container_runtime": "/absolute/canonical/path/to/docker",
-     "data_directory": "/absolute/path/to/.aidd-autopilot",
-     "egress": "allowlist",
-     "egress_allowlist": {"deps": [], "agent": [], "publish": []},
-     "container_cpus": 2,
-     "container_memory": "4g",
-     "container_pids_limit": 512,
-     "workspace_size": "2g",
-     "tmp_size": "512m",
-     "output_size": "256m",
-     "max_artifact_bytes": 67108864,
-     "max_artifact_files": 2000,
-     "ingest_timeout_seconds": 120,
-     "max_concurrent_runs": 1
-   }
-   EOF
-   chmod 600 ~/.aidd-autopilot/config.json
+   npm ci
+   npm --prefix apps/controller run build
    ```
 
-2. runner / proxy イメージをビルドし、controller 設定を更新する:
+2. `init` で config の雛形を作る。`~/.aidd-autopilot/config.json` (`--config` か `AIDD_AUTOPILOT_CONFIG` で変更可) を mode 0600 で書き、
+   無い親ディレクトリは 0700 で作る。既にある親ディレクトリが group / other に開いていれば拒否する。
+   端末から実行すると、引数で渡さなかった値を順に尋ねる。Claude の token は表示しない入力欄で受ける:
+
+   ```bash
+   bin/aidd-autopilot init
+   ```
+
+   引数で渡すこともできる。token は引数では受けない (shell の履歴とプロセス一覧に残るため)。
+   端末でないときは標準入力から読む:
+
+   ```bash
+   pbpaste | bin/aidd-autopilot init \
+     --repository <owner>/<repo>=/absolute/path/to/clone \
+     --app-id 123456 \
+     --private-key-path ~/.aidd-autopilot/github-app.pem \
+     --installation <owner>=12345678 \
+     --classification "<データ分類>" --approved-by "<承認者>" --approved-on 2026-11-30
+   ```
+
+   - `--repository` と `--installation` は繰り返せる。installation id は repository の owner ごとに要る
+   - 秘密鍵はパスだけを書き、中身は読まずコピーもしない
+   - 省略時の値: `--model-auth-mode oauth`、`--data-directory` は config と同じディレクトリ、`--container-runtime` は PATH 上の `docker`、`egress` は `allowlist`。資源の上限は [設定項目](#設定項目-configjson) の既定値になる
+   - 既に config があれば上書きしない。`--force` を付けると、今の config を `config.json.backup-<時刻>` (mode 0600) に残してから書き直す
+   - `--runner-image` と `--proxy-image` は、image をビルド済みのときだけ渡す。渡さなければ次の手順で書き込まれる
+
+3. runner / proxy の image をビルドし、digest を config に書き込む:
 
    ```bash
    AP_CONTROLLER_CONFIG="$HOME/.aidd-autopilot/config.json" scripts/build-image.sh
    ```
 
-3. controller をビルドする: `npm --prefix apps/controller run build`
-4. Watcher を常駐させる。macOS は `scripts/install-launchd.sh` (LaunchAgent が 60 秒ごとに tick を起動し、ログは `~/.aidd-autopilot/watcher.{out,err}.log`)。Linux は `scripts/install-systemd.sh` (systemd の user timer が 60 秒ごとに tick を起動し、ログは `journalctl --user -u aidd-autopilot-watcher.service`)。Linux でログアウト中も動かすには `sudo loginctl enable-linger <user>` が要る (スクリプトも注意を表示する)。tick が起動する run の worker は tick が終わっても動き続けるよう、plist は `AbandonProcessGroup`、service は `KillMode=process` を持つ。worker のログは `data_directory/production/logs/<run-id>.log`
+4. `doctor` で、前提ツールと本番 dispatch のゲートをすべて検査する:
+
+   ```bash
+   bin/aidd-autopilot doctor            # GitHub への照会も行う
+   bin/aidd-autopilot doctor --offline  # GitHub に繋がない項目だけ
+   ```
+
+   項目ごとに `OK` / `NG` / `SKIP` / `WARN` を出し、`NG` と `WARN` の下に `fix:` で直し方を出す。`NG` が1つでもあれば終了コードは 1。
+   ゲートの判定は `controller tick` と同じ関数で行う ([本番 dispatch の検査](#本番-dispatch-の検査))。`doctor` が `NG` を出さなければ、同じ設定で tick の dispatch ゲートも通る。
+
+   | 項目 | 検査する内容 |
+   |---|---|
+   | `node` `git` `docker` `jq` `python3` `gh` | 前提ツール。Node.js は 22 以上。`docker` はサーバーに繋がること。`gh` は任意 (無ければ SKIP) |
+   | `config` | controller と同じ読み込み処理で config を読めること (mode 0600・所有者・JSON・各キー) |
+   | `data_directory` | 所有者が自分の実ディレクトリで、経路に symlink も group / other が書ける祖先もないこと |
+   | `emergency_stop` | 緊急停止中でないこと |
+   | `egress` `image_digests` `output_size` | `egress: "allowlist"`、image が digest で固定されていること、`output_size` が bundle と artifact の上限の和以上であること |
+   | `model_data_policy:<repo>` | repository ごとのデータ分類の承認記録 |
+   | `github_app_key` | 秘密鍵が自分の所有する通常ファイルで、mode 0600 か 0400 の RSA の PEM であること |
+   | `container_runtime` `image_pins` | runtime が実行でき、固定した digest の image がローカルにあること (`controller verify-images` と同じ) |
+   | `host_capacity` | `max_concurrent_runs` が 2 以上なら、その数 × 1 run の資源上限が `docker info` の CPU 数・メモリに収まること。`max_concurrent_runs` の値は `config` の行に出す |
+   | `workspace:<repo>` | `repository_workspaces` の clone の origin が、その repository であること |
+   | `repository_config` | 各 repository の既定 branch の `.aidd/autopilot.json` を読めること。読めても内容が不正な repository は `WARN` (その repository の Issue だけ dispatch で止まる) |
+   | `pull_request_required:<repo>@<branch>` | 解決した base branch と、`retry_wait` の run が固定した base branch に、PR を必須とする rule があること |
+   | `github_app_token:<owner>` | installation token を実際に発行できること。確認後すぐに失効させる |
+   | `service` | launchd の LaunchAgent (macOS) か systemd の user timer と service (Linux) が入っていて、run の worker を tick の終了後も残す今の版 (plist の `AbandonProcessGroup`、service の `KillMode=process`) であること。無いか古い版なら `WARN` (install スクリプトを再実行する) |
+
+   `--offline` では `repository_config`・`pull_request_required`・`github_app_token` を SKIP する。
+   `doctor` は run の記録を読むだけで、tick の lock も取らない (data_directory が無ければ、他のコマンドと同じく 0700 で作る)。
+   出力に Claude の token と秘密鍵の中身は出さない。
+
+5. `doctor` に `NG` が無くなったら watcher を常駐させる。macOS は `scripts/install-launchd.sh` (LaunchAgent が 60 秒ごとに tick を起動し、ログは `~/.aidd-autopilot/watcher.{out,err}.log`)。Linux は `scripts/install-systemd.sh` (systemd の user timer が 60 秒ごとに tick を起動し、ログは `journalctl --user -u aidd-autopilot-watcher.service`)。Linux でログアウト中も動かすには `sudo loginctl enable-linger <user>` が要る (スクリプトも注意を表示する)。tick が起動する run の worker は tick が終わっても動き続けるよう、plist は `AbandonProcessGroup`、service は `KillMode=process` を持つ。worker のログは `data_directory/production/logs/<run-id>.log`。もう一度 `bin/aidd-autopilot doctor` を実行し、`service` が `OK` になることを確かめる
 
 ## 使い方
 
@@ -190,9 +213,11 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 
 | コマンド | 用途 |
 |---|---|
+| `bin/aidd-autopilot init` | config の雛形を owner-only で作る ([セットアップ](#セットアップ)) |
+| `bin/aidd-autopilot doctor [--offline]` | 前提ツールと本番 dispatch のゲートを全部検査し、項目ごとに直し方を出す |
 | `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
 | `bin/aidd-autopilot controller run-worker <run-id>` | tick が内部で起動する。1つの run を run lock の下で進める。手で起動する必要はない |
-| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・release 設定・container runtime・image pin・host の資源) だけ確認し、workspace と GitHub 側は `dry-run` で確認する |
+| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・egress・image digest・output_size・データ分類・App の鍵・container runtime・image pin・host の資源) だけ確認する。workspace と GitHub 側も含めた全項目は `doctor` で確認する |
 | `bin/aidd-autopilot controller status --json` | RunRecord の JSON 配列を出す (従来の出力と同じ) |
 | `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
 
@@ -486,6 +511,7 @@ production の `controller tick` は、新規 dispatch と `retry_wait` 再試�
 
 起動済みの run の引き継ぎ (worker が死んだ run の reconciliation) と terminal runner cleanup は、この gate より前に引き続き実行する。
 worker の無い `queued` の run は、gate を全部通った後にだけ launch する。
+`bin/aidd-autopilot doctor` は同じ gate を同じ関数で、最初の拒否で止まらずに全部検査する。
 
 ## プラグインの pin を上げる
 
