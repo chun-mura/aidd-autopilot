@@ -474,8 +474,11 @@ export interface CliDependencies {
   lockPollMs?: number;
   /** Dispatch-time image check. Defaults to the local Docker inspection of both pinned images. */
   verifyImages?: (config: ControllerConfig) => Promise<void>;
-  /** Test seam for stop: runs at each pass made without the tick lock, before the marker re-write. */
-  stopHooks?: { onWaitIteration?: () => Promise<void> };
+  /**
+   * Test seams for stop: onWaitIteration runs at each pass made without the tick lock, before the marker re-write;
+   * afterPass runs after every pass, with or without the tick lock, before stop decides whether to wait again.
+   */
+  stopHooks?: { onWaitIteration?: () => Promise<void>; afterPass?: () => Promise<void> };
   /**
    * How tick hands a run to its worker. "detached" (the tick default) spawns a `run-worker` process and
    * returns once it holds the run lock. "inline" (the dry-run default) runs the worker to the end in this
@@ -816,7 +819,7 @@ async function runEmergencyStop(input: {
   now: () => Date;
   wait: { timeoutMs: number; pollMs: number };
   docker: DockerOptions;
-  hooks?: { onWaitIteration?: () => Promise<void> };
+  hooks?: { onWaitIteration?: () => Promise<void>; afterPass?: () => Promise<void> };
 }): Promise<EmergencyStopOutcome> {
   const { system, dataDirectory, reason, wait } = input;
   let marker: EmergencyStopMarker = { id: randomUUID(), reason, stopped_at: input.now().toISOString() };
@@ -890,6 +893,7 @@ async function runEmergencyStop(input: {
         unreadable = scan.unreadable;
         await stopPass(scan.records);
       }
+      await input.hooks?.afterPass?.();
       // Waiting helps only while a worker still owns a run. A failed attempt of stop's own is reported now.
       if (ownedByWorkers.length === 0 || Date.now() >= deadline) break;
       await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));

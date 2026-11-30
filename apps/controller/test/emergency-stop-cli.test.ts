@@ -108,7 +108,12 @@ async function holdRunLock(f: Awaited<ReturnType<typeof fixture>>, runId: string
 async function cli(
   arguments_: string[],
   f: Awaited<ReturnType<typeof fixture>>,
-  extra: { countLabeledResources?: () => Promise<number>; lockWaitMs?: number; lockPollMs?: number; stopHooks?: { onWaitIteration?: () => Promise<void> } } = {},
+  extra: {
+    countLabeledResources?: () => Promise<number>;
+    lockWaitMs?: number;
+    lockPollMs?: number;
+    stopHooks?: { onWaitIteration?: () => Promise<void>; afterPass?: () => Promise<void> };
+  } = {},
 ) {
   const stdout = captureStream();
   const stderr = captureStream();
@@ -228,6 +233,36 @@ describe("controller stop", () => {
       await worker.release();
       unblock?.();
       await held;
+    }
+  });
+
+  it("with the tick lock free, passes under it until the worker that owned a run has finished it", async () => {
+    const f = await fixture([{ run_id: "owned", state: "running", runner_cleanup_completed: false }]);
+    const worker = await holdRunLock(f, "owned");
+    // afterPass runs between passes, so the worker finishes at a fixed point: after the first pass (under the
+    // tick lock) found the run owned, before the second. No timer decides the order.
+    let passes = 0;
+    const afterPass = async () => {
+      passes += 1;
+      if (passes !== 1) return;
+      const path = join(f.stateDirectory, "owned.json");
+      const record = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+      await writeFile(path, JSON.stringify({ ...record, state: "blocked", runner_cleanup_completed: true }));
+      await worker.release();
+    };
+    let waitedWithoutLock = false;
+    const onWaitIteration = async () => { waitedWithoutLock = true; };
+
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 5_000, lockPollMs: 10, stopHooks: { afterPass, onWaitIteration } });
+
+      expect(result.exitCode).toBe(0);
+      expect(passes).toBe(2);
+      expect(waitedWithoutLock).toBe(false);
+      expect(JSON.parse(result.stdout)).toMatchObject({ marker_read_under_lock: true, pending_runs: [], runs: [{ run_id: "owned", state: "blocked" }] });
+      expect(f.calls).toEqual([]);
+    } finally {
+      await worker.release();
     }
   });
 
