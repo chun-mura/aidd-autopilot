@@ -446,6 +446,14 @@ describe("Controller", () => {
     expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
   });
 
+  it("copies the result's egress denial count onto the run record", async () => {
+    const ports = makePorts({ ...succeededResult({ branch: "aidd/issue-8", pr: { title: "x", body: "y" } }), egress_denied_count: 3 });
+
+    await new Controller(ports).tick();
+
+    expect(ports.store.records.get("run-1")).toMatchObject({ egress_denied_count: 3 });
+  });
+
   it("recovers from a crash-window cleanup failure without collecting the result again", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
       runner: { cleanupFailures: 1 },

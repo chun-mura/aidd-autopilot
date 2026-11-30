@@ -16,6 +16,16 @@ import {
   type CommandResult,
   type CommandRunner,
 } from "./command-runner.js";
+import {
+  DENIAL_RESERVE_BYTES,
+  DENIAL_RESERVE_FILES,
+  digestOf,
+  EGRESS_DENIAL_ARTIFACT,
+  parseStageLog,
+  renderEgressDenials,
+  unavailableStageLog,
+  type StageLog,
+} from "./egress-denials.js";
 import { RunEgress } from "./egress-proxy.js";
 import {
   PREPARED_BUNDLE_FILE,
@@ -222,6 +232,8 @@ interface RunContext {
   agentStarted: boolean;
   /** The repository's declared deps setup, already within the host limits. Absent when none is declared. */
   setup: RunRequest["setup"];
+  /** One entry per proxy stage, read before that proxy is removed. A read that failed is recorded as unavailable. */
+  stageLogs: StageLog[];
 }
 
 interface StageSpec {
@@ -272,6 +284,8 @@ export class StagedDockerRunner implements RunnerLauncher {
   constructor(private readonly options: StagedRunnerOptions) {
     if (!isAbsolute(options.runtime)) throw new Error("Container runtime must be an absolute path");
     if (!isAbsolute(options.artifactRoot)) throw new Error("Artifact root must be absolute");
+    if (options.limits.maxArtifactFiles <= DENIAL_RESERVE_FILES) throw new Error("maxArtifactFiles must leave room for the denial record");
+    if (options.limits.maxArtifactBytes <= DENIAL_RESERVE_BYTES) throw new Error("maxArtifactBytes must leave room for the denial record");
     this.commandRunner = options.commandRunner ?? new ExecFileCommandRunner();
     this.environment = options.environment ?? process.env;
     this.now = options.now ?? (() => new Date());
@@ -322,6 +336,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       startedAt: this.now().toISOString(),
       agentStarted: false,
       setup: request.setup,
+      stageLogs: [],
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -354,7 +369,20 @@ export class StagedDockerRunner implements RunnerLauncher {
     if (leftoverCount(leftovers) > 0) throw new Error(`Run resources remain after cleanup: ${run.run_id}`);
   }
 
+  /**
+   * Anything that escapes the run is permanent: a retry would re-run the same host-side failure and could
+   * repeat the same message to the Issue. The message is the redacted cause, never a raw error.
+   */
   private async execute(context: RunContext): Promise<RunResult> {
+    try {
+      return await this.settle(context);
+    } catch (error: unknown) {
+      if (error instanceof PermanentRunnerError) throw error;
+      throw new PermanentRunnerError(this.causeOf(error));
+    }
+  }
+
+  private async settle(context: RunContext): Promise<RunResult> {
     let result: RunResult | undefined;
     let primary: unknown;
     try {
@@ -384,7 +412,14 @@ export class StagedDockerRunner implements RunnerLauncher {
           message: `Runner infrastructure failed before the agent stage started: ${this.causeOf(primary)}`,
         });
       }
-      throw asPermanent(primary);
+      // A stop decides the run's outcome in the controller, and a missing runtime is an operator fault that
+      // is not a run outcome, so both keep throwing. Any other stage failure ends the run as a failed result,
+      // so the egress denials each proxy logged before the failure reach the run's artifacts.
+      if (primary instanceof EmergencyStopError || primary instanceof RuntimeUnavailableError) throw asPermanent(primary);
+      return this.writeTerminalResult(context, "failed", {
+        failure_code: "runner_stage_failed",
+        message: `Runner stage failed before a result was produced: ${this.causeOf(primary)}`,
+      });
     }
     if (teardownFailed) throw new PermanentRunnerError(`Run teardown failed: ${context.runId}`);
     if (leftovers === undefined || leftoverCount(leftovers) > 0) {
@@ -402,6 +437,8 @@ export class StagedDockerRunner implements RunnerLauncher {
   private causeOf(error: unknown): string {
     let text = (error instanceof Error ? error.message : "unknown failure").replace(/[^\x20-\x7e]/g, "");
     for (const secret of this.secrets) text = text.split(secret).join("[redacted]");
+    // The Issue receives this text, so no absolute path of the host may appear in it.
+    text = text.replace(HOST_PATH, "[path]");
     return text.slice(0, MAX_CAUSE_LENGTH);
   }
 
@@ -440,6 +477,10 @@ export class StagedDockerRunner implements RunnerLauncher {
 
     const verifiedDirectory = join(context.root, VERIFIED_DIRECTORY);
     const verified = await this.verifyQuarantine(context, verifiedDirectory);
+    await assertNoReservedName(verifiedDirectory);
+    // The record is written and verified before anything is published, so a record that does not fit fails
+    // before a branch exists. Publish's own proxy is read only after it runs, so the record is rewritten below.
+    await this.recordDenials(context, verifiedDirectory);
     const bundlePresent = await entryExists(join(verifiedDirectory, BRANCH_BUNDLE_FILE));
     if (verified.status === "succeeded" && !bundlePresent) {
       throw new PermanentRunnerError("Succeeded result has no verified branch bundle");
@@ -451,6 +492,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       await this.publish(context, verifiedDirectory, report.tip);
     }
 
+    await this.recordDenials(context, verifiedDirectory);
     await commitVerified(verifiedDirectory, context.artifactDirectory);
     return verifyRunArtifactDirectory(context.artifactDirectory, context.runId, this.artifactLimits());
   }
@@ -556,10 +598,12 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--base", context.baseSha,
         "--branch", context.branch,
         "--scratch-dir", CONTAINER_SCRATCH,
-        "--max-total-bytes", String(limits.maxArtifactBytes),
+        // The agent's output is held to the limits less the room the parent keeps for its denial file, so the
+        // file fits after ingest and the committed directory never exceeds the limits.
+        "--max-total-bytes", String(limits.maxArtifactBytes - DENIAL_RESERVE_BYTES),
         "--max-file-bytes", String(limits.maxArtifactBytes),
         "--max-bundle-bytes", String(limits.maxBundleBytes),
-        "--max-files", String(limits.maxArtifactFiles),
+        "--max-files", String(limits.maxArtifactFiles - DENIAL_RESERVE_FILES),
         "--wall-clock-ms", String(limits.ingestTimeoutSeconds * 1000),
       ],
       environment: { PATH: CONTAINER_PATH, HOME: CONTAINER_SCRATCH },
@@ -670,9 +714,13 @@ export class StagedDockerRunner implements RunnerLauncher {
     });
   }
 
-  /** Writes an empty manifest and a result that refers to it, then verifies the directory as the controller will. */
+  /** Writes the denial record and a manifest that lists it, then a result that refers to the manifest, and verifies the directory as the controller will. */
   private async writeTerminalResult(context: RunContext, status: "blocked" | "failed", artifacts: Record<string, string>): Promise<RunResult> {
-    const manifest = `${JSON.stringify({ schema_version: 1, artifacts: {} })}\n`;
+    // A commit that failed part way leaves files behind. They are not a result, so they go before the terminal files are written.
+    await clearArtifactDirectory(context.artifactDirectory);
+    const denials = renderEgressDenials(context.stageLogs);
+    await writeFile(join(context.artifactDirectory, EGRESS_DENIAL_ARTIFACT), denials.bytes, { flag: "wx", mode: 0o400 });
+    const manifest = `${JSON.stringify({ schema_version: 1, artifacts: { [EGRESS_DENIAL_ARTIFACT]: digestOf(denials.bytes) } })}\n`;
     const sha256 = createHash("sha256").update(manifest).digest("hex");
     const file = `manifest.${sha256}.json`;
     const result = {
@@ -682,6 +730,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       finished_at: this.now().toISOString(),
       artifacts,
       manifest: { file, sha256 },
+      egress_denied_count: denials.count,
     };
     await writeFile(join(context.artifactDirectory, file), manifest, { flag: "wx", mode: 0o400 });
     await writeFile(join(context.artifactDirectory, "result.json"), `${JSON.stringify(result)}\n`, { flag: "wx", mode: 0o400 });
@@ -782,8 +831,44 @@ export class StagedDockerRunner implements RunnerLauncher {
     try {
       return await action(started.proxyUrl);
     } finally {
+      // Reading the log never changes the stage's outcome: a failed or capped read is recorded as its status.
+      context.stageLogs.push(await this.readStageLog(context, stage));
       await this.egress.stopProxy(context.resourceId);
     }
+  }
+
+  private async readStageLog(context: RunContext, stage: RunStage): Promise<StageLog> {
+    try {
+      const log = await this.egress.readAccessLog(context.resourceId);
+      return parseStageLog(stage, log.stdout, log.exitCode);
+    } catch {
+      return unavailableStageLog(stage);
+    }
+  }
+
+  /**
+   * Writes the denial record into the verified directory and a manifest that lists it, replacing any earlier
+   * record, then verifies the directory against the limits. The record is always the parent's: the reserved
+   * name is refused before this runs, so an earlier copy can only be one this method wrote.
+   */
+  private async recordDenials(context: RunContext, verifiedDirectory: string): Promise<void> {
+    const reference = await readReferencedManifest(verifiedDirectory);
+    const record = renderEgressDenials(context.stageLogs);
+    await rm(join(verifiedDirectory, EGRESS_DENIAL_ARTIFACT), { force: true });
+    await writeFile(join(verifiedDirectory, EGRESS_DENIAL_ARTIFACT), record.bytes, { flag: "wx", mode: 0o600 });
+    const artifacts = { ...reference.manifest.artifacts, [EGRESS_DENIAL_ARTIFACT]: digestOf(record.bytes) };
+    const manifestBytes = `${JSON.stringify({ schema_version: 1, artifacts })}\n`;
+    const sha256 = createHash("sha256").update(manifestBytes).digest("hex");
+    const file = `manifest.${sha256}.json`;
+    if (file !== reference.manifestFile) {
+      await writeFile(join(verifiedDirectory, file), manifestBytes, { flag: "wx", mode: 0o600 });
+      await rm(join(verifiedDirectory, reference.manifestFile), { force: true });
+    }
+    await writeFile(
+      reference.resultPath,
+      `${JSON.stringify({ ...reference.result, manifest: { file, sha256 }, egress_denied_count: record.count })}\n`,
+    );
+    await verifyRunArtifactDirectory(verifiedDirectory, context.runId, this.artifactLimits());
   }
 
   private async createVolume(name: string, size: string, uid: number, gid: number, mode: string, resourceId: string): Promise<void> {
@@ -950,6 +1035,8 @@ function leftoverCount(leftovers: RunLeftovers): number {
 
 const MIB = 1024 * 1024;
 const MAX_CAUSE_LENGTH = 400;
+/** An absolute path on the host. A slash inside a URL or after a word (a/b) is not the start of a path. */
+const HOST_PATH = /(?<![\w:/.])\/[\w.@+-]+(?:\/[\w.@+-]*)*/g;
 
 /**
  * Scratch for the ingest stage holds the copied bundle and the repository fetched from it, which
@@ -1063,6 +1150,42 @@ function sanitizeTail(stderr: string): string {
 function sanitizeReason(reason: string): string | undefined {
   const safe = reason.replace(/[^A-Za-z0-9:._/-]/g, "").slice(0, 80);
   return safe.length === 0 ? undefined : safe;
+}
+
+/** The verified result and its manifest, read with the size caps the host applies to quarantine files. */
+interface ReferencedManifest {
+  resultPath: string;
+  result: Record<string, unknown>;
+  manifestFile: string;
+  manifest: { artifacts: Record<string, string> };
+}
+
+async function readReferencedManifest(verifiedDirectory: string): Promise<ReferencedManifest> {
+  const resultPath = join(verifiedDirectory, "result.json");
+  const result = JSON.parse((await readBounded(resultPath, 256 * 1024)).toString("utf8")) as Record<string, unknown>;
+  const reference = result.manifest as { file: string };
+  const manifest = JSON.parse((await readBounded(join(verifiedDirectory, reference.file), 256 * 1024)).toString("utf8")) as {
+    artifacts: Record<string, string>;
+  };
+  return { resultPath, result, manifestFile: reference.file, manifest };
+}
+
+/**
+ * The agent's manifest must not list the reserved name. Checked before the parent writes its own record, so
+ * a name listed here can only have come from the agent.
+ */
+async function assertNoReservedName(verifiedDirectory: string): Promise<void> {
+  const { manifest } = await readReferencedManifest(verifiedDirectory);
+  if (Object.hasOwn(manifest.artifacts, EGRESS_DENIAL_ARTIFACT)) {
+    throw new PermanentRunnerError(`Agent output uses the reserved artifact name ${EGRESS_DENIAL_ARTIFACT}`);
+  }
+}
+
+/** Removes everything in an artifact directory except the request, which the controller wrote before the run. */
+async function clearArtifactDirectory(directory: string): Promise<void> {
+  for (const name of await readdir(directory)) {
+    if (name !== REQUEST_FILE) await rm(join(directory, name), { recursive: true, force: true });
+  }
 }
 
 /** Copies verified files into the run's artifact directory, read-only, without overwriting. */

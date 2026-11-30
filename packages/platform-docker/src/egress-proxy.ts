@@ -105,6 +105,15 @@ export class RunEgress {
     return { networkName: names.network, proxyUrl: `http://${names.proxy}:${SQUID_PORT}` };
   }
 
+  /**
+   * The current proxy's access log, read before stopProxy removes the container. A non-zero exit is returned,
+   * not thrown: the command runner exits non-zero when the output passes its cap, and the caller keeps what was read.
+   */
+  async readAccessLog(runId: string): Promise<{ exitCode: number; stdout: string }> {
+    const logs = await this.docker(["logs", runResourceNames(runId).proxy]);
+    return { exitCode: logs.exitCode, stdout: logs.stdout };
+  }
+
   async stopProxy(runId: string): Promise<void> {
     await this.docker(["rm", "-f", runResourceNames(runId).proxy]);
   }

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,7 +7,6 @@ import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { isPermanentFailure } from "@aidd-autopilot/core";
 import {
   EmergencyStopError,
-  RunnerVanishedError,
   RuntimeUnavailableError,
   StagedDockerRunner,
   type CommandInvocation,
@@ -46,6 +45,18 @@ interface FakeBehavior {
   proxyStartFails?: boolean;
   publishExitCode?: number;
   publishStdout?: string;
+  /** What each egress proxy's `docker logs` returns, as squid writes its access log. */
+  proxyLog?: string;
+  /** `docker logs` exits non-zero with no output. */
+  proxyLogFails?: boolean;
+  /** `docker logs` exits non-zero with the output it had, as when the output passes its cap. */
+  proxyLogTruncated?: boolean;
+  /** The command runner itself throws while reading the log. */
+  proxyLogThrows?: boolean;
+  /** The agent's manifest lists the reserved denial artifact name. */
+  agentDeclaresDenialArtifact?: boolean;
+  /** The agent's own result claims a denial count. */
+  agentClaimsDenialCount?: number;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -77,6 +88,12 @@ class FakeDocker implements CommandRunner {
       return result(0, this.behavior.teardownLeftover === true && this.invocations.length > 0 ? "leftover-1\n" : "");
     }
     if (args[0] === "exec") return result(0, "");
+    if (args[0] === "logs") {
+      if (this.behavior.proxyLogThrows === true) throw new Error("socket closed while reading logs");
+      if (this.behavior.proxyLogFails === true) return result(1, "", "no such container");
+      if (this.behavior.proxyLogTruncated === true) return result(1, this.behavior.proxyLog ?? "", "");
+      return result(0, this.behavior.proxyLog ?? "");
+    }
     if (args[0] === "kill") {
       this.resolveHang?.(result(137, ""));
       this.resolveHang = undefined;
@@ -144,17 +161,28 @@ function runResult(status: RunResult["status"], artifacts: Record<string, string
 }
 
 /** Writes the quarantine the ingest stage would leave: a verified manifest, events, and optionally a bundle. */
-async function writeQuarantine(directory: string, status: RunResult["status"], artifacts: Record<string, string>, withBundle: boolean): Promise<void> {
+async function writeQuarantine(
+  directory: string,
+  status: RunResult["status"],
+  artifacts: Record<string, string>,
+  withBundle: boolean,
+  extra: { declareDenialArtifact?: boolean; claimedDenialCount?: number } = {},
+): Promise<void> {
   const events = `${JSON.stringify({ schema_version: 1, run_id: RUN_ID, type: "phase_completed", occurred_at: "2026-11-28T00:00:00.000Z", phase: "workflow" })}\n`;
   const files: Record<string, Buffer> = { "events.ndjson": Buffer.from(events) };
   if (withBundle) files["branch.bundle"] = Buffer.from("bundle-bytes");
+  if (extra.declareDenialArtifact === true) files["egress-denials.json"] = Buffer.from("{}\n");
   const manifest = `${JSON.stringify({
     schema_version: 1,
     artifacts: Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")])),
   })}\n`;
   const manifestSha = createHash("sha256").update(manifest).digest("hex");
   const manifestFile = `manifest.${manifestSha}.json`;
-  const value = { ...runResult(status, artifacts), manifest: { file: manifestFile, sha256: manifestSha } };
+  const value = {
+    ...runResult(status, artifacts),
+    manifest: { file: manifestFile, sha256: manifestSha },
+    ...(extra.claimedDenialCount === undefined ? {} : { egress_denied_count: extra.claimedDenialCount }),
+  };
   await mkdir(directory, { recursive: true });
   for (const [name, bytes] of Object.entries(files)) await writeFile(join(directory, name), bytes);
   await writeFile(join(directory, manifestFile), manifest);
@@ -214,7 +242,10 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
         await writeIngestReject(quarantine);
         return;
       }
-      await writeQuarantine(quarantine, "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true);
+      await writeQuarantine(quarantine, "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
+        declareDenialArtifact: behavior.agentDeclaresDenialArtifact === true,
+        ...(behavior.agentClaimsDenialCount === undefined ? {} : { claimedDenialCount: behavior.agentClaimsDenialCount }),
+      });
     },
     async () => undefined,
   );
@@ -412,24 +443,24 @@ describe("StagedDockerRunner", () => {
     expect((error as Error).message).toContain("Container runtime is not available");
   });
 
-  it("classifies a vanished stage container as a permanent error", async () => {
+  it("ends a vanished stage container as a failed result, with the cause in its message", async () => {
     const { launcher, requestPath } = await fixture({ behavior: { agentStderr: "Error: No such container: aap-run-agent" } });
 
     const run = await launcher.launch(requestPath);
-    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+    const collected = await launcher.collect(run) as RunResult;
 
-    expect(error).toBeInstanceOf(RunnerVanishedError);
-    expect(isPermanentFailure(error)).toBe(true);
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("vanished during the agent stage");
   });
 
-  it("refuses a succeeded result whose verified quarantine has no branch bundle", async () => {
+  it("ends a succeeded result whose verified quarantine has no branch bundle as a failed result", async () => {
     const { launcher, requestPath } = await fixture({ behavior: { omitBundle: true } });
 
     const run = await launcher.launch(requestPath);
-    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+    const collected = await launcher.collect(run) as RunResult;
 
-    expect(isPermanentFailure(error)).toBe(true);
-    expect((error as Error).message).toContain("no verified branch bundle");
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("no verified branch bundle");
   });
 
   it("never publishes on a shadow run, even when the branch is accepted", async () => {
@@ -578,16 +609,17 @@ describe("StagedDockerRunner failures before and after the agent stage", () => {
     expect(JSON.stringify(collected)).not.toContain(secret);
   });
 
-  it("keeps a permanent failure when the ingest stage fails after the agent has run", async () => {
+  it("ends a failed ingest stage after the agent has run as a failed result, with the exit code in its message", async () => {
     const { launcher, requestPath } = await fixture({ behavior: { ingestExitCode: 2 } });
 
     const run = await launcher.launch(requestPath);
-    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+    const collected = await launcher.collect(run) as RunResult;
 
-    expect(isPermanentFailure(error)).toBe(true);
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("Ingest stage failed with exit 2");
   });
 
-  it("names the publish refusal code and HTTP status in a permanent failure, and passes the test remote to the stage", async () => {
+  it("names the publish refusal code and HTTP status in the failed result, and passes the test remote to the stage", async () => {
     const remote = "https://example.com/aidd-test/repo.git";
     const { launcher, docker, requestPath } = await fixture({
       behavior: {
@@ -598,10 +630,10 @@ describe("StagedDockerRunner failures before and after the agent stage", () => {
     });
 
     const run = await launcher.launch(requestPath);
-    const error = await launcher.collect(run).then(() => undefined, (caught: unknown) => caught);
+    const collected = await launcher.collect(run) as RunResult;
 
-    expect(isPermanentFailure(error)).toBe(true);
-    expect((error as Error).message).toContain("code=push-failed http_status=404");
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("code=push-failed http_status=404");
     const publish = docker.stageRuns("publish")[0]!.arguments;
     expect(publish).toEqual(expect.arrayContaining(["--remote", remote, "--testing-remote", remote]));
     expect(publish).not.toContain("--testing-local-remote");
@@ -703,5 +735,200 @@ describe("StagedDockerRunner deps setup", () => {
 
     expect(deps.slice(-2)).toEqual(["-c", "set -eu\ncd /workspace/repo\nif [ -f package-lock.json ]; then exec npm ci --no-audit --no-fund; fi"]);
     expect(deps).not.toContain("npm_config_ignore_scripts=true");
+  });
+});
+
+describe("StagedDockerRunner outcome is never changed by the denial record", () => {
+  const DENIED_LOG = "1732950000.100 TCP_DENIED/403 evil.example:443\n1732950001.200 TCP_DENIED/403 evil.example:443\n";
+  const MAX_FILES = 2000;
+  const MAX_BYTES = 64 * 1024 * 1024;
+
+  it("keeps a succeeded publish a success when a proxy log cannot be read, and marks each stage's log unavailable", async () => {
+    const { launcher, requestPath, artifactDirectory, docker } = await fixture({ behavior: { proxyLogFails: true } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(docker.stageRuns("publish")).toHaveLength(1);
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 0 });
+    expect(collected.artifacts).toMatchObject({ branch: "aidd/issue-1" });
+    const record = JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8")) as { logs: unknown };
+    expect(record.logs).toEqual([
+      { stage: "deps", status: "unavailable" },
+      { stage: "agent", status: "unavailable" },
+      { stage: "publish", status: "unavailable" },
+    ]);
+  });
+
+  it("keeps a succeeded run a success when the command runner throws while reading a log", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { proxyLogThrows: true } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 0 });
+    const record = JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8")) as { logs: Array<{ status: string }> };
+    expect(record.logs.every((log) => log.status === "unavailable")).toBe(true);
+  });
+
+  it("keeps the denials it read from a capped log, marks the stage truncated, and does not drop the cut line", async () => {
+    const cut = `${DENIED_LOG}1732950002.300 TCP_DENIED/403 evil.exa`;
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { proxyLog: cut, proxyLogTruncated: true } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 6 });
+    const record = JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8")) as {
+      logs: Array<{ status: string }>;
+      destinations: Array<{ destination: string }>;
+    };
+    expect(record.logs.every((log) => log.status === "truncated")).toBe(true);
+    expect(new Set(record.destinations.map((destination) => destination.destination))).toEqual(new Set(["evil.example:443"]));
+  });
+
+  it("refuses an agent manifest that lists the reserved denial artifact name, as a failed result", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { proxyLog: DENIED_LOG, agentDeclaresDenialArtifact: true } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("reserved artifact name egress-denials.json");
+  });
+
+  it("overwrites an agent's own egress_denied_count with the count the host read", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { proxyLog: DENIED_LOG, agentClaimsDenialCount: 999 } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 6 });
+    expect(JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8"))).toMatchObject({ denied_count: 6 });
+  });
+
+  it("holds the agent's output to the limits less the denial reserve, so the record always fits after ingest", async () => {
+    const { launcher, requestPath, docker } = await fixture();
+
+    const run = await launcher.launch(requestPath);
+    await launcher.collect(run);
+
+    const ingest = docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingest).toEqual(expect.arrayContaining(["--max-files", String(MAX_FILES - 1)]));
+    expect(ingest).toEqual(expect.arrayContaining(["--max-total-bytes", String(MAX_BYTES - 64 * 1024)]));
+  });
+
+  it("refuses limits too small to leave room for the denial record, when the runner is built", async () => {
+    await expect(fixture({ limits: { maxArtifactFiles: 1 } })).rejects.toThrow("denial record");
+  });
+
+  it("clears a partly committed artifact directory before it writes the failed result", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { ingestExitCode: 2 } });
+    await writeFile(join(artifactDirectory, "stray.bin"), "left by a failed commit");
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    const names = await readdir(artifactDirectory);
+    expect(names).not.toContain("stray.bin");
+    expect(names).toEqual(expect.arrayContaining(["request.json", "result.json", "egress-denials.json"]));
+  });
+
+  it("names no absolute host path in the message that reaches the Issue", async () => {
+    const { launcher, requestPath } = await fixture({
+      behavior: { depsExitCode: 1, depsStderr: "ENOENT: no such file /srv/aidd-cache/npm/_cacache/index" },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected.artifacts.message).toContain("[path]");
+    expect(collected.artifacts.message).not.toContain("/srv/aidd-cache");
+  });
+});
+
+describe("StagedDockerRunner egress denial record", () => {
+  const DENIED_LOG = "1732950000.100 TCP_DENIED/403 evil.example:443\n1732950001.200 TCP_DENIED/403 evil.example:443\n";
+
+  it("writes each proxy stage's denials into the run artifacts and counts them on the result", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { proxyLog: DENIED_LOG } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    // deps, agent and publish each run behind their own proxy, and each proxy logged two denials.
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 6 });
+    const denials = JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8")) as {
+      denied_count: number;
+      destinations: Array<{ stage: string; destination: string; count: number }>;
+    };
+    expect(denials.denied_count).toBe(6);
+    expect(denials.destinations.map(({ stage, destination, count }) => ({ stage, destination, count }))).toEqual([
+      { stage: "deps", destination: "evil.example:443", count: 2 },
+      { stage: "agent", destination: "evil.example:443", count: 2 },
+      { stage: "publish", destination: "evil.example:443", count: 2 },
+    ]);
+    const manifestName = (await readdir(artifactDirectory)).find((name) => /^manifest\.[0-9a-f]{64}\.json$/.test(name));
+    const manifest = JSON.parse(await readFile(join(artifactDirectory, manifestName!), "utf8")) as { artifacts: Record<string, string> };
+    expect(Object.keys(manifest.artifacts)).toContain("egress-denials.json");
+  });
+
+  it("keeps the denial record on a blocked run, where ingest rejected the agent output", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({ behavior: { proxyLog: DENIED_LOG, ingestVerdict: "reject" } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    // Ingest rejects before publish, so only the deps and agent proxies ran: two proxies, two denials each.
+    expect(collected).toMatchObject({ status: "blocked", egress_denied_count: 4 });
+    await expect(stat(join(artifactDirectory, "egress-denials.json"))).resolves.toBeDefined();
+  });
+
+  it("keeps the denial record when the deps stage fails before the agent, as a retryable infrastructure result", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({
+      behavior: { proxyLog: "1732950000.100 TCP_DENIED/403 registry.invalid:443\n", depsExitCode: 1, depsStderr: "npm ERR! network" },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({
+      status: "failed",
+      egress_denied_count: 1,
+      artifacts: { failure_code: "runner_infrastructure", failure_kind: "retryable_external" },
+    });
+    expect(collected.artifacts.message).toContain("Dependency stage failed with exit 1");
+    const record = JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8")) as {
+      destinations: Array<{ stage: string; destination: string }>;
+    };
+    expect(record.destinations).toEqual([expect.objectContaining({ stage: "deps", destination: "registry.invalid:443" })]);
+  });
+
+  it("keeps the denial record of every proxy when a permanent stage failure follows the agent, as a failed result", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture({
+      behavior: { proxyLog: DENIED_LOG, ingestExitCode: 2 },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    // The ingest stage failed after deps and agent ran, so both proxies logged two denials each.
+    expect(collected).toMatchObject({ status: "failed", egress_denied_count: 4, artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("Ingest stage failed with exit 2");
+    const record = JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8")) as {
+      destinations: Array<{ stage: string }>;
+    };
+    expect(record.destinations.map((destination) => destination.stage)).toEqual(["deps", "agent"]);
+  });
+
+  it("records zero denials when the proxies logged none, so the artifact states that", async () => {
+    const { launcher, requestPath, artifactDirectory } = await fixture();
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "succeeded", egress_denied_count: 0 });
+    expect(JSON.parse(await readFile(join(artifactDirectory, "egress-denials.json"), "utf8"))).toMatchObject({ denied_count: 0, destinations: [] });
   });
 });
