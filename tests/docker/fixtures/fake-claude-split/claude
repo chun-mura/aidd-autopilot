@@ -1,0 +1,17 @@
+#!/bin/sh
+# Test double for the claude CLI that drives the workflow to a split proposal. Every phase commits the
+# same design document (the first commit adds it, later ones are empty), and the JSON result satisfies
+# every phase up to the design review with split_needed true. It never contacts a model.
+set -eu
+cat > /dev/null
+export GIT_AUTHOR_NAME="fake-claude"
+export GIT_AUTHOR_EMAIL="fake-claude@example.invalid"
+export GIT_COMMITTER_NAME="fake-claude"
+export GIT_COMMITTER_EMAIL="fake-claude@example.invalid"
+mkdir -p docs/design
+printf '# Split design\n' > docs/design/split.md
+git -c core.hooksPath=/dev/null add docs/design/split.md
+git -c core.hooksPath=/dev/null commit --allow-empty -q -m "fake claude phase"
+cat <<'JSON'
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"L\",\"needs_design\":true,\"design_reason\":\"fake\",\"summary\":\"fake\",\"doc_path\":\"docs/design/split.md\",\"critical\":false,\"findings\":[],\"split_needed\":true}"}
+JSON

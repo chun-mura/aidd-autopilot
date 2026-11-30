@@ -21,6 +21,7 @@ import {
   createDrillRepository,
   DRILL_IMAGE_PREFIX,
   DRILL_POLICY,
+  DRILL_SPLIT_MESSAGES,
   drillConfig,
   drillOptions,
   git,
@@ -131,6 +132,7 @@ class TwoIssueSource implements IssueSource {
     return `https://example.invalid/pull/${input.idempotency_key}`;
   }
   async markDone(): Promise<void> {}
+  async markSplitProposed(): Promise<void> {}
 }
 
 async function concurrentDrill(repository: DrillRepository, image: string, labels: [string, string]) {
@@ -170,6 +172,7 @@ async function concurrentDrill(repository: DrillRepository, image: string, label
     limits: { max_usd: 5, max_wall_clock_seconds: 300, max_attempts: 1 },
     workspace: (_task, runId) => ({ branch: branchOf(runId), artifact_dir: join(artifactRoot, runId), working_dir: prepared.get(runId)! }),
     modelDataPolicy: () => DRILL_POLICY,
+    splitMessages: DRILL_SPLIT_MESSAGES,
     createRunId: () => pendingIds.shift()!,
   });
   const config = { ...drillConfig(dataDirectory, repository, runnerImage), proxyImage: await imageIdOf(PROXY_IMAGE), maxConcurrentRuns: 2 };

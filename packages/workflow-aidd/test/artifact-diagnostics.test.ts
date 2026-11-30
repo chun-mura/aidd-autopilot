@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type FieldFailure, diagnoseFollowUpArtifact, diagnoseVerificationArtifact, validateFailureDiagnostics } from "../src/artifact-diagnostics.js";
+import { type FieldFailure, diagnoseDesignReviewArtifact, diagnoseFollowUpArtifact, diagnoseVerificationArtifact, validateFailureDiagnostics } from "../src/artifact-diagnostics.js";
 
 describe("validateFailureDiagnostics", () => {
   it("counts every distinct failure but lists at most ten", () => {
@@ -29,6 +29,11 @@ describe("validateFailureDiagnostics", () => {
     expect(diagnose({ dispositions: [{ finding_id: "review-1", status: "rejected", rationale: "x" }], summary: "s" }))
       .toEqual([{ field: "dispositions", reason: "invalid_format" }]);
     expect(diagnose({ dispositions: [] })).toEqual([{ field: "dispositions", reason: "invalid_format" }, { field: "summary", reason: "missing" }]);
+  });
+
+  it("names a missing split_needed in any design-review round", () => {
+    expect(diagnoseDesignReviewArtifact({ critical: false, findings: [] })).toEqual([{ field: "split_needed", reason: "missing" }]);
+    expect(diagnoseDesignReviewArtifact({ critical: true, findings: ["x"] })).toEqual([{ field: "split_needed", reason: "missing" }]);
   });
 
   it("reports an unidentified failure rather than an empty list when no field was named", () => {

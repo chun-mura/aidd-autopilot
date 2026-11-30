@@ -19,16 +19,18 @@ export interface StatusReportInput {
 /** Terminal runs that still need a human look are listed for this long after they change state. */
 const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-const TERMINAL_STATES: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed"]);
-const ATTENTION_TERMINAL_STATES: ReadonlySet<RunState> = new Set(["needs_info", "blocked", "failed"]);
+const TERMINAL_STATES: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed", "split_proposed"]);
+const ATTENTION_TERMINAL_STATES: ReadonlySet<RunState> = new Set(["needs_info", "blocked", "failed", "split_proposed"]);
 const REASON_WIDTH = 50;
 const NOT_RECORDED = "-";
 
 const WIDE_CHARACTER = /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/u;
 
 /** Counts runs by the group a human reads them in. Collecting and starting count as running. */
-export function countByGroup(records: readonly RunRecord[]): Record<"running" | "waiting" | "needs_info" | "blocked" | "failed" | "done", number> {
-  const counts = { running: 0, waiting: 0, needs_info: 0, blocked: 0, failed: 0, done: 0 };
+export function countByGroup(
+  records: readonly RunRecord[],
+): Record<"running" | "waiting" | "needs_info" | "split_proposed" | "blocked" | "failed" | "done", number> {
+  const counts = { running: 0, waiting: 0, needs_info: 0, split_proposed: 0, blocked: 0, failed: 0, done: 0 };
   for (const record of records) {
     switch (record.state) {
       case "starting":
@@ -42,6 +44,9 @@ export function countByGroup(records: readonly RunRecord[]): Record<"running" | 
         break;
       case "needs_info":
         counts.needs_info += 1;
+        break;
+      case "split_proposed":
+        counts.split_proposed += 1;
         break;
       case "blocked":
         counts.blocked += 1;
@@ -87,6 +92,9 @@ function reasonOf(record: RunRecord): string {
   if (record.block_reason !== undefined) return record.block_reason;
   if (record.notification_error !== undefined) return record.notification_error;
   if (record.state === "blocked") return "(記録なし。Issue のコメントを参照)";
+  if (record.state === "split_proposed") {
+    return `分割 (${record.result?.artifacts.split_trigger ?? NOT_RECORDED}) ${record.pull_request_url ?? ""}`.trimEnd();
+  }
   return NOT_RECORDED;
 }
 
@@ -152,7 +160,7 @@ export function renderStatusReport(input: StatusReportInput): string {
   const counts = countByGroup(input.records);
   const total = input.records.length;
   lines.push("");
-  lines.push(`実行中 ${counts.running} / 待ち ${counts.waiting} / needs-info ${counts.needs_info} / blocked ${counts.blocked} / failed ${counts.failed} / done ${counts.done} (合計 ${total})`);
+  lines.push(`実行中 ${counts.running} / 待ち ${counts.waiting} / needs-info ${counts.needs_info} / split-proposed ${counts.split_proposed} / blocked ${counts.blocked} / failed ${counts.failed} / done ${counts.done} (合計 ${total})`);
   const followUps = input.records.filter((record) => record.kind === "follow_up");
   const halted = input.haltedPullRequests ?? [];
   if (followUps.length > 0 || halted.length > 0) {

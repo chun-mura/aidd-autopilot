@@ -1,4 +1,5 @@
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import type { BlockReasonCode } from "./notifications.js";
 
 export type RunState =
   | "queued"
@@ -9,7 +10,9 @@ export type RunState =
   | "succeeded"
   | "needs_info"
   | "blocked"
-  | "failed";
+  | "failed"
+  /** Terminal: the design-document pull request is open and a human splits the Issue with /aidd:issue-split. */
+  | "split_proposed";
 
 export interface WorkflowRef {
   id: string;
@@ -56,7 +59,13 @@ export interface RunRecord {
   /** The message the run was blocked with, kept after GitHub accepted it so status can show why. */
   block_reason?: string;
   /** A blocked notice GitHub has not accepted yet. The run is terminal only after delivery. */
-  pending_notice?: { kind: "blocked"; message: string; origin?: "emergency_stop" };
+  pending_notice?: {
+    kind: "blocked";
+    message: string;
+    /** Absent on notices recorded before block reasons had codes; the controller then derives one from `origin`. */
+    code?: BlockReasonCode;
+    origin?: "emergency_stop";
+  };
   /** Set when GitHub permanently rejected the blocked notice; the run is blocked without it. */
   notification_error?: string;
   /** Reconciliation failures so far; the run is blocked after the bound in failure.ts. */

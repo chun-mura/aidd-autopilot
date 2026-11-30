@@ -1,4 +1,4 @@
-import type { RunEvent } from "@aidd-autopilot/contracts";
+import { type RunEvent, validateHarnessVerification } from "@aidd-autopilot/contracts";
 import type { RunRecord, RunState } from "@aidd-autopilot/core";
 
 // Aggregates RunRecords (and their verified events) over a time window for `controller report`.
@@ -62,8 +62,8 @@ export interface RunReport {
   attention: AttentionRun[];
 }
 
-const RUN_STATES: readonly RunState[] = ["queued", "starting", "running", "retry_wait", "collecting", "succeeded", "needs_info", "blocked", "failed"];
-const TERMINAL_STATES: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed"]);
+const RUN_STATES: readonly RunState[] = ["queued", "starting", "running", "retry_wait", "collecting", "succeeded", "needs_info", "blocked", "failed", "split_proposed"];
+const TERMINAL_STATES: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed", "split_proposed"]);
 const CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const PHASE = /^[a-z][a-z0-9-]{0,63}$/;
 const REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
@@ -179,7 +179,9 @@ export function buildRunReport(input: { runs: readonly ReportRun[]; since: Date;
       report.retries.extra_executions += executions - 1;
     }
 
-    const verifyAttempts = Object.keys(artifacts).filter((name) => VERIFY_ARTIFACT.test(name)).length;
+    // A run with declared verify commands has no verify-N artifacts; its attempts are the harness runs.
+    const verifyAttempts = Object.keys(artifacts).filter((name) => VERIFY_ARTIFACT.test(name)).length
+      || harnessAttempts(artifacts.harness_verification);
     if (verifyAttempts > 0) {
       report.verification.runs += 1;
       increment(report.verification.attempts, String(verifyAttempts));
@@ -313,6 +315,18 @@ function issueNumberOf(record: RunRecord): number | null {
 }
 
 /** Only the status of each finding is read; finding ids, evidence, and rationale never leave this function. */
+function harnessAttempts(value: unknown): number {
+  if (typeof value !== "string") return 0;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value) as unknown;
+  } catch {
+    return 0;
+  }
+  const validated = validateHarnessVerification(parsed);
+  return validated.ok ? validated.value.runs.length : 0;
+}
+
 function reviewDispositions(value: unknown): Array<"fixed" | "deferred" | "rejected"> | undefined {
   if (typeof value !== "string") return undefined;
   let parsed: unknown;

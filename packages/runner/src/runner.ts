@@ -106,10 +106,10 @@ export class Runner {
   }
 
   /**
-   * Writes the workflow's commits as a bundle. A succeeded result without a commit cannot be
-   * published, so it is changed to blocked here instead of reaching the host as succeeded. A
-   * no_changes result must have no commit; one that has commits is blocked, and its bundle is
-   * kept only as evidence (a blocked follow-up is never published).
+   * Writes the workflow's commits as a bundle. A succeeded or split_proposed result without a commit
+   * cannot be published, so it is changed to blocked here instead of reaching the host as is. A
+   * no_changes result must have no commit; one that has commits is blocked, and its bundle is kept
+   * only as evidence (a blocked follow-up is never published).
    */
   private async withBranchBundle(request: RunRequest, artifactDirectory: string, result: RunResult): Promise<RunResult> {
     const baseSha = this.dependencies.baseSha;
@@ -127,7 +127,7 @@ export class Runner {
     } catch (error: unknown) {
       const zeroCommits = error instanceof BranchBundleError && error.code === "zero-commits";
       if (result.status === "no_changes" && zeroCommits) return result;
-      if (result.status !== "succeeded" && result.status !== "no_changes") return result;
+      if (result.status !== "succeeded" && result.status !== "split_proposed" && result.status !== "no_changes") return result;
       const failureCode = zeroCommits ? "no_branch_commits" : "branch_bundle_failed";
       return {
         ...result,

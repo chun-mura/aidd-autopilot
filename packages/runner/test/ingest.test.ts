@@ -214,6 +214,65 @@ describe("ingestRun", () => {
     expect(reasonsOf(await expectReject(withBundle))).toContain("bundle-unexpected");
   });
 
+  describe("split_proposed", () => {
+    const doc = "docs/design/large.md";
+    const split = { status: "split_proposed" as const, resultArtifacts: { doc_path: doc } };
+
+    it("accepts a branch that only adds the named design document", async () => {
+      const run = await produceRun({ roots, ...split, branchFiles: { [doc]: "design\n" } });
+
+      const report = await ingestRun(optionsFor(run));
+
+      expect(report).toMatchObject({ verdict: "accept", reasons: [] });
+    });
+
+    it.each([
+      ["commits code with the design document", { [doc]: "design\n", "src/feature.ts": "code\n" }, doc],
+      ["only changes code", { "src/feature.ts": "code\n" }, doc],
+      ["adds a document outside docs/design/", { "docs/large.md": "design\n" }, "docs/large.md"],
+      ["adds a different document than it names", { "docs/design/other.md": "design\n" }, doc],
+      ["modifies an existing document", { "docs/design/base.md": "changed\n" }, "docs/design/base.md"],
+    ])("rejects a branch that %s", async (_description, branchFiles, docPath) => {
+      const run = await produceRun({
+        roots,
+        status: "split_proposed",
+        resultArtifacts: { doc_path: docPath },
+        baseFiles: { "docs/design/base.md": "base\n" },
+        branchFiles,
+      });
+
+      expect(reasonsOf(await expectReject(run))).toContain("split-not-design-only");
+    });
+
+    it("rejects code added in one commit and removed in a later one", async () => {
+      const run = await produceRun({
+        roots,
+        ...split,
+        branchFiles: { "src/feature.ts": "code\n", [doc]: "design\n" },
+        branchSteps: [{ path: "src/feature.ts", remove: true }],
+      });
+
+      expect(reasonsOf(await expectReject(run))).toContain("split-not-design-only");
+    });
+
+    it("rejects code commits that a replacement ref disguises as the design document", async () => {
+      const run = await produceRun({
+        roots,
+        ...split,
+        branchFiles: { "src/feature.ts": "code\n", [doc]: "design\n" },
+        replaceTipWithOnly: doc,
+      });
+
+      expect(reasonsOf(await expectReject(run))).toContain("split-not-design-only");
+    });
+  });
+
+  it("rejects a split_proposed run whose bundle is missing", async () => {
+    const run = await produceRun({ roots, status: "split_proposed", omitBundle: true });
+
+    expect(reasonsOf(await expectReject(run))).toContain("bundle-missing");
+  });
+
   it("rejects a bundle that is not a valid git bundle", async () => {
     const run = await produceRun({ roots, corruptBundle: true });
 
@@ -346,6 +405,79 @@ describe("ingestRun", () => {
     expect(reasons).toContain("auto-exec-path:.gitmodules");
     expect(reasons).toContain("auto-exec-path:.envrc");
     expect(reasons).toContain("auto-exec-path:.vscode/tasks.json");
+  });
+
+  it("rejects Claude Code project configuration and local git hook managers", async () => {
+    const run = await produceRun({
+      roots,
+      branchFiles: {
+        ".claude/settings.json": "{}\n",
+        ".claude/commands/x.md": "x\n",
+        ".claude/agents/x.md": "x\n",
+        ".claude/skills/x/SKILL.md": "x\n",
+        ".claude/hooks/x.sh": "x\n",
+        ".mcp.json": "{}\n",
+        ".githooks/pre-commit": "x\n",
+        ".pre-commit-config.yaml": "repos: []\n",
+        "lefthook.yml": "x\n",
+        ".lefthook.yml": "x\n",
+        ".devcontainer.json": "{}\n",
+      },
+    });
+
+    const reasons = reasonsOf(await expectReject(run));
+    for (const path of [
+      ".claude/settings.json",
+      ".claude/commands/x.md",
+      ".claude/agents/x.md",
+      ".claude/skills/x/SKILL.md",
+      ".claude/hooks/x.sh",
+      ".mcp.json",
+      ".githooks/pre-commit",
+      ".pre-commit-config.yaml",
+      "lefthook.yml",
+      ".lefthook.yml",
+      ".devcontainer.json",
+    ]) {
+      expect(reasons).toContain(`auto-exec-path:${path}`);
+    }
+  });
+
+  it("rejects Claude Code configuration and direnv files in nested directories", async () => {
+    const run = await produceRun({
+      roots,
+      branchFiles: {
+        "packages/x/.claude/settings.json": "{}\n",
+        "apps/y/.mcp.json": "{}\n",
+        "packages/x/.envrc": "export A=1\n",
+        "packages/x/.vscode/tasks.json": "{}\n",
+      },
+    });
+
+    const reasons = reasonsOf(await expectReject(run));
+    expect(reasons).toContain("auto-exec-path:packages/x/.claude/settings.json");
+    expect(reasons).toContain("auto-exec-path:apps/y/.mcp.json");
+    expect(reasons).toContain("auto-exec-path:packages/x/.envrc");
+    // Patterns without the **/ prefix stay anchored at the repository root.
+    expect(reasons).not.toContain("auto-exec-path:packages/x/.vscode/tasks.json");
+  });
+
+  it("accepts a change to instruction documents that Claude Code only reads", async () => {
+    const run = await produceRun({
+      roots,
+      branchFiles: {
+        "CLAUDE.md": "x\n",
+        "AGENTS.md": "x\n",
+        "packages/x/CLAUDE.md": "x\n",
+        "docs/.claude-notes.md": "x\n",
+        "docs/x.mcp.json": "{}\n",
+      },
+    });
+
+    const report = await ingestRun(optionsFor(run));
+
+    expect(report.reasons).toEqual([]);
+    expect(report.verdict).toBe("accept");
   });
 
   it("rejects a change to the repository config but not to other files under .aidd", async () => {

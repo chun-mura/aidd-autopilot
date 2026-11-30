@@ -4,10 +4,11 @@ import { isAbsolute, normalize, relative, resolve } from "node:path";
 import type { WorkspaceVerifier } from "./workspace-verifier.js";
 
 export class GitWorkspaceVerifier implements WorkspaceVerifier {
-  async inspectLocal(input: { cwd: string; branch: string }): Promise<{ branch: string; clean: boolean }> {
+  async inspectLocal(input: { cwd: string; branch: string }): Promise<{ branch: string; clean: boolean; head: string }> {
     const branch = (await git(input.cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
     const clean = (await git(input.cwd, ["status", "--porcelain"])).trim().length === 0;
-    return { branch, clean };
+    const head = (await git(input.cwd, ["rev-parse", "HEAD"])).trim();
+    return { branch, clean, head };
   }
 
   async verifyDesignDocument(input: { cwd: string; branch: string; path: string }): Promise<boolean> {
@@ -36,6 +37,18 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(input.base)) throw new Error("Base must be a full commit id");
     return (await git(input.cwd, ["rev-list", "--reverse", `${input.base}..HEAD`])).split("\n").filter((line) => line.length > 0);
   }
+  async verifyDesignDocumentOnlyChange(input: { cwd: string; base: string; path: string }): Promise<boolean> {
+    // Only a full object id: a ref name or revision expression could be moved or rewritten by the agent.
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(input.base)) return false;
+    try {
+      await git(input.cwd, ["rev-parse", "--verify", "--quiet", `${input.base}^{commit}`]);
+    } catch {
+      return false;
+    }
+    const changes = await git(input.cwd, ["diff", "--name-status", "--no-renames", "-z", `${input.base}...HEAD`]);
+    return changes === `A\0${input.path}\0`;
+  }
+
 }
 
 function isContainedPath(root: string, candidate: string): boolean {
@@ -51,7 +64,8 @@ function isSafeRelativePath(cwd: string, path: string): boolean {
 
 async function git(cwd: string, arguments_: string[]): Promise<string> {
   return new Promise((resolveOutput, reject) => {
-    execFile("git", arguments_, { cwd }, (error, stdout, stderr) => {
+    // Replacement refs (git replace) would let the workspace show other commits than the branch bundle carries.
+    execFile("git", ["--no-replace-objects", ...arguments_], { cwd }, (error, stdout, stderr) => {
       if (error !== null) reject(new Error(stderr.trim() || error.message));
       else resolveOutput(stdout);
     });

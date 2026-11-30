@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -253,6 +254,7 @@ class QueueIssueSource implements IssueSource {
   async markBlocked(): Promise<void> { this.mutations.push("blocked"); }
   async publishPullRequest(_task: TaskRef, _input: PullRequestInput): Promise<string> { return "https://example.test/pr/1"; }
   async markDone(): Promise<void> { this.mutations.push("done"); }
+  async markSplitProposed(): Promise<void> { this.mutations.push("split-proposed"); }
 }
 
 class NoArtifacts implements RunArtifacts {
@@ -288,6 +290,7 @@ async function tickFixture(input: { maxConcurrentRuns: number; issues: TaskRef[]
     limits: config.limits,
     workspace: (_task, runId) => ({ branch: `aidd/${runId}`, artifact_dir: join(directory, "artifacts", runId) }),
     modelDataPolicy: () => modelDataPolicy(),
+    splitMessages: aiddSplitMessages,
     createRunId: () => `run-${++sequence}`,
   });
   const started: string[] = [];

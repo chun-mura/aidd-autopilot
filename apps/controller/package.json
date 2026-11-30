@@ -14,7 +14,8 @@
     "@aidd-autopilot/adapter-github": "0.1.0",
     "@aidd-autopilot/contracts": "0.1.0",
     "@aidd-autopilot/core": "0.1.0",
-    "@aidd-autopilot/platform-docker": "0.1.0"
+    "@aidd-autopilot/platform-docker": "0.1.0",
+    "@aidd-autopilot/workflow-aidd": "0.1.0"
   },
   "devDependencies": {
     "esbuild": "^0.21.5"

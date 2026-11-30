@@ -48,6 +48,16 @@ describe("artifact contracts", () => {
     expect(validateRunResult({ schema_version: 1, run_id: "run-1", status: "done" }).ok).toBe(false);
   });
 
+  it("accepts a split_proposed result", () => {
+    expect(validateRunResult({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "split_proposed",
+      finished_at: "2026-11-30T00:00:00.000Z",
+      artifacts: { branch: "aidd/issue-1", doc_path: "docs/design/a.md", split_trigger: "review" },
+    }).ok).toBe(true);
+  });
+
   it("rejects an invalid result completion timestamp", () => {
     expect(validateRunResult({
       schema_version: 1,
@@ -157,11 +167,11 @@ describe("repository config contract", () => {
   });
 
   it("rejects unknown keys and names them", () => {
-    const result = validateRepositoryConfig({ schema_version: 1, verify: [], limits: { max_tokens: 1 } });
+    const result = validateRepositoryConfig({ schema_version: 1, deploy: [], limits: { max_tokens: 1 } });
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.errors).toEqual(expect.arrayContaining([
-      "/ must NOT have additional properties (verify)",
+      "/ must NOT have additional properties (deploy)",
       "/limits must NOT have additional properties (max_tokens)",
     ]));
   });
@@ -295,5 +305,50 @@ describe("follow-up contracts", () => {
     })).toMatchObject({ ok: true });
     expect(validateRepositoryConfig({ schema_version: 1, follow_up: { max_runs_per_pull_request: 0 } }).ok).toBe(false);
     expect(validateRepositoryConfig({ schema_version: 1, follow_up: { poll_interval_seconds: 60 } }).ok).toBe(false);
+  });
+});
+
+describe("harness verification contract", () => {
+  const verify = { commands: ["npm run lint", "npm test"], timeout_seconds: 600 };
+  const request = {
+    schema_version: 1,
+    run_id: "run-1",
+    task: { provider: "github", repository: "o/r", issue_number: 7 },
+    issue_context: { title: "x", body: "", comments: [] },
+    workflow: { id: "aidd", version: "1" },
+    limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 1 },
+    workspace: { branch: "aidd/issue-7", artifact_dir: "/artifacts" },
+  };
+
+  it("accepts a resolved verify section in the request and leaves it out when absent", () => {
+    expect(validateRunRequest({ ...request, verify })).toMatchObject({ ok: true });
+    expect(validateRunRequest(request)).toMatchObject({ ok: true });
+  });
+
+  it("requires every resolved field and at least one command in the request", () => {
+    expect(validateRunRequest({ ...request, verify: { commands: ["npm test"] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, verify: { ...verify, commands: [] } }).ok).toBe(false);
+  });
+
+  it("refuses commands with control characters, empty commands, too long or too many commands", () => {
+    expect(validateRunRequest({ ...request, verify: { ...verify, commands: ["a\nb"] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, verify: { ...verify, commands: ["a\u001b[31m"] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, verify: { ...verify, commands: [""] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, verify: { ...verify, commands: ["x".repeat(1001)] } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, verify: { ...verify, commands: Array(21).fill("true") } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, verify: { ...verify, commands: Array(20).fill("true") } }).ok).toBe(true);
+  });
+
+  it("refuses an unknown key and a zero timeout in the request", () => {
+    expect(validateRunRequest({ ...request, verify: { ...verify, network: "open" } }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, verify: { ...verify, timeout_seconds: 0 } }).ok).toBe(false);
+  });
+
+  it("requires commands in a repository verify section and makes the timeout optional", () => {
+    expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: ["npm test"] } })).toMatchObject({ ok: true });
+    expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: ["npm test"], timeout_seconds: 60 } })).toMatchObject({ ok: true });
+    expect(validateRepositoryConfig({ schema_version: 1, verify: {} }).ok).toBe(false);
+    expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: [] } }).ok).toBe(false);
+    expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: ["x"], unknown: true } }).ok).toBe(false);
   });
 });

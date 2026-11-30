@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -31,6 +31,7 @@ import {
   GitHubPullRequestSource,
   GitHubRepositoryConfigSource,
 } from "@aidd-autopilot/adapter-github";
+import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import {
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,
@@ -45,16 +46,21 @@ import {
 } from "@aidd-autopilot/platform-docker";
 import { controllerArtifactLimits, loadConfig, readGitHubAppPrivateKey, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
-import { firstRefusedGate, localDispatchGates } from "./dispatch-gates.js";
+import { assertDispatchGates, evaluateDispatchGates, firstRefusedGate, localDispatchGates, type DispatchGateInput } from "./dispatch-gates.js";
+import { diagnose, doctorExitCode, renderDoctor, type DoctorEnvironment } from "./doctor.js";
+import { runInit, type InitPrompt } from "./init.js";
 import { renderStatusReport } from "./status-report.js";
 import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
 import { pruneTerminalRuns } from "./prune.js";
 import { buildRunReport, parseReportArguments, renderRunReportMarkdown } from "./run-report.js";
 import { loadReportRuns } from "./run-report-source.js";
 import { workspacePathFor } from "./run-paths.js";
+import { HoldingNotifier } from "./holding-notifier.js";
+import { WebhookNotifier } from "./webhook-notifier.js";
 import { assertRunId, isRunLockHeld, reportWorkerHandshake, runLockPath, spawnDetachedWorker, withRunLock, workerLogPath } from "./run-worker.js";
 import {
   activeEmergencyStopMessage,
+  emergencyStopId,
   emergencyStopMessage,
   isUnfinished,
   readEmergencyStop,
@@ -85,7 +91,7 @@ export function controllerDefaultEgress(): EgressAllowlist {
 }
 
 export interface PredictedTerminalResult {
-  state: "succeeded" | "needs_info" | "blocked" | undefined;
+  state: "succeeded" | "needs_info" | "blocked" | "split_proposed" | undefined;
   pr_body?: string;
   questions?: string[];
   message?: string;
@@ -117,6 +123,9 @@ export class ShadowIssueSource implements IssueSource {
     return `shadow://pull-request/${encodeURIComponent(input.idempotency_key)}`;
   }
   async markDone(_task: TaskRef, _pullRequestUrl: string, _idempotencyKey: string): Promise<void> {}
+  async markSplitProposed(_task: TaskRef, _comment: string, _idempotencyKey: string): Promise<void> {
+    this.predicted = { ...this.predicted, state: "split_proposed" };
+  }
   predictedTerminalResult(): PredictedTerminalResult { return structuredClone(this.predicted); }
 }
 
@@ -127,6 +136,8 @@ interface ControllerSystem {
   repositoryConfigs: RepositoryConfigLoader;
   stateDirectory: string;
   shadow?: ShadowIssueSource;
+  /** Absent when no notification is configured, and always in shadow mode (dry-run notifies no one). */
+  notifier?: HoldingNotifier;
 }
 
 /**
@@ -338,8 +349,16 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     pullRequests: new GitHubPullRequestSource({ repositories: config.repositories, token: controllerToken }),
     policy: followUpPolicy,
   };
+  const notifier = shadowMode || config.notifications === undefined
+    ? undefined
+    : new HoldingNotifier(new WebhookNotifier({
+      urlFile: config.notifications.webhookUrlFile,
+      ...(config.notifications.events === undefined ? {} : { events: config.notifications.events }),
+      dataDirectory: config.dataDirectory,
+    }));
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
+    ...(notifier === undefined ? {} : { notifier }),
     issue,
     runner,
     store: new FileRunStore(stateDirectory),
@@ -355,11 +374,19 @@ export function composeController(config: ControllerConfig, shadowMode = false):
       artifact_dir: join(artifactRoot, runId),
     }),
     modelDataPolicy: (repository) => config.repositoryModelDataPolicies[repository],
+    splitMessages: aiddSplitMessages,
     repositoryConfig: (repository) => repositoryConfigs.get(repository),
     ...(followUps === undefined ? {} : { followUps }),
     createRunId: randomUUID,
   });
-  return { controller, pullRequestPolicy: branchProtection, repositoryConfigs, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
+  return {
+    controller,
+    pullRequestPolicy: branchProtection,
+    repositoryConfigs,
+    stateDirectory,
+    ...(shadow === undefined ? {} : { shadow }),
+    ...(notifier === undefined ? {} : { notifier }),
+  };
 }
 
 export interface CliDependencies {
@@ -386,6 +413,12 @@ export interface CliDependencies {
   workers?: "detached" | "inline" | ((runId: string) => Promise<void>);
   /** The Docker host's CPUs and memory for the dispatch capacity check. Defaults to `docker info`. */
   hostResources?: (config: ControllerConfig) => Promise<HostResources>;
+  /** Test seams for doctor's host checks. The dispatch gates always come from the same walk tick runs. */
+  doctor?: Partial<Pick<DoctorEnvironment, "platform" | "homeDirectory" | "xdgConfigHome" | "nodeVersion" | "probe" | "readText" | "mintToken">>;
+  /** Test seams for init. */
+  stdin?: NodeJS.ReadableStream & { isTTY?: boolean };
+  initPrompt?: InitPrompt;
+  findExecutable?: (command: string) => Promise<string | undefined>;
 }
 
 /** The bundled entry point. A spawned worker runs the same file the tick runs. */
@@ -398,6 +431,18 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const command = arguments_[0];
+  if (command === "init") {
+    return runInit(arguments_.slice(1), {
+      stdin: dependencies.stdin ?? process.stdin,
+      stdout,
+      stderr,
+      defaultConfigPath: configPathOf(dependencies),
+      findExecutable: dependencies.findExecutable ?? findExecutable,
+      now: dependencies.now ?? (() => new Date()),
+      ...(dependencies.initPrompt === undefined ? {} : { prompt: dependencies.initPrompt }),
+    });
+  }
+  if (command === "doctor") return runDoctor(arguments_.slice(1), dependencies, stdout, stderr);
   if (!COMMANDS.includes(command as (typeof COMMANDS)[number])) return usage(stderr);
   const reason = command === "stop" ? parseReason(arguments_.slice(1)) : undefined;
   if (command === "stop" && reason === undefined) return usage(stderr);
@@ -411,7 +456,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   if (command === "run-worker" && workerRunId === undefined) return usage(stderr);
   const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
   try {
-    const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
+    const path = configPathOf(dependencies);
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
@@ -471,14 +516,17 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       if (outcome.markerWriteError !== undefined || outcome.failures.length > 0 || outcome.pending.length > 0) return 1;
     } else if (command === "resume") {
       const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime, runtimeArgv0: config.containerRuntimeArgv0 }));
-      const { resumed, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
+      const { resumedStop, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
         const scan = await readStatuses(system.stateDirectory);
         return {
-          resumed: await resumeController({ dataDirectory: config.dataDirectory, records: scan.records, countLabeledResources: countLabeled }),
+          resumedStop: await resumeController({ dataDirectory: config.dataDirectory, records: scan.records, countLabeledResources: countLabeled }),
           unreadable: scan.unreadable,
         };
       });
-      stdout.write(`${JSON.stringify({ resumed })}\n`);
+      if (resumedStop !== undefined) {
+        await system.notifier?.notify({ type: "emergency_resume", id: `emergency_resume:${resumedStop}`, occurred_at: (dependencies.now ?? (() => new Date()))().toISOString() });
+      }
+      stdout.write(`${JSON.stringify({ resumed: resumedStop !== undefined })}\n`);
       for (const failure of unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "prune") {
       const result = await withTickLockWithin(config.dataDirectory, "prune", waitOptions, () => pruneTerminalRuns({
@@ -532,6 +580,98 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
     stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+}
+
+function configPathOf(dependencies: Pick<CliDependencies, "configPath">): string {
+  return dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
+}
+
+/**
+ * Checks every prerequisite and production dispatch gate and prints OK / NG / SKIP / WARN with a fix.
+ * The gates are the walk tick runs (`evaluateDispatchGates` over `dispatchGateInput`), against the
+ * production composition. Besides creating a missing data directory owner-only, as every command does, doctor
+ * only reads: run records are scanned without quarantine and no lock is taken.
+ */
+async function runDoctor(arguments_: string[], dependencies: CliDependencies, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream): Promise<number> {
+  if (arguments_.length > 1 || (arguments_.length === 1 && arguments_[0] !== "--offline")) {
+    stderr.write("Usage: aidd-autopilot doctor [--offline]\n");
+    return 2;
+  }
+  const secrets: string[] = [];
+  const items = await diagnose({
+    offline: arguments_[0] === "--offline",
+    platform: process.platform,
+    homeDirectory: homedir(),
+    xdgConfigHome: process.env.XDG_CONFIG_HOME,
+    nodeVersion: process.version,
+    probe: probeTool,
+    readText: readTextIfPresent,
+    mintToken: mintAndRevokeControllerToken,
+    ...dependencies.doctor,
+    loadConfig: async () => {
+      const config = await (dependencies.load ?? loadConfig)(configPathOf(dependencies));
+      secrets.push(config.runnerModelToken);
+      return config;
+    },
+    ensureDataDirectory: ensureControllerDataDirectory,
+    dispatchGates: (config, offline) => {
+      const system = (dependencies.compose ?? composeController)(config, false);
+      const records = async () => (await readStatuses(system.stateDirectory, { quarantine: false })).records;
+      const checks = { verifyImages: dependencies.verifyImages ?? defaultVerifyImages, hostResources: dependencies.hostResources ?? defaultHostResources };
+      return evaluateDispatchGates(dispatchGateInput(system, config, checks, records), { offline });
+    },
+  });
+  stdout.write(renderDoctor(items, secrets));
+  return doctorExitCode(items);
+}
+
+/** Mints one controller token for the owner to prove the App, key, and installation work, then revokes it. */
+async function mintAndRevokeControllerToken(config: ControllerConfig, owner: string): Promise<string> {
+  const app = new GitHubApp({
+    appId: config.githubApp.appId,
+    privateKey: () => readGitHubAppPrivateKey(config.githubApp.privateKeyPath),
+    installations: config.githubApp.installations,
+    repositories: config.repositories,
+  });
+  const token = await app.controllerToken(owner);
+  try {
+    await app.revokeInstallationToken(token);
+    return "an installation token was minted and revoked";
+  } catch (error: unknown) {
+    return `an installation token was minted; revoking it failed (it expires within an hour): ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+async function readTextIfPresent(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error: unknown) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function probeTool(command: string, arguments_: readonly string[]): Promise<string> {
+  return new Promise((resolveOutput, reject) => {
+    execFile(command, [...arguments_], { timeout: 15_000 }, (error, stdout) => {
+      if (error === null) resolveOutput(stdout);
+      else reject(error);
+    });
+  });
+}
+
+async function findExecutable(command: string): Promise<string | undefined> {
+  for (const directory of (process.env.PATH ?? "").split(":")) {
+    if (!directory.startsWith("/")) continue;
+    const candidate = join(directory, command);
+    try {
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Not in this directory.
+    }
+  }
+  return undefined;
 }
 
 export interface EmergencyStopRun {
@@ -614,35 +754,51 @@ async function runEmergencyStop(input: {
     }
     ownedByWorkers = owned;
   };
-  await assertMarker();
-  // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
-  const initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
-  const deadline = Date.now() + wait.timeoutMs;
-  for (;;) {
-    const underLock = await withTickLock(dataDirectory, async () => {
-      await assertMarker();
-      markerReadUnderLock = markerWriteError === undefined;
-      const scan = await readStatuses(system.stateDirectory);
-      unreadable = scan.unreadable;
-      await stopPass(scan.records);
-    });
-    if (!underLock) {
-      await input.hooks?.onWaitIteration?.();
-      await assertMarker();
-      const scan = await readStatuses(system.stateDirectory, { quarantine: false });
-      unreadable = scan.unreadable;
-      await stopPass(scan.records);
+  // The blocks this stop delivers are notified only after every pass, so a slow webhook never delays cutting
+  // off in-flight work.
+  system.notifier?.hold();
+  let initiallyUnfinished: string[];
+  try {
+    await assertMarker();
+    // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
+    initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
+    const deadline = Date.now() + wait.timeoutMs;
+    for (;;) {
+      const underLock = await withTickLock(dataDirectory, async () => {
+        await assertMarker();
+        markerReadUnderLock = markerWriteError === undefined;
+        const scan = await readStatuses(system.stateDirectory);
+        unreadable = scan.unreadable;
+        await stopPass(scan.records);
+      });
+      if (!underLock) {
+        await input.hooks?.onWaitIteration?.();
+        await assertMarker();
+        const scan = await readStatuses(system.stateDirectory, { quarantine: false });
+        unreadable = scan.unreadable;
+        await stopPass(scan.records);
+      }
+      // Waiting helps only while a worker still owns a run. A failed attempt of stop's own is reported now.
+      if (ownedByWorkers.length === 0 || Date.now() >= deadline) break;
+      await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));
     }
-    // Waiting helps only while a worker still owns a run. A failed attempt of stop's own is reported now.
-    if (ownedByWorkers.length === 0 || Date.now() >= deadline) break;
-    await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));
-  }
-  if (!markerReadUnderLock) {
-    // Once more under the lock before returning, so the marker reported is the one in force if the lock is free now.
-    await withTickLock(dataDirectory, async () => {
-      await assertMarker();
-      markerReadUnderLock = markerWriteError === undefined;
-    });
+    if (!markerReadUnderLock) {
+      // Once more under the lock before returning, so the marker reported is the one in force if the lock is free now.
+      await withTickLock(dataDirectory, async () => {
+        await assertMarker();
+        markerReadUnderLock = markerWriteError === undefined;
+      });
+    }
+  } finally {
+    // Also when a pass threw: the blocks already delivered and the stop itself are still notified. Every pass of
+    // this stop and a repeated stop keep the marker's id, so the event is sent once. A stop whose marker could not
+    // be written is notified too: dispatch may not be blocked, which is what most needs a human.
+    await system.notifier?.release([{
+      type: "emergency_stop",
+      id: `emergency_stop:${emergencyStopId(marker)}`,
+      occurred_at: input.now().toISOString(),
+      ...(markerWriteError === undefined ? {} : { marker_write_failed: true as const }),
+    }]);
   }
   const finalScan = await readStatuses(system.stateDirectory, { quarantine: false });
   const pending = finalScan.records.filter(isUnfinished).map((record) => record.run_id);
@@ -689,27 +845,11 @@ async function gatedTick(system: ControllerSystem, config: ControllerConfig, env
   const beforeGates = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
   runFailures.push(...(await adoptRuns(system.stateDirectory, beforeGates.records, environment.startWorker, "recovery")).map(describeRunFailure));
-  for (const gate of localDispatchGates({ config, ...environment })) await gate.check();
-  await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
-  const repositoryConfigs = await system.repositoryConfigs.load();
-  const beforeDispatch = await readStatuses(system.stateDirectory);
-  // A retried run publishes to its pinned base branch, so that branch is gated too, even if its repository's config is invalid now.
-  const targets = new Map<string, { repository: string; branch: string }>();
-  const addTarget = (repository: string, branch: string): void => { targets.set(JSON.stringify([repository, branch]), { repository, branch }); };
-  for (const repository of config.repositories) {
-    const resolution = repositoryConfigs.get(repository);
-    if (resolution === undefined) throw new Error(`Dispatch refused: no repository configuration was loaded for ${repository}`);
-    // An invalid config blocks that repository's Issues at dispatch; it has no base branch of its own to check.
-    if (resolution.ok) addTarget(repository, resolution.base_branch);
-  }
-  for (const record of beforeDispatch.records) {
-    // An unfinished follow-up pushes to a pull request whose base it pinned at dispatch; that base is gated like a retry's.
-    const unfinishedFollowUp = record.kind === "follow_up" && isUnfinished(record);
-    if ((record.state === "retry_wait" || unfinishedFollowUp) && record.request !== undefined) {
-      addTarget(record.request.task.repository, record.request.workspace.base_branch ?? LEGACY_PULL_REQUEST_BASE);
-    }
-  }
-  await Promise.all([...targets.values()].map(({ repository, branch }) => system.pullRequestPolicy.assertPullRequestRequired(repository, branch)));
+  let beforeDispatch: StatusScan = { records: [], unreadable: [] };
+  await assertDispatchGates(dispatchGateInput(system, config, environment, async () => {
+    beforeDispatch = await readStatuses(system.stateDirectory);
+    return beforeDispatch.records;
+  }));
   runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));
   // A queued run that lost its worker before launch already holds its slot; dispatch counts it as active.
   runFailures.push(...(await adoptRuns(system.stateDirectory, beforeDispatch.records, environment.startWorker, "launch")).map(describeRunFailure));
@@ -793,6 +933,24 @@ async function spawnWorker(system: ControllerSystem, configPath: string, runId: 
   }
 }
 
+/** The inputs of the production dispatch gates. `tick`, `dry-run`, and `doctor` all build them here. */
+function dispatchGateInput(
+  system: Pick<ControllerSystem, "repositoryConfigs" | "pullRequestPolicy">,
+  config: ControllerConfig,
+  checks: Pick<DispatchGateInput, "verifyImages" | "hostResources">,
+  readRecords: () => Promise<readonly RunRecord[]>,
+): DispatchGateInput {
+  return {
+    config,
+    verifyImages: checks.verifyImages,
+    hostResources: checks.hostResources,
+    verifyWorkspace: verifyWorkspaceRepository,
+    repositoryConfigs: system.repositoryConfigs,
+    pullRequestPolicy: system.pullRequestPolicy,
+    readRecords,
+  };
+}
+
 function describeRunFailure({ run_id, error }: RunFailure): string {
   return `run ${run_id}: ${error instanceof Error ? error.message : String(error)}`;
 }
@@ -818,7 +976,9 @@ async function persistShadowPrediction(system: ControllerSystem): Promise<Shadow
 }
 
 function terminalState(state: RunRecord["state"]): ShadowProjection["terminal_status"] | undefined {
-  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" ? state : undefined;
+  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" || state === "split_proposed"
+    ? state
+    : undefined;
 }
 
 export function projectRunResult(result: RunResult): ShadowProjection {
@@ -1089,6 +1249,7 @@ function parseReason(arguments_: string[]): string | undefined {
 }
 
 function usage(output: NodeJS.WritableStream): number {
+  output.write("Usage: aidd-autopilot <init [options]|doctor [--offline]>\n");
   output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]|report --since <date|Nd|Nh> [--until <date>] [--format markdown|json]|run-worker <run_id>>\n");
   return 2;
 }

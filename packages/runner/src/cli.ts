@@ -21,6 +21,8 @@ const WORKFLOW_PASSTHROUGH = [
   "AIDD_AUTOPILOT_SHADOW",
   // Set only for a repository with a declared setup: where the deps stage left the Go and pip caches.
   "GOPATH", "GOMODCACHE", "GOCACHE", "GOTMPDIR", "GOPROXY", "PIP_CACHE_DIR",
+  // The pinned base commit (an object id, not a credential). A split proposal's design-only check compares against it.
+  "AIDD_RUNNER_BASE_SHA",
 ] as const;
 const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
 const ENVELOPE_MAX_BYTES = 16 * 1024;

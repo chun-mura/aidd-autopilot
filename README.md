@@ -17,7 +17,7 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 - [前提](#前提)
 - [セットアップ](#セットアップ)
 - [使い方](#使い方)
-- [運用](#運用) (緊急停止・解除・image の検証・集計レポート・保持期間・認証情報の失効)
+- [運用](#運用) (緊急停止・解除・通知・image の検証・集計レポート・保持期間・認証情報の失効)
 - [設定項目 (config.json)](#設定項目-configjson)
 - [リポジトリ設定 (.aidd/autopilot.json)](#リポジトリ設定-aiddautopilotjson)
 - [実行の境界 (staged runner)](#実行の境界-staged-runner)
@@ -32,7 +32,8 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 ### 環境
 
 - macOS + Docker (または OrbStack)。Linux + Docker でも controller を動かせる (`scripts/install-systemd.sh`)。ただし Docker の境界試験 (`npm run test:docker`) は macOS でしか実行していない
-- `gh` `jq` `python3` (`brew install gh jq`。python3 は `scripts/install-launchd.sh` と `scripts/install-systemd.sh` が使う)
+- Node.js 22 以上、git
+- `jq` `python3`、任意で `gh` (`brew install jq gh`。jq は `scripts/build-image.sh` が config に digest を書くときに使う。python3 は `scripts/install-launchd.sh` と `scripts/install-systemd.sh` が使う)
 - Anthropic 認証: `claude setup-token` で発行した OAuth トークン、または API キー
 
 ### GitHub App
@@ -105,57 +106,79 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 
 ## セットアップ
 
-1. 設定ファイルを作る (各キーの意味は [設定項目](#設定項目-configjson)):
+[前提](#前提) の GitHub App と対象リポジトリの準備が済んでいること。手順は `init` で config を作り、`doctor` が NG を出さなくなるまで直し、最後に watcher を常駐させる。
+
+1. 依存を入れて controller をビルドする:
 
    ```bash
-   mkdir -p ~/.aidd-autopilot
-   cat > ~/.aidd-autopilot/config.json <<'EOF'
-   {
-     "repositories": ["<owner>/<repo>"],
-     "repository_workspaces": {"<owner>/<repo>": "/absolute/path/to/target"},
-     "repository_model_data_policies": {
-       "<owner>/<repo>": {
-         "classification": "<データ分類>",
-         "approved_by": "<承認者>",
-         "approved_on": "2026-11-28"
-       }
-     },
-     "github_app": {
-       "app_id": 123456,
-       "private_key_path": "/absolute/path/to/.aidd-autopilot/github-app.pem",
-       "installations": {"<owner>": 12345678}
-     },
-     "runner_model_token": "<Claude OAuth token or API key>",
-     "runner_model_auth_mode": "oauth",
-     "runner_image": "sha256:<64 hex Docker image ID>",
-     "proxy_image": "sha256:<64 hex Docker image ID>",
-     "container_runtime": "/absolute/canonical/path/to/docker",
-     "data_directory": "/absolute/path/to/.aidd-autopilot",
-     "egress": "allowlist",
-     "egress_allowlist": {"deps": [], "agent": [], "publish": []},
-     "container_cpus": 2,
-     "container_memory": "4g",
-     "container_pids_limit": 512,
-     "workspace_size": "2g",
-     "tmp_size": "512m",
-     "output_size": "256m",
-     "max_artifact_bytes": 67108864,
-     "max_artifact_files": 2000,
-     "ingest_timeout_seconds": 120,
-     "max_concurrent_runs": 1
-   }
-   EOF
-   chmod 600 ~/.aidd-autopilot/config.json
+   npm ci
+   npm --prefix apps/controller run build
    ```
 
-2. runner / proxy イメージをビルドし、controller 設定を更新する:
+2. `init` で config の雛形を作る。`~/.aidd-autopilot/config.json` (`--config` か `AIDD_AUTOPILOT_CONFIG` で変更可) を mode 0600 で書き、
+   無い親ディレクトリは 0700 で作る。既にある親ディレクトリが group / other に開いていれば拒否する。
+   端末から実行すると、引数で渡さなかった値を順に尋ねる。Claude の token は表示しない入力欄で受ける:
+
+   ```bash
+   bin/aidd-autopilot init
+   ```
+
+   引数で渡すこともできる。token は引数では受けない (shell の履歴とプロセス一覧に残るため)。
+   端末でないときは標準入力から読む:
+
+   ```bash
+   pbpaste | bin/aidd-autopilot init \
+     --repository <owner>/<repo>=/absolute/path/to/clone \
+     --app-id 123456 \
+     --private-key-path ~/.aidd-autopilot/github-app.pem \
+     --installation <owner>=12345678 \
+     --classification "<データ分類>" --approved-by "<承認者>" --approved-on 2026-11-30
+   ```
+
+   - `--repository` と `--installation` は繰り返せる。installation id は repository の owner ごとに要る
+   - 秘密鍵はパスだけを書き、中身は読まずコピーもしない
+   - 省略時の値: `--model-auth-mode oauth`、`--data-directory` は config と同じディレクトリ、`--container-runtime` は PATH 上の `docker`、`egress` は `allowlist`。資源の上限は [設定項目](#設定項目-configjson) の既定値になる
+   - 既に config があれば上書きしない。`--force` を付けると、今の config を `config.json.backup-<時刻>` (mode 0600) に残してから書き直す
+   - `--runner-image` と `--proxy-image` は、image をビルド済みのときだけ渡す。渡さなければ次の手順で書き込まれる
+
+3. runner / proxy の image をビルドし、digest を config に書き込む:
 
    ```bash
    AP_CONTROLLER_CONFIG="$HOME/.aidd-autopilot/config.json" scripts/build-image.sh
    ```
 
-3. controller をビルドする: `npm --prefix apps/controller run build`
-4. Watcher を常駐させる。macOS は `scripts/install-launchd.sh` (LaunchAgent が 60 秒ごとに tick を起動し、ログは `~/.aidd-autopilot/watcher.{out,err}.log`)。Linux は `scripts/install-systemd.sh` (systemd の user timer が 60 秒ごとに tick を起動し、ログは `journalctl --user -u aidd-autopilot-watcher.service`)。Linux でログアウト中も動かすには `sudo loginctl enable-linger <user>` が要る (スクリプトも注意を表示する)。tick が起動する run の worker は tick が終わっても動き続けるよう、plist は `AbandonProcessGroup`、service は `KillMode=process` を持つ。worker のログは `data_directory/production/logs/<run-id>.log`
+4. `doctor` で、前提ツールと本番 dispatch のゲートをすべて検査する:
+
+   ```bash
+   bin/aidd-autopilot doctor            # GitHub への照会も行う
+   bin/aidd-autopilot doctor --offline  # GitHub に繋がない項目だけ
+   ```
+
+   項目ごとに `OK` / `NG` / `SKIP` / `WARN` を出し、`NG` と `WARN` の下に `fix:` で直し方を出す。`NG` が1つでもあれば終了コードは 1。
+   ゲートの判定は `controller tick` と同じ関数で行う ([本番 dispatch の検査](#本番-dispatch-の検査))。`doctor` が `NG` を出さなければ、同じ設定で tick の dispatch ゲートも通る。
+
+   | 項目 | 検査する内容 |
+   |---|---|
+   | `node` `git` `docker` `jq` `python3` `gh` | 前提ツール。Node.js は 22 以上。`docker` はサーバーに繋がること。`gh` は任意 (無ければ SKIP) |
+   | `config` | controller と同じ読み込み処理で config を読めること (mode 0600・所有者・JSON・各キー) |
+   | `data_directory` | 所有者が自分の実ディレクトリで、経路に symlink も group / other が書ける祖先もないこと |
+   | `emergency_stop` | 緊急停止中でないこと |
+   | `egress` `image_digests` `output_size` | `egress: "allowlist"`、image が digest で固定されていること、`output_size` が bundle と artifact の上限の和以上であること |
+   | `model_data_policy:<repo>` | repository ごとのデータ分類の承認記録 |
+   | `github_app_key` | 秘密鍵が自分の所有する通常ファイルで、mode 0600 か 0400 の RSA の PEM であること |
+   | `container_runtime` `image_pins` | runtime が実行でき、固定した digest の image がローカルにあること (`controller verify-images` と同じ) |
+   | `host_capacity` | `max_concurrent_runs` が 2 以上なら、その数 × 1 run の資源上限が `docker info` の CPU 数・メモリに収まること。`max_concurrent_runs` の値は `config` の行に出す |
+   | `workspace:<repo>` | `repository_workspaces` の clone の origin が、その repository であること |
+   | `repository_config` | 各 repository の既定 branch の `.aidd/autopilot.json` を読めること。読めても内容が不正な repository は `WARN` (その repository の Issue だけ dispatch で止まる) |
+   | `pull_request_required:<repo>@<branch>` | 解決した base branch と、`retry_wait` の run が固定した base branch に、PR を必須とする rule があること |
+   | `github_app_token:<owner>` | installation token を実際に発行できること。確認後すぐに失効させる |
+   | `service` | launchd の LaunchAgent (macOS) か systemd の user timer と service (Linux) が入っていて、run の worker を tick の終了後も残す今の版 (plist の `AbandonProcessGroup`、service の `KillMode=process`) であること。無いか古い版なら `WARN` (install スクリプトを再実行する) |
+
+   `--offline` では `repository_config`・`pull_request_required`・`github_app_token` を SKIP する。
+   `doctor` は run の記録を読むだけで、tick の lock も取らない (data_directory が無ければ、他のコマンドと同じく 0700 で作る)。
+   出力に Claude の token と秘密鍵の中身は出さない。
+
+5. `doctor` に `NG` が無くなったら watcher を常駐させる。macOS は `scripts/install-launchd.sh` (LaunchAgent が 60 秒ごとに tick を起動し、ログは `~/.aidd-autopilot/watcher.{out,err}.log`)。Linux は `scripts/install-systemd.sh` (systemd の user timer が 60 秒ごとに tick を起動し、ログは `journalctl --user -u aidd-autopilot-watcher.service`)。Linux でログアウト中も動かすには `sudo loginctl enable-linger <user>` が要る (スクリプトも注意を表示する)。tick が起動する run の worker は tick が終わっても動き続けるよう、plist は `AbandonProcessGroup`、service は `KillMode=process` を持つ。worker のログは `data_directory/production/logs/<run-id>.log`。もう一度 `bin/aidd-autopilot doctor` を実行し、`service` が `OK` になることを確かめる
 
 ## 使い方
 
@@ -166,7 +189,27 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 | `aidd:run` | 付けると自動で着手される |
 | `aidd:size-S` / `-M` / `-L` | 規模の指定。1つだけ併用する (大小文字は正規化)。model の triage より優先され、S の場合は triage が設計を要すると判定しても設計フェーズを省略する (その場合は PR 本文に固定の1文を追記する)。ラベルがない場合は triage の `needs_design` で設計の要否を決める。競合する size ラベルは fail closed になる |
 | `aidd:needs-info` | エージェントが質問した。リポジトリメンバーがコメントで回答すると自動で再開する |
+| `aidd:split-proposed` | 1本の PR には大きいと判定し、実装に入らずに止めた (下記「大きな Issue の分割」)。付いている間は `aidd:run` を付けても実行しない |
 | `aidd:blocked` | 詰まった。報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、対処後に `aidd:run` を付け直す |
+
+### 大きな Issue の分割
+
+設計を実施した run で、最後の design-review が分割を要すると判定した (`split_needed`。目安は変更ファイル5超、
+または独立してマージ可能な単位が2つ以上)、または `aidd:size-L` が付いている場合は、実装に入らずに止める。
+triage の L だけでは止めない (設計を実施させ、分割の要否はその design-review が判定する)。
+
+- controller はレビュー済みの設計書1ファイルだけの PR (`設計書: #<番号>`) を作り、親 Issue に固定文のコメントを付けて
+  `aidd:split-proposed` にする。子 Issue は自動で作らない
+- 人は設計書 PR をレビューしてマージし、コメントにある `/aidd:issue-split <設計書のパス> <番号>` を手元で実行して子 Issue を作り、
+  子に `aidd:run` を付ける。設計書は信頼できない Issue 本文から作られ、このコマンドで LLM に読まれるので、
+  変更が設計書1ファイルだけで指示文が無いことを確かめてからマージする
+- 分割せずに進める場合: `aidd:size-L` が理由なら `aidd:split-proposed` と `aidd:size-L` を外してから `aidd:run` を付ける。
+  design-review の判定が理由なら設計書 PR を閉じ、人が実装する (付け直しても同じ設計なら再び分割と判定される)
+- 設計書のブランチが設計書の新規追加1件だけでない場合 (他のファイルを含む、既存の設計書を書き換えただけ) は
+  `aidd:blocked` (`design_doc_not_added`) になる。agent と別のコンテナの ingest stage も、検証済みの bundle で同じこと
+  (どの commit も設計書以外に触れないこと) を確かめ、外れた branch は push しない
+
+設計は `docs/superpowers/specs/2026-11-17-split-child-issues-design.md`。
 
 ### 実行時の挙動
 
@@ -190,9 +233,11 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 
 | コマンド | 用途 |
 |---|---|
+| `bin/aidd-autopilot init` | config の雛形を owner-only で作る ([セットアップ](#セットアップ)) |
+| `bin/aidd-autopilot doctor [--offline]` | 前提ツールと本番 dispatch のゲートを全部検査し、項目ごとに直し方を出す |
 | `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
 | `bin/aidd-autopilot controller run-worker <run-id>` | tick が内部で起動する。1つの run を run lock の下で進める。手で起動する必要はない |
-| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・release 設定・container runtime・image pin・host の資源) だけ確認し、workspace と GitHub 側は `dry-run` で確認する |
+| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed・split-proposed になった run を出す (split-proposed の理由欄は判定の理由と設計書 PR)。dispatch ゲートはローカルのもの (停止・egress・image digest・output_size・データ分類・App の鍵・container runtime・image pin・host の資源) だけ確認する。workspace と GitHub 側も含めた全項目は `doctor` で確認する |
 | `bin/aidd-autopilot controller status --json` | RunRecord の JSON 配列を出す (従来の出力と同じ) |
 | `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
 
@@ -253,6 +298,42 @@ bin/aidd-autopilot controller resume
 - lock を取って検査したあと、同じ marker (`id`) であることを確かめてから削除する。
   検査の途中で別の停止が書かれた場合は拒否する
 
+### 通知 (Webhook)
+
+config.json に `notifications` を書くと、controller (host) が次のイベントを Webhook に POST する。
+Slack の Incoming Webhook にそのまま送れる JSON (`text`) に、構造化した `event` を添える。
+
+| イベント | いつ | 冪等の id |
+|---|---|---|
+| `needs_info` | run が質問を Issue に書いた | `<run_id>:needs_info` |
+| `blocked` | run または Issue が blocked になった (GitHub に通知が届いた後。GitHub が恒久的に拒否した場合も送る)。`reason_code` と、コードごとに決まった短い理由を付ける | `<run_id>:blocked`、run の無い Issue は `issue:<冪等キー>` |
+| `pull_request_created` | PR を作った | `<run_id>:pull_request_created` |
+| `split_proposed` | 分割を提案した (`pull_request_url` は設計書 PR)。設計書 PR では `pull_request_created` は送らない | `<run_id>:split_proposed` |
+| `emergency_stop` | `controller stop` が停止の処理を終えた。marker を書けなかったときも `marker_write_failed: true` を付けて送る (dispatch が止まっていない恐れがある) | `emergency_stop:<marker の id>` |
+| `emergency_resume` | `controller resume` が marker を消した | `emergency_resume:<marker の id>` |
+| `budget_cap_reached` | 期間の予算上限に達した (#28 が送る) | #28 が決める |
+
+`reason_code`: `workflow_blocked`・`workflow_failed` (workflow が止まった・失敗した)、`retry_exhausted`、`task_limit_exhausted`、
+`launch_failed`、`invalid_result`、`verification_failed` (ハーネスの検証が通らなかった)、`reconcile_failed`、`emergency_stop`、`question_limit`、`size_conflict`、`repository_config_invalid`。
+
+- 送る内容: repository、Issue と PR の番号・URL、状態、`reason_code`、controller が書いた固定の理由、run id、時刻。
+  Issue の本文・コメント・コード・PR の本文・モデルの出力・Issue に書いた block の文言・`stop --reason` の理由は送らない
+- Webhook の URL は秘密として扱う。config.json には書かず、`notifications.webhook_url_file` が指す owner-only のファイル
+  (controller の利用者が所有し、mode 0600 か 0400 の通常ファイル。symlink 不可) に1行で置く。`https` だけを受け付ける
+  (`http` は loopback だけ)。読み込みは送信のときで、ログ・RunRecord・成果物・エラーに URL を出さない。redirect は追わない
+- 配送は best effort。1回の試行は5秒で打ち切り、失敗したら1回だけ再試行する。それでも失敗したら
+  `data_directory/notifications/failures.jsonl` に時刻・event id・種類・エラーコード (`timeout`・`network`・`http_<status>`・`url_file_invalid`・`internal`)
+  だけを追記する。通知の失敗で run の遷移は止まらず、変わらない
+- 送れた id は `data_directory/notifications/sent/` に記録する。crash の後に同じ遷移がやり直されても二重に通知しない。
+  送れなかった id は、同じ遷移がやり直されたときに再送される
+- 通知は遷移を保存する直前に送る。Webhook が応答しないと、その遷移が最大で約10秒遅れる (tick と worker)
+- `controller stop` の間は通知を溜め、全 pass (container の削除と run の終了) の後に `emergency_stop` と一緒に並列で送る。
+  Webhook が遅くても停止は待たない。送信を待つのは合計15秒までで、残りは各試行の timeout で終わる
+- `prune` は cutoff より古い `sent/` の記録と `failures.jsonl` の行を消す
+- `dry-run` (shadow) は通知しない
+- 外部送信: Webhook の宛先には上記のメタデータ (リポジトリ名・Issue 番号・PR の URL など) が渡る。
+  送るのは controller (host) で、コンテナの egress allowlist は関係しない。宛先を決めるときは、このメタデータの外部送信として扱う
+
 ### image の検証 (`controller verify-images`)
 
 ```bash
@@ -275,6 +356,17 @@ dispatch (`tick` / `dry-run`) も、container を起動する前に同じ検査�
 rollback: 設定の `runner_image` / `proxy_image` を以前に固定した digest に戻し、`verify-images` が通ることを
 確かめる。設定を戻すだけで、コードは戻さない。ただし `workspace.base_branch` が入る前に build した runner image は
 新しい request を拒否するため、runner の digest をこの変更より前へ戻すときは controller も戻す。
+
+`split_proposed` を知らない版の controller へ戻すときは、先にその記録を退避する (旧版は未知の state の記録を読めない)。
+終端状態なので、退避しても進行中の処理は失われない:
+
+```bash
+cd "<data_directory>/production/runs"
+mkdir -p ../runs-split-proposed
+grep -l '"state": *"split_proposed"' -- *.json | xargs -I{} mv {} ../runs-split-proposed/
+```
+
+`split_proposed` を出す前の runner image (この変更より前の digest) へ戻すときは、controller も同じ時点に戻す。
 
 ### 集計レポート (`controller report`)
 
@@ -311,6 +403,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 - 全 execution (retry を含む) の artifact と workspace の directory、run lock の file と worker のログを削除し、最後に RunRecord を削除する。
   途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
 - 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord
+- 通知の記録 (`notifications/sent/` と `failures.jsonl`) も cutoff より古いものを消す (出力の `notifications`)
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
 - 削除した run は `report` に出なくなる。先に `report` を取る (前節)
 
@@ -355,6 +448,8 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
+| notifications.webhook_url_file | (なし) | Webhook の URL を1行で置いたファイルの絶対パス。書くと通知が有効になる。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は送信のときに検査する。詳細は [通知 (Webhook)](#通知-webhook) |
+| notifications.events | 全イベント | 送るイベントの配列 (`needs_info`・`blocked`・`pull_request_created`・`split_proposed`・`emergency_stop`・`emergency_resume`・`budget_cap_reached`)。書くと、その種類だけを送る |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
 
@@ -375,6 +470,8 @@ config.json の値で動く。
 | setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
+| verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
+| verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
   runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
@@ -392,16 +489,39 @@ config.json の値で動く。
   書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
   pip の sdist の build は止まらない
 - `setup` を書かないリポジトリは、今と同じく lockfile があれば `npm ci --ignore-scripts` を実行する
-- 未知のキー、config.json の値を超える limits、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
+- 未知のキー、config.json の値を超える limits、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds`・`verify.timeout_seconds` の host 上限超え、
   64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
   default branch で直してから `aidd:run` を付け直す
-- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` は run request
+- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` と `verify` は run request
   (RunRecord の `request`) に残る。retry は読み直さない
 - 解決した `max_usd_by_size` は run request の `limits.max_usd_by_size` と RunRecord の `task_limits` に固定される。
   request の契約が増えたので、これを使う controller に更新するときも runner image を作り直す
 - この機能から run request に `workspace.base_branch` が加わった。runner も request を検証するため、
   **controller を更新するときは `scripts/build-image.sh` で runner image を作り直し、config.json の digest も更新する**
-  `setup` を足したあとも同じ。
+  `setup` と `verify` を足したあとも同じ。
+
+### ハーネス検証 (verify.commands)
+
+`verify.commands` を書いたリポジトリでは、実装のあとの検証をモデルに任せず、workflow 自身が実行する。
+
+- 実行場所は agent stage。workflow (uid 10001) が `sh -c <command>` を子プロセスとして、リポジトリの中で宣言順に動かす。
+  環境は agent stage が workflow に渡すもの (`setup` のキャッシュ変数を含む) と `CI=true` で、コマンドの環境変数に model token は入らない。
+  ただしコマンドは workflow と同じ uid で動くため、`/proc/<workflow の pid>/environ` (起動時の環境の写し) から token を読める。
+  これはモデルの Bash がもともとできることと同じである。stdin は空、network は agent stage と同じ (モデル API だけ)。
+  モデルはもともと同じ stage で任意のリポジトリのコードを動かせるため、新しい露出は増えない
+- 最初に 0 以外で終わったコマンド (時間切れを含む) で止める。そのコマンドの出力の末尾 8 KiB (ANSI エスケープと制御文字を除き、
+  ツール呼び出しの記法を無害化したもの) を、信頼しないデータとして修正フェーズ (implement のプロンプト) に渡し、全コマンドを最初から
+  実行し直す。実行は最大3回 (今の verify の上限と同じ)
+- 全コマンドが 0 で終わらない限り PR を作らない (`verification_failed` で `aidd:blocked`)。モデルの判定より優先する。
+  宣言したリポジトリでは、モデルによる verify フェーズは動かない
+- レビューのフェーズがコミットした場合は、そのコミットでもう一度だけ実行し、失敗すれば PR を作らない
+- 実行時間はモデルの費用に数えないが、タスクの `max_wall_clock_seconds` は消費する。残りが無いとき、または残り時間で短くした timeout でコマンドが打ち切られたときは、修正フェーズに入らず `verification_wall_clock_exhausted` で止める。
+  出力の末尾が 2 秒たっても閉じない (setsid した孫プロセスが握っている) 場合は、待たずに結果を返す
+- 結果は成果物 `harness_verification` に残る (試行ごとに、コマンド・終了コード・時間切れか・所要時間)。出力は成果物にも PR にも残さない
+- controller は PR 本文の末尾に固定書式の「## 検証」節を書く。宣言したコマンドと結果を、run request と `harness_verification` から組み立てる。
+  `harness_verification` が宣言と合わない、または最後の実行が全コマンド成功でなければ、run の結果が succeeded でも PR を作らずに止める
+- `verify` を書かないリポジトリは、今までどおりモデルが検証を判定する。PR 本文の「## 検証」節には、ハーネス検証が宣言されていないことを書く
+- コマンドは作業ツリーを書き換えないこと。未追跡の生成物が残ると、レビュー後の clean 検査で `workspace_not_ready` になる
 
 ## 実行の境界 (staged runner)
 
@@ -413,7 +533,7 @@ run の label が付いたものを全部削除し、残数が 0 であること
 |---|---|---|---|
 | seed | なし | なし | 準備済みの base bundle (read-only) を workspace に展開する |
 | deps | 依存レジストリだけ (proxy 経由) | なし | `.aidd/autopilot.json` の `setup.commands` があればそれを順に実行する。無ければ lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
-| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
+| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く。`verify.commands` があれば workflow がここで実行する |
 | ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
 | publish | GitHub だけ (proxy 経由) | その run の repository だけに効く Contents write の installation token (直前に発行し、stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
 
@@ -431,7 +551,16 @@ run の label が付いたものを全部削除し、残数が 0 であること
 成果物の検査:
 
 - ingest は network なしで動き、symlink・special file・上限超過・圧縮爆弾・不正な JSON・digest 不一致・
-  自動実行されるパス (`.github/workflows/**` など)・0 commit を拒否する。host は成果物を展開も実行もしない
+  自動実行されるパス・0 commit を拒否する。host は成果物を展開も実行もしない
+- 自動実行されるパスの既定は `packages/runner/src/ingest.ts` の `DEFAULT_AUTO_EXEC_PATHS`。CI・エディタ・git hook・
+  Claude Code が人の確認の前に読み込んで実行するもの (`.github/workflows/**`・`.github/actions/**`・`.gitmodules`・
+  `**/.envrc`・`.vscode/**`・`.devcontainer/**`・`.devcontainer.json`・`.husky/**`・`.githooks/**`・`.pre-commit-config.yaml`・`lefthook.yml`・
+  `.lefthook.yml`・`**/.claude/**`・`**/.mcp.json`) と `.aidd/autopilot.json` を含む。パターンは repository root からの
+  path に当てる。`**/` で始まるものはどの深さでも当たる (`packages/x/.claude/settings.json` も拒否する)。サブディレクトリで
+  起動した Claude Code や、そこへ入った direnv がその場所の設定を読み込むため。どの commit で触れても、後の commit で
+  戻しても拒否する。そのため、これらの変更が要る Issue (`.claude/` の hook・command・skill の追加など) は autopilot では
+  処理できない。run は `ingest_rejected: auto-exec-path:<path>` で blocked になるので、人が変更する。読まれるだけの
+  `CLAUDE.md`・`AGENTS.md` は、どの深さでも対象外
 - 成果物 (`data_directory/production/artifacts/<run-id>/`) は、host が O_NOFOLLOW で読み、digest を照合してから使う
 
 ## Egress 制限
@@ -486,6 +615,7 @@ production の `controller tick` は、新規 dispatch と `retry_wait` 再試�
 
 起動済みの run の引き継ぎ (worker が死んだ run の reconciliation) と terminal runner cleanup は、この gate より前に引き続き実行する。
 worker の無い `queued` の run は、gate を全部通った後にだけ launch する。
+`bin/aidd-autopilot doctor` は同じ gate を同じ関数で、最初の拒否で止まらずに全部検査する。
 
 ## プラグインの pin を上げる
 

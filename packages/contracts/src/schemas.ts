@@ -52,6 +52,9 @@ const followUpSection = {
     },
   },
 } as const;
+/** One harness verification command, bounded like a setup command: it is run as `sh -c <command>`. */
+const verifyCommand = setupCommand;
+const MAX_VERIFY_COMMANDS = 20;
 
 export const runRequestSchema = {
   $id: "https://aidd.dev/autopilot/run-request-1.json",
@@ -122,6 +125,19 @@ export const runRequestSchema = {
         timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
+    /**
+     * Resolved harness verification: commands the workflow runs itself, in order, after implementation.
+     * Absent when the repository declares none, which keeps the model-judged verify phase.
+     */
+    verify: {
+      type: "object", additionalProperties: false,
+      required: ["commands", "timeout_seconds"],
+      properties: {
+        commands: { type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS, items: verifyCommand },
+        /** Per-command timeout. The remaining wall-clock limit can make it shorter. */
+        timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
   },
 } as const;
 
@@ -132,7 +148,7 @@ export const runResultSchema = {
   properties: {
     schema_version: { const: 1 }, run_id: nonEmptyString,
     /** `no_changes` is valid only for a follow_up run: every finding was answered without a commit. The controller enforces it. */
-    status: { enum: ["succeeded", "no_changes", "needs_info", "blocked", "failed"] },
+    status: { enum: ["succeeded", "no_changes", "needs_info", "blocked", "failed", "split_proposed"] },
     finished_at: { type: "string", format: "date-time" },
     artifacts: { type: "object", additionalProperties: { type: "string" } },
     manifest: {
@@ -150,7 +166,7 @@ export const runResultSchema = {
 
 /** Field names the workflow may report for a rejected artifact; every name comes from the artifact schema, never from model output. */
 export const artifactDiagnosticFields = [
-  "$", "ambiguous", "questions", "size", "needs_design", "design_reason", "summary", "doc_path", "critical", "findings", "findings[]",
+  "$", "ambiguous", "questions", "size", "needs_design", "design_reason", "summary", "doc_path", "critical", "findings", "split_needed", "findings[]",
   "findings[].finding_id", "findings[].status", "findings[].evidence", "findings[].rationale",
   "fixed", "status", "details", "checks", "pr", "pr.title", "pr.body",
   "dispositions", "dispositions[]", "dispositions[].finding_id", "dispositions[].status", "dispositions[].evidence",
@@ -241,6 +257,14 @@ export const repositoryConfigSchema = {
         timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
+    verify: {
+      type: "object", additionalProperties: false,
+      required: ["commands"],
+      properties: {
+        commands: { type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS, items: verifyCommand },
+        timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
     /** Follow-up runs on this repository's autopilot pull requests. Values may only narrow the host's. */
     follow_up: {
       type: "object", additionalProperties: false,
@@ -255,7 +279,45 @@ export const repositoryConfigSchema = {
   },
 } as const;
 
+/**
+ * The `harness_verification` result artifact: what the workflow observed when it ran the declared verify
+ * commands itself. One run per attempt, commands in declared order up to the first failure. Command output
+ * is never carried here; it goes only to the model's fix phase.
+ */
+export const harnessVerificationSchema = {
+  $id: "https://aidd.dev/autopilot/harness-verification-1.json",
+  type: "object", additionalProperties: false,
+  required: ["runs"],
+  properties: {
+    runs: {
+      type: "array", minItems: 1, maxItems: 10,
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["attempt", "commands"],
+        properties: {
+          attempt: { type: "integer", minimum: 1 },
+          commands: {
+            type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS,
+            items: {
+              type: "object", additionalProperties: false,
+              required: ["command", "exit_code", "timed_out", "duration_ms"],
+              properties: {
+                command: verifyCommand,
+                /** null when the command ended on a signal, including the timeout kill. */
+                exit_code: { type: ["integer", "null"] },
+                timed_out: { type: "boolean" },
+                duration_ms: { type: "integer", minimum: 0 },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+} as const;
+
 export type RunRequest = FromSchema<typeof runRequestSchema>;
+export type HarnessVerification = FromSchema<typeof harnessVerificationSchema>;
 export type RunResult = FromSchema<typeof runResultSchema>;
 export type RunEvent = FromSchema<typeof runEventSchema>;
 export type RepositoryConfig = FromSchema<typeof repositoryConfigSchema>;

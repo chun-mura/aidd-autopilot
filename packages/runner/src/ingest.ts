@@ -32,7 +32,10 @@ export interface IngestLimits {
   maxJsonDepth: number;
   maxJsonBytes: number;
   wallClockMs: number;
-  /** Glob-like patterns: `dir/**` (prefix) or an exact path. Matched case-insensitively. */
+  /**
+   * Glob-like patterns: `dir/**` (prefix) or an exact path, anchored at the repository root. A pattern whose first path
+   * component is `**` also matches the rest of the pattern below any directory. Matched case-insensitively.
+   */
   autoExecPaths: readonly string[];
 }
 
@@ -40,13 +43,33 @@ export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
   ".github/workflows/**",
   ".github/actions/**",
   ".gitmodules",
-  ".envrc",
+  // direnv loads the .envrc of whichever directory a shell enters, so a nested one runs too.
+  "**/.envrc",
   ".vscode/**",
   ".devcontainer/**",
+  // The single-file form of the dev container definition; its lifecycle commands run when the container is built.
+  ".devcontainer.json",
   ".husky/**",
+  // Local git hook managers: a hook installed on a developer's machine runs whatever these define on the next commit.
+  ".githooks/**",
+  ".pre-commit-config.yaml",
+  "lefthook.yml",
+  ".lefthook.yml",
+  // Claude Code project configuration: hooks, commands, agents, skills and MCP servers are loaded and run by the
+  // next session in the repository, on a developer's machine or in the next run's agent stage. A session started
+  // in a subdirectory (a monorepo package) loads that directory's, so they are refused at any depth. Instruction
+  // documents such as CLAUDE.md are only read and stay allowed.
+  "**/.claude/**",
+  "**/.mcp.json",
   // The repository's own settings: only its owners change them, never an agent-authored pull request.
   ".aidd/autopilot.json",
 ];
+
+/**
+ * A split proposal's branch becomes a pull request that a human reads as a design document, so it may add
+ * that one document under docs/design/ and nothing else. Same pattern as the workflow's own check.
+ */
+const SPLIT_DESIGN_DOCUMENT = /^docs\/design\/[a-z0-9][a-z0-9._-]{0,99}\.md$/;
 
 export const DEFAULT_INGEST_LIMITS: IngestLimits = {
   maxTotalBytes: 64 * 1024 * 1024,
@@ -216,7 +239,7 @@ async function verify(
     if (!contents.has(required)) reasons.push(`missing-file:${required}`);
     else if (artifacts[required] === undefined) reasons.push(`missing-manifest-entry:${required}`);
   }
-  if (runResult.status === "succeeded" && (!contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] === undefined)) {
+  if ((runResult.status === "succeeded" || runResult.status === "split_proposed") && (!contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] === undefined)) {
     reasons.push("bundle-missing");
   }
   // no_changes means the run added no commit, so it has nothing to publish.
@@ -235,7 +258,8 @@ async function verify(
   if (bundleBytes === undefined) {
     return { status: runResult.status, tip: null, commits: 0, counts, contents };
   }
-  const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons);
+  const splitDocument = runResult.status === "split_proposed" ? runResult.artifacts.doc_path ?? "" : undefined;
+  const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons, splitDocument);
   if (reasons.length > 0) throw new Rejection(reasons[0]!);
   return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents };
 }
@@ -378,6 +402,8 @@ async function verifyBundle(
   budget: Budget,
   scratch: string,
   reasons: string[],
+  /** Set for a split_proposed result: the only path the branch may touch, and it must add it. */
+  splitDocument?: string,
 ): Promise<BundleVerification> {
   // Re-write the bytes we digested into the scratch area, so the verified copy is the copied copy.
   const bundlePath = join(scratch, BUNDLE_FILE);
@@ -427,6 +453,7 @@ async function verifyBundle(
 
   // Every commit is checked, not only the final diff. A path added by one commit and removed by a later
   // one is absent from base..tip, yet the earlier commit still carries it into any checkout or merge.
+  const touched = new Set<string>();
   const commitIds = (await git(["rev-list", "--reverse", `${options.base}..${tip}`])).stdout
     .split("\n")
     .filter((line) => line.length > 0);
@@ -440,12 +467,22 @@ async function verifyBundle(
       const newMode = meta.split(" ")[1];
       index += 1;
       const path = raw[index] ?? "";
+      touched.add(path);
       const problem = gitPathProblem(path);
       if (problem !== undefined) reasons.push(problem);
       if (matchesAnyPattern(path, limits.autoExecPaths)) reasons.push(`auto-exec-path:${path}`);
       // A symbolic link in the branch is refused: a host checkout of it can point at any file on the
       // host, such as /etc/passwd or the output volume.
       if (newMode === "120000") reasons.push(`symlink:${path}`);
+    }
+  }
+  if (splitDocument !== undefined) {
+    // Every commit, not only the net diff: a commit that adds code and a later one that removes it would
+    // still carry the code into the history of the merged pull request.
+    const finalChange = (await git(["diff", "--name-status", "--no-renames", "-z", options.base, tip])).stdout;
+    if (!SPLIT_DESIGN_DOCUMENT.test(splitDocument) || touched.size !== 1 || !touched.has(splitDocument)
+      || finalChange !== `A\0${splitDocument}\0`) {
+      reasons.push("split-not-design-only");
     }
   }
   return { tip, commits };
@@ -485,9 +522,17 @@ export function matchesAnyPattern(path: string, patterns: readonly string[]): bo
   const lowered = path.toLowerCase();
   return patterns.some((pattern) => {
     const normalized = pattern.toLowerCase();
-    if (normalized.endsWith("/**")) return lowered.startsWith(normalized.slice(0, -2));
-    return lowered === normalized;
+    if (!normalized.startsWith("**/")) return matchesRootPattern(lowered, normalized);
+    // Try the rest of the pattern against the path and against every suffix that starts after a "/".
+    const rest = normalized.slice(3);
+    const segments = lowered.split("/");
+    return segments.some((_, index) => matchesRootPattern(segments.slice(index).join("/"), rest));
   });
+}
+
+function matchesRootPattern(path: string, pattern: string): boolean {
+  if (pattern.endsWith("/**")) return path.startsWith(pattern.slice(0, -2));
+  return path === pattern;
 }
 
 /** Rejects nesting deeper than `maxDepth` by scanning brackets outside strings, before any parse. */

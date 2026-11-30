@@ -2,7 +2,15 @@ import { createPrivateKey, type KeyObject } from "node:crypto";
 import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
-import { DEFAULT_RUN_ARTIFACT_LIMITS, defaultFollowUpPolicy, type FollowUpPolicy, type ModelDataPolicy, type RunArtifactLimits } from "@aidd-autopilot/core";
+import {
+  DEFAULT_RUN_ARTIFACT_LIMITS,
+  NOTIFICATION_EVENT_TYPES,
+  defaultFollowUpPolicy,
+  type FollowUpPolicy,
+  type ModelDataPolicy,
+  type NotificationEventType,
+  type RunArtifactLimits,
+} from "@aidd-autopilot/core";
 import { parseDockerSize, runResourceDemand, type HostResources } from "@aidd-autopilot/platform-docker";
 
 export interface EgressAllowlist {
@@ -21,6 +29,17 @@ export interface GitHubAppConfig {
   privateKeyPath: string;
   /** Installation id per repository owner. */
   installations: Record<string, number>;
+}
+
+export interface NotificationsConfig {
+  /**
+   * Absolute path of the owner-only file that holds the webhook URL. The URL is a secret and never sits in this
+   * config. Only the path is checked at load: the file is read when an event is sent, so a bad file never stops
+   * the controller.
+   */
+  webhookUrlFile: string;
+  /** Event types to send. Undefined sends every type. */
+  events?: NotificationEventType[];
 }
 
 export interface ControllerConfig {
@@ -51,6 +70,8 @@ export interface ControllerConfig {
   ingestTimeoutSeconds: number;
   /** Runs that may hold a slot at once across every repository. A repository config may only narrow it. */
   maxConcurrentRuns: number;
+  /** Absent when no notification is configured. */
+  notifications?: NotificationsConfig;
   limits: {
     max_usd: number;
     max_wall_clock_seconds: number;
@@ -96,6 +117,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "max_attempts",
   "max_concurrent_runs",
   "follow_up",
+  "notifications",
 ]);
 
 export async function loadConfig(path: string): Promise<ControllerConfig> {
@@ -146,6 +168,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   }
   const egressAllowlist = egressAllowlistStages(value.egress_allowlist);
   const maxUsdPerTask = optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task");
+  const notifications = notificationsConfig(value.notifications);
 
   return {
     repositories,
@@ -173,6 +196,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
     maxConcurrentRuns: optionalPositiveInteger(value.max_concurrent_runs, 1, "max_concurrent_runs"),
     followUp: followUpPolicy(value.follow_up, maxUsdPerTask),
+    ...(notifications === undefined ? {} : { notifications }),
     limits: {
       max_usd: maxUsdPerTask,
       max_wall_clock_seconds: optionalPositiveInteger(value.max_wall_clock_seconds, 7200, "max_wall_clock_seconds"),
@@ -181,23 +205,31 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   };
 }
 
-export function assertProductionReleaseConfig(config: ControllerConfig): void {
+export function assertAllowlistEgress(config: Pick<ControllerConfig, "egress">): void {
   if (config.egress !== "allowlist") throw new Error("Production dispatch requires egress allowlist mode");
+}
+
+export function assertImageDigests(config: Pick<ControllerConfig, "runnerImage" | "proxyImage">): void {
   if (!DIGEST_PINNED_IMAGE.test(config.runnerImage) || !DIGEST_PINNED_IMAGE.test(config.proxyImage)) {
     throw new Error("Production dispatch requires immutable runner and proxy image digests");
   }
-  if (!isAbsolute(config.containerRuntime)) throw new Error("Production dispatch requires an absolute container runtime");
-  // The output volume holds the bundle and the other artifacts at their caps. Checked here, not in the
-  // runner's constructor, so an undersized explicit output_size still lets status and reconcile run.
+}
+
+/**
+ * The output volume holds the bundle and the other artifacts at their caps. Checked at dispatch, not in the
+ * runner's constructor, so an undersized explicit output_size still lets status and reconcile run.
+ */
+export function assertOutputSize(config: Pick<ControllerConfig, "outputSize" | "maxBundleBytes" | "maxArtifactBytes">): void {
   const output = parseDockerSize(config.outputSize);
   const requiredOutputBytes = config.maxBundleBytes + config.maxArtifactBytes;
   if (output === undefined || output.bytes < requiredOutputBytes) {
     throw new Error(`Production dispatch refused: output_size (${config.outputSize}) must hold max_bundle_bytes plus max_artifact_bytes (${requiredOutputBytes} bytes); raise output_size or lower max_bundle_bytes or max_artifact_bytes`);
   }
-  for (const repository of config.repositories) {
-    if (config.repositoryModelDataPolicies[repository] === undefined) {
-      throw new Error(`Production dispatch refused: no model_data_policy for ${repository}`);
-    }
+}
+
+export function assertModelDataPolicy(config: Pick<ControllerConfig, "repositoryModelDataPolicies">, repository: string): void {
+  if (config.repositoryModelDataPolicies[repository] === undefined) {
+    throw new Error(`Production dispatch refused: no model_data_policy for ${repository}`);
   }
 }
 
@@ -221,8 +253,19 @@ function round(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-/** Checks at dispatch time, not only at config load, that the runtime binary still exists and is executable. */
+
+/** Dispatch fails closed on a bad key; recovery and cleanup run before this check and do not need it. */
+export async function assertGitHubAppKeyUsable(path: string): Promise<void> {
+  try {
+    await readGitHubAppPrivateKey(path);
+  } catch (error: unknown) {
+    throw new Error(`Production dispatch refused: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+/** Checks at dispatch time, not only at config load, that the runtime binary is absolute, still exists, and is executable. */
 export async function assertContainerRuntimeAvailable(path: string): Promise<void> {
+  if (!isAbsolute(path)) throw new Error("Production dispatch requires an absolute container runtime");
   try {
     await access(path, constants.X_OK);
   } catch (error: unknown) {
@@ -411,6 +454,22 @@ function egressAllowlistStages(value: unknown): EgressAllowlist {
     stages[stage] = [...new Set(domains as string[])];
   }
   return stages;
+}
+
+function notificationsConfig(value: unknown): NotificationsConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error("notifications must be an object with webhook_url_file and optional events");
+  for (const key of Object.keys(value)) {
+    if (!["webhook_url_file", "events"].includes(key)) throw new Error(`notifications has unknown key: ${key}`);
+  }
+  const webhookUrlFile = absolutePath(value.webhook_url_file, "notifications.webhook_url_file");
+  if (value.events === undefined) return { webhookUrlFile };
+  const events = value.events;
+  if (!Array.isArray(events) || events.length === 0
+    || !events.every((event) => (NOTIFICATION_EVENT_TYPES as readonly unknown[]).includes(event))) {
+    throw new Error(`notifications.events must be a non-empty array of: ${NOTIFICATION_EVENT_TYPES.join(", ")}`);
+  }
+  return { webhookUrlFile, events: [...new Set(events as NotificationEventType[])] };
 }
 
 function absolutePath(value: unknown, name: string): string {

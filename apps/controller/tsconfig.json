@@ -9,7 +9,8 @@
       "@aidd-autopilot/contracts": ["packages/contracts/src/index.ts"],
       "@aidd-autopilot/core": ["packages/core/src/index.ts"],
       "@aidd-autopilot/platform-docker": ["packages/platform-docker/src/index.ts"],
-      "@aidd-autopilot/platform-docker/egress-proxy": ["packages/platform-docker/src/egress-proxy.ts"]
+      "@aidd-autopilot/platform-docker/egress-proxy": ["packages/platform-docker/src/egress-proxy.ts"],
+      "@aidd-autopilot/workflow-aidd": ["packages/workflow-aidd/src/index.ts"]
     }
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]

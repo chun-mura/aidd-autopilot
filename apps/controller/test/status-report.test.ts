@@ -61,8 +61,30 @@ describe("renderStatusReport counts", () => {
       record({ run_id: "g", state: "blocked", ...withTask("owner/repo", 7) }),
       record({ run_id: "h", state: "failed", ...withTask("owner/repo", 8) }),
       record({ run_id: "i", state: "succeeded", ...withTask("owner/repo", 9) }),
+      record({ run_id: "j", state: "split_proposed", ...withTask("owner/repo", 10) }),
     ]);
-    expect(text).toContain("実行中 3 / 待ち 2 / needs-info 1 / blocked 1 / failed 1 / done 1 (合計 9)");
+    expect(text).toContain("実行中 3 / 待ち 2 / needs-info 1 / split-proposed 1 / blocked 1 / failed 1 / done 1 (合計 10)");
+  });
+});
+
+describe("renderStatusReport split proposals", () => {
+  it("lists a recent split proposal as waiting for a human, with its trigger and pull request", () => {
+    const text = render([record({
+      run_id: "run-split",
+      state: "split_proposed",
+      pull_request_url: "https://github.com/o/r/pull/9",
+      result: {
+        schema_version: 1,
+        run_id: "run-split",
+        status: "split_proposed",
+        finished_at: "2026-11-30T11:00:00.000Z",
+        artifacts: { split_trigger: "size_label" },
+      },
+      ...withTask("owner/repo", 3),
+    })]);
+
+    expect(text).toContain("split_proposed");
+    expect(text).toContain("分割 (size_label) https://github.com/o/r/pull/9");
   });
 });
 
@@ -104,7 +126,7 @@ describe("renderStatusReport rows", () => {
         run_id: "run-blocked",
         state: "blocked",
         state_changed_at: "2026-11-30T11:00:00.000Z",
-        pending_notice: { kind: "blocked", message: "Emergency stop: token leak" },
+        pending_notice: { kind: "blocked", code: "emergency_stop", message: "Emergency stop: token leak" },
         ...withTask("owner/repo", 3),
       }),
     ]);
@@ -140,7 +162,7 @@ describe("renderStatusReport rows", () => {
 
   it("truncates a long reason by display width and keeps the row on one line", () => {
     const longReason = "理由".repeat(60);
-    const text = render([record({ run_id: "run-long", state: "blocked", pending_notice: { kind: "blocked", message: longReason }, ...withTask("owner/repo", 6) })]);
+    const text = render([record({ run_id: "run-long", state: "blocked", pending_notice: { kind: "blocked", code: "reconcile_failed", message: longReason }, ...withTask("owner/repo", 6) })]);
     const row = text.split("\n").find((line) => line.includes("run-long"));
     expect(row).toContain("…");
     expect(row).not.toContain(longReason);

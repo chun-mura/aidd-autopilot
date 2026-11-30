@@ -17,6 +17,7 @@ import {
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
+  type RepositoryConfigResolution,
   type RunArtifacts,
   type RunRecord,
   type RunStore,
@@ -55,6 +56,7 @@ class RecordingIssues implements IssueSource {
     return this.pullRequestUrl;
   }
   async markDone(task: TaskRef): Promise<void> { this.calls.push(`done:${task.issue_number}`); }
+  async markSplitProposed(task: TaskRef): Promise<void> { this.calls.push(`split:${task.issue_number}`); }
 }
 
 class Artifacts implements RunArtifacts {
@@ -73,6 +75,7 @@ function system(options: {
   runner?: FakeRunnerLauncher;
   stop?: { message?: string; after?: number };
   ledgers?: MemoryLedgerStore;
+  repositoryConfig?: (repository: string) => RepositoryConfigResolution;
 } = {}) {
   const store = new MemoryRunStore();
   const issues = new RecordingIssues();
@@ -92,10 +95,15 @@ function system(options: {
     workflow: { id: "aidd", version: "1" },
     runnerImageDigest: "sha256:runner",
     adapterVersions: { issue: "fake", runner: "fake" },
+    splitMessages: {
+      pullRequest: ({ issue_number }) => ({ title: `split #${issue_number}`, body: "split" }),
+      comment: ({ issue_number }) => `split #${issue_number}`,
+    },
     limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 },
     workspace: (_task, runId) => ({ branch: `aidd/${runId}`, artifact_dir: `/artifacts/${runId}` }),
     modelDataPolicy: () => ({ classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" }),
     followUps: { ledger: ledgers, pullRequests, policy: defaultFollowUpPolicy(5) },
+    ...(options.repositoryConfig === undefined ? {} : { repositoryConfig: options.repositoryConfig }),
     emergencyStop: async () => {
       stopChecks += 1;
       return options.stop !== undefined && stopChecks > (options.stop.after ?? 0) ? options.stop.message ?? "drill" : undefined;
@@ -300,6 +308,23 @@ describe("follow-up worker", () => {
     expect(f.pullRequests.comments).toEqual([{
       number: 12, key: `follow-up-reply:${f.runId}:reviews`, body: expect.stringContaining(`**fixed**: \`${"c".repeat(12)}\``),
     }]);
+  });
+
+  it("pins the repository's verify commands and blocks a success whose harness verification is missing", async () => {
+    const verify = { commands: ["npm test"], timeout_seconds: 300 };
+    const f = await dispatched({
+      repositoryConfig: () => ({ ok: true, blob_sha: "b".repeat(40), base_branch: "main", limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 }, verify }),
+    });
+
+    await f.controller.advance(f.runId);
+
+    expect(f.artifacts.requests[0]!.verify).toEqual(verify);
+    expect(f.store.records.get(f.runId)).toMatchObject({
+      state: "blocked",
+      block_reason: expect.stringContaining("Harness verification did not pass"),
+    });
+    expect(f.pullRequests.replies).toEqual([]);
+    expect(f.pullRequests.comments).toEqual([expect.objectContaining({ key: `follow-up-blocked:${f.runId}` })]);
   });
 
   it("answers without commits on a no_changes result", async () => {

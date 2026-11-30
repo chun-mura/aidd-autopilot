@@ -35,6 +35,15 @@ export { FileRunStore, type FileRunStoreDependencies } from "./file-run-store.js
 export { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts, readVerifiedRunArtifact, verifyRunArtifactDirectory, type RunArtifactLimits } from "./file-run-artifacts.js";
 export { PermanentRunnerError, isPermanentFailure } from "./failure.js";
 export { Controller, LEGACY_PULL_REQUEST_BASE, type ControllerDependencies, type DispatchInput } from "./controller.js";
+export {
+  BLOCK_REASONS,
+  NOTIFICATION_EVENT_TYPES,
+  type BlockReasonCode,
+  type NotificationEvent,
+  type NotificationEventType,
+  type NotificationIssue,
+  type Notifier,
+} from "./notifications.js";
 export type {
   PullRequestPolicySource,
   IssueContext,
@@ -43,9 +52,12 @@ export type {
   PullRequestInput,
   RunArtifacts,
   RunnerLauncher,
+  SplitMessages,
+  SplitTrigger,
   TaskRef,
 } from "./ports.js";
 export {
+  HOST_VERIFY_TIMEOUT_SECONDS,
   isValidBranchName,
   REPOSITORY_CONFIG_PATH,
   RepositoryConfigTable,
@@ -55,5 +67,6 @@ export {
   type RepositoryConfigResolution,
   type RepositoryConfigSnapshot,
   type RepositoryConfigSource,
+  type RepositoryVerify,
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";

@@ -27,6 +27,8 @@ run record are in `docs/verification/2026-11-28-assurance-boundary-docker.md`.
 ## Common commands
 
 ```bash
+bin/aidd-autopilot init [flags]          # owner-only config skeleton; the model token is read from stdin, never an argument
+bin/aidd-autopilot doctor [--offline]    # every prerequisite and dispatch gate as OK / NG / SKIP / WARN with a fix; exit 1 on any NG
 npm test
 npm run typecheck
 npm run test:e2e
@@ -70,6 +72,12 @@ resolved base branch (from `.aidd/autopilot.json`, the default branch when the f
 pinned base branch of every `retry_wait` run (`main` for runs recorded before `base_branch` existed) must
 require a pull request. No configuration flag substitutes for checking the active GitHub rule.
 
+Every gate lives in `apps/controller/src/dispatch-gates.ts`. `tick` and `dry-run` call
+`assertDispatchGates` (stops at the first refusal); `doctor` calls `evaluateDispatchGates`, which walks the
+same list without stopping, and `status` runs the local part (`localDispatchGates`). Add or change a gate
+there, never in one caller, and keep `apps/controller/test/doctor.test.ts` (doctor OK if and only if tick
+dispatches, for the same inputs) passing.
+
 The migration-only dual-pipeline commands and rollback implementation have been removed. Do not
 reintroduce another production launcher. If an operational rollback is needed, revert the
 migration commit and restore its pinned image/configuration as a reviewed deployment change.
@@ -99,8 +107,10 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 - The runner parent owns event, manifest, and result finalization. `result.json` is the commit
   marker and refers to an immutable `manifest.<sha256>.json`.
 - Ingest validates the agent output in its own container and the host reads only verified,
-  size-bounded regular files. A zero-commit success and any change to an automatically executed
-  path are rejected.
+  size-bounded regular files. A zero-commit success or split proposal and any change to an automatically executed
+  path (`DEFAULT_AUTO_EXEC_PATHS` in `packages/runner/src/ingest.ts`, including `.claude/` directories and `.mcp.json`
+  files at any depth) are rejected, so an Issue that needs such a change is not processable by autopilot and a human makes it. Plain
+  instruction documents such as `CLAUDE.md` are only read and stay allowed.
 - Every `RunRecord` pins workflow version, runner image digest, and adapter versions.
 - An emergency stop (`controller stop`) writes `emergency-stop.json` (with a unique `id`) before it touches any run,
   and it waits for neither the tick lock nor any run lock to cut off in-flight work. While the marker exists, tick and dry-run refuse
@@ -129,6 +139,12 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   a git bundle, and the host never runs git inside the source workspace.
 - A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
   branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
+- Declared `verify.commands` are run by the workflow itself in the agent stage, never by the model. The model token is
+  not in a command's environment, but the commands run as the workflow's uid, so they can still read it from
+  `/proc/<workflow pid>/environ` (the exec-time copy), as the model's own Bash already can. No pull request is opened unless the last run passed every declared command in order;
+  the controller re-checks this against the structured `harness_verification` artifact and composes the PR body's
+  "## 検証" section from it. Command output goes only to the fix-phase prompt as untrusted data, never into artifacts
+  or the PR body.
 
 ## Egress and credentials
 
@@ -145,7 +161,7 @@ Use distinct least-privilege credentials:
 
 - GitHub App: one App, whose private key file is owner-only (mode 0600 or 0400, owned by the
   controller user, not a symbolic link). Config load checks only the path; the key is read and
-  validated into a `KeyObject` by the `release_config` dispatch gate and on the first token mint, so a
+  validated into a `KeyObject` by the `github_app_key` dispatch gate and on the first token mint, so a
   bad key blocks dispatch while stop, status, resume, prune, reconciliation, and container cleanup keep
   working (cleanup that writes to GitHub fails until the key is fixed). The controller signs an RS256 JWT with it and mints installation access tokens itself
   (`packages/adapter-github/src/github-app.ts`). No PAT path exists;
@@ -170,6 +186,19 @@ Use distinct least-privilege credentials:
 
 Model traffic carries workspace contents and the Issue body to the model API. Treat that as an
 external transfer and record its approval in `repository_model_data_policies`.
+
+Notifications (`notifications` in config.json) are sent by the controller on the host, not by a container, so
+no stage allowlist applies. The webhook host receives metadata only: repository, Issue and pull-request numbers
+and URLs, state, a reason code, and the controller's fixed text for that code. Never add the Issue body,
+comments, code, the pull-request body, model output, the Issue block message, or the operator's stop reason to a
+`NotificationEvent`. The webhook URL is a secret: it lives in an owner-only file (`webhook_url_file`, same checks
+as the App key), is read when an event is sent, and never appears in config JSON, logs, RunRecords, artifacts,
+or errors (failures are recorded by code in `data_directory/notifications/failures.jsonl`). Delivery is best
+effort (5 s timeout, one retry) and never stops or changes a transition; sent ids are recorded so a repeated
+transition does not notify twice. Dry-run never notifies. `controller stop` holds notifications for its whole
+run and releases them (with `emergency_stop`, also sent when the marker write failed) in parallel after every
+pass, bounded in total, so a slow webhook never delays cutting off in-flight work. `prune` removes notification
+records older than its cutoff.
 
 Configuration and controller data directories are owner-only because they contain secrets or
 repository/run metadata.

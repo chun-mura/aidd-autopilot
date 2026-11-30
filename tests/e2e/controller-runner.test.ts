@@ -12,6 +12,7 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
+import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import { describe, expect, it } from "vitest";
 
 interface Fixture {
@@ -22,7 +23,7 @@ interface Fixture {
 }
 
 describe("controller-to-runner fixtures", () => {
-  it.each(["clear-s", "ambiguous-s", "design-blocked-m", "runner-crash"])(
+  it.each(["clear-s", "ambiguous-s", "design-blocked-m", "split-l", "runner-crash"])(
     "reaches the expected terminal result for %s",
     async (fixtureName) => {
       const system = await fixtureSystem(fixtureName);
@@ -54,6 +55,7 @@ async function fixtureSystem(name: string) {
     workspace: (_task, runId) => ({ branch: "aidd/issue-1", artifact_dir: `/artifacts/${runId}` }),
     createRunId: () => "run-1",
     modelDataPolicy: () => ({ classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" }),
+    splitMessages: aiddSplitMessages,
     now: () => new Date("2026-08-01T00:00:00.000Z"),
   });
   return {
@@ -80,6 +82,7 @@ class FixtureIssue implements IssueSource {
   async markBlocked(): Promise<void> { this.state = "blocked"; }
   async publishPullRequest(_task: TaskRef, _input: PullRequestInput): Promise<string> { return "https://example.test/pr/1"; }
   async markDone(): Promise<void> { this.state = "succeeded"; }
+  async markSplitProposed(): Promise<void> { this.state = "split_proposed"; }
 }
 
 class FixtureRunStore implements RunStore {

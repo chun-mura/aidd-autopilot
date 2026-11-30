@@ -9,7 +9,7 @@ import { prepareBaseBundle, runCli } from "../../../apps/controller/src/main.js"
 import { activeEmergencyStopMessage } from "../../../apps/controller/src/emergency-stop.js";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { StagedDockerRunner } from "../../../packages/platform-docker/src/index.js";
-import { DrillIssueSource, DRILL_POLICY, drillConfig, drillOptions, REPOSITORY, type DrillRepository } from "./ops.js";
+import { DrillIssueSource, DRILL_POLICY, DRILL_SPLIT_MESSAGES, drillConfig, drillOptions, REPOSITORY, type DrillRepository } from "./ops.js";
 
 interface ChildConfig {
   dataDirectory: string;
@@ -51,6 +51,7 @@ const controller = new Controller({
     working_dir: prepared.directory,
   }),
   modelDataPolicy: () => DRILL_POLICY,
+  splitMessages: DRILL_SPLIT_MESSAGES,
   createRunId: () => config.runId,
 });
 

@@ -185,6 +185,9 @@ export class GitHubIssueSource implements IssueSource {
         });
         for (const issue of issues) {
           if (issue.pull_request !== undefined) continue;
+          // A split proposal is terminal until a human removes the label; picking it up again would open a
+          // second design-document pull request (aidd:size-L is still on the Issue).
+          if (issue.labels.some((issueLabel) => labelName(issueLabel) === "aidd:split-proposed")) continue;
           const task: TaskRef = { provider: "github", repository, issue_number: issue.number, display_name: issue.title };
           const sizes = sizeLabels(issue.labels);
           if (sizes.length > 1) {
@@ -284,6 +287,12 @@ export class GitHubIssueSource implements IssueSource {
     await this.replaceStateLabel(task, "aidd:done");
   }
 
+  async markSplitProposed(task: TaskRef, comment: string, idempotencyKey: string): Promise<void> {
+    const marker = stateMarker(idempotencyKey, "split-proposed");
+    await this.postStateComment(task, `${comment}\n\n${AGENT_MARKER} ${marker}`, marker);
+    await this.replaceStateLabel(task, "aidd:split-proposed");
+  }
+
   private async replaceStateLabel(task: TaskRef, target: string): Promise<void> {
     const parameters = this.taskParameters(task);
     const issue = await this.transport.request<GitHubIssue>({
@@ -377,7 +386,7 @@ function sizeLabels(labels: GitHubIssue["labels"]): Array<"S" | "M" | "L"> {
   }))];
 }
 
-function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "done"): string {
+function stateMarker(idempotencyKey: string, state: "needs-info" | "blocked" | "done" | "split-proposed"): string {
   if (idempotencyKey.length === 0) throw new Error("State update idempotency key is required");
   return `<!-- aidd-autopilot:run:${encodeURIComponent(idempotencyKey)}:${state} -->`;
 }

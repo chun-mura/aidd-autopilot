@@ -5,10 +5,10 @@ export type TransitionEvent =
   | { type: "runner_started" }
   | { type: "launch_recovery_failed" }
   | { type: "collection_requested" }
-  | { type: "result_received"; status: Extract<RunState, "succeeded" | "needs_info" | "blocked" | "failed"> }
+  | { type: "result_received"; status: Extract<RunState, "succeeded" | "needs_info" | "blocked" | "failed" | "split_proposed"> }
   | { type: "retryable_failure" };
 
-const terminalStates: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed"]);
+const terminalStates: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed", "split_proposed"]);
 
 export function transition(record: RunRecord, event: TransitionEvent, now: Date): RunRecord {
   if (terminalStates.has(record.state)) {
@@ -48,6 +48,7 @@ function nextState(state: RunState, event: TransitionEvent): RunState | undefine
     case "needs_info":
     case "blocked":
     case "failed":
+    case "split_proposed":
       return undefined;
   }
 }

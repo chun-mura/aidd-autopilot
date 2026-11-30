@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  HOST_VERIFY_TIMEOUT_SECONDS,
   isValidBranchName,
   RepositoryConfigTable,
   resolveRepositoryConfig,
@@ -215,5 +216,35 @@ describe("resolveRepositoryConfig follow_up", () => {
   it("defaults the host policy from the task budget when none is given", () => {
     expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, follow_up: { max_usd_per_pull_request: 10 } }) }))
       .toMatchObject({ ok: true, follow_up: { max_runs_per_pull_request: 3, max_usd_per_pull_request: 10, max_consecutive_failures: 2 } });
+  });
+});
+
+describe("resolveRepositoryConfig verify", () => {
+  it("leaves verify out of the resolution when the file declares none", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1 }) })).not.toHaveProperty("verify");
+  });
+
+  it("pins the declared commands in order with the host per-command timeout", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, verify: { commands: ["npm run lint", "npm test"] } }) }))
+      .toEqual({
+        ok: true,
+        base_branch: "trunk",
+        limits: hostLimits,
+        blob_sha: "blob-1",
+        verify: { commands: ["npm run lint", "npm test"], timeout_seconds: HOST_VERIFY_TIMEOUT_SECONDS },
+      });
+  });
+
+  it("keeps a shorter or equal timeout and refuses a longer one without clamping", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, verify: { commands: ["npm test"], timeout_seconds: 60 } }) }))
+      .toMatchObject({ ok: true, verify: { timeout_seconds: 60 } });
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, verify: { commands: ["npm test"], timeout_seconds: HOST_VERIFY_TIMEOUT_SECONDS } }) }))
+      .toMatchObject({ ok: true, verify: { timeout_seconds: HOST_VERIFY_TIMEOUT_SECONDS } });
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, verify: { commands: ["npm test"], timeout_seconds: HOST_VERIFY_TIMEOUT_SECONDS + 1 } }) }))
+      .toEqual({
+        ok: false,
+        errors: [`/verify/timeout_seconds ${HOST_VERIFY_TIMEOUT_SECONDS + 1} exceeds the host limit ${HOST_VERIFY_TIMEOUT_SECONDS}`],
+        blob_sha: "blob-1",
+      });
   });
 });

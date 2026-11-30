@@ -9,8 +9,11 @@ import {
   type FakeRunnerOptions,
 } from "../../../fixtures/workflows/fake-runner.js";
 import {
+  BLOCK_REASONS,
   Controller,
   type IssueContext,
+  type NotificationEvent,
+  type Notifier,
   type IssueSource,
   type ModelDataPolicy,
   type PullRequestInput,
@@ -18,6 +21,7 @@ import {
   type RunArtifacts,
   type RunRecord,
   type RunStore,
+  type SplitMessages,
   type TaskRef,
 } from "../src/index.js";
 
@@ -66,6 +70,7 @@ class MemoryArtifacts implements RunArtifacts {
 interface FakeIssueOptions {
   fetchContextError?: Error;
   markDoneFailures?: number;
+  markSplitProposedFailures?: number;
   markBlockedFailures?: number;
   markBlockedError?: Error;
   publishError?: Error;
@@ -132,6 +137,17 @@ class FakeIssueSource implements IssueSource {
     return "https://example.test/o/r/pull/1";
   }
 
+  readonly splitComments: Array<{ comment: string; idempotencyKey: string }> = [];
+
+  async markSplitProposed(_task: TaskRef, comment: string, idempotencyKey: string): Promise<void> {
+    this.calls.push("markSplitProposed");
+    if ((this.options.markSplitProposedFailures ?? 0) > 0) {
+      this.options.markSplitProposedFailures = (this.options.markSplitProposedFailures ?? 0) - 1;
+      throw new Error("GitHub timeout while marking split proposed");
+    }
+    this.splitComments.push({ comment, idempotencyKey });
+  }
+
   async markDone(): Promise<void> {
     this.calls.push("markDone");
     if ((this.options.markDoneFailures ?? 0) > 0) {
@@ -160,8 +176,15 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
     limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 3 },
     workspace: (_task: TaskRef, _runId: string) => ({ branch: "aidd/issue-7", artifact_dir: "/artifacts/run-1" }),
     modelDataPolicy: (_repository: string): ModelDataPolicy | undefined => policy,
+    splitMessages,
   };
 }
+
+/** Echoes its inputs, so a test can see exactly which values reached the texts. */
+const splitMessages: SplitMessages = {
+  pullRequest: ({ issue_number, doc_path }) => ({ title: `split #${issue_number}`, body: `doc ${doc_path}` }),
+  comment: ({ issue_number, pull_request_url, doc_path, split_trigger }) => `comment #${issue_number} ${pull_request_url} ${doc_path} ${split_trigger}`,
+};
 
 const policy: ModelDataPolicy = { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
 
@@ -206,6 +229,102 @@ describe("Controller", () => {
     };
     await tick(new Controller(undeclared));
     expect(undeclared.artifacts.requests[0]).not.toHaveProperty("setup");
+  });
+
+  describe("harness verification", () => {
+    const verify = { commands: ["npm run lint", "npm test"], timeout_seconds: 600 };
+    const passingRuns = {
+      runs: [
+        { attempt: 1, commands: [{ command: "npm run lint", exit_code: 2, timed_out: false, duration_ms: 900 }] },
+        {
+          attempt: 2,
+          commands: [
+            { command: "npm run lint", exit_code: 0, timed_out: false, duration_ms: 1200 },
+            { command: "npm test", exit_code: 0, timed_out: false, duration_ms: 34_567 },
+          ],
+        },
+      ],
+    };
+    const withHarness = (runs: unknown) => {
+      const result = succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } });
+      return { ...result, artifacts: { ...result.artifacts, harness_verification: JSON.stringify(runs) } };
+    };
+    const declaredPorts = (result: unknown) => ({
+      ...makePorts(result),
+      repositoryConfig: (_repository: string) => ({ ...resolvedConfig(), verify }),
+    });
+
+    it("pins the declared verify commands into the request, and leaves them out when none are declared", async () => {
+      const declared = declaredPorts(withHarness(passingRuns));
+      await tick(new Controller(declared));
+      expect(declared.artifacts.requests[0]?.verify).toEqual(verify);
+
+      const undeclared = { ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })), repositoryConfig: () => resolvedConfig() };
+      await tick(new Controller(undeclared));
+      expect(undeclared.artifacts.requests[0]).not.toHaveProperty("verify");
+    });
+
+    it("lists the declared commands and their results in a fixed section of the PR body", async () => {
+      const ports = declaredPorts(withHarness(passingRuns));
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests[0]?.body).toBe([
+        "y",
+        "",
+        "## 検証",
+        "",
+        "ハーネスが `.aidd/autopilot.json` の `verify.commands` を順に実行し、すべて終了コード 0 で終わりました (2 回目の実行)。",
+        "",
+        "- `npm run lint`: 成功 (1.2 秒)",
+        "- `npm test`: 成功 (34.6 秒)",
+        "",
+        "それまでの実行:",
+        "- 1 回目: `npm run lint` が終了コード 2 で失敗",
+      ].join("\n"));
+    });
+
+    it("states in the PR body that harness verification was not declared", async () => {
+      const ports = { ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })), repositoryConfig: () => resolvedConfig() };
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests[0]?.body).toContain("## 検証\n\nハーネス検証は宣言されていません");
+    });
+
+    it.each([
+      ["the artifact is missing", succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })],
+      ["the last run failed", withHarness({ runs: [passingRuns.runs[0]] })],
+      ["the last run skipped a declared command", withHarness({ runs: [{ attempt: 1, commands: [passingRuns.runs[1]!.commands[0]] }] })],
+      ["a command differs from the declaration", withHarness({ runs: [{ attempt: 1, commands: [
+        { command: "npm run lint", exit_code: 0, timed_out: false, duration_ms: 1 },
+        { command: "true", exit_code: 0, timed_out: false, duration_ms: 1 },
+      ] }] })],
+      ["a timed-out command reports exit 0", withHarness({ runs: [{ attempt: 1, commands: [
+        { command: "npm run lint", exit_code: 0, timed_out: true, duration_ms: 1 },
+        { command: "npm test", exit_code: 0, timed_out: false, duration_ms: 1 },
+      ] }] })],
+    ])("blocks without opening a pull request when %s, whatever the run status says", async (_case, result) => {
+      const ports = declaredPorts(result);
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests).toEqual([]);
+      expect(ports.issue.blocked[0]?.message).toContain("Harness verification did not pass");
+      expect(ports.issue.blocked[0]?.message).toContain("branch aidd/issue-7 was pushed");
+    });
+
+    it("quotes a command that contains backticks without breaking the code span", async () => {
+      const tricky = { commands: ["echo `date`"], timeout_seconds: 60 };
+      const ports = {
+        ...makePorts(withHarness({ runs: [{ attempt: 1, commands: [{ command: "echo `date`", exit_code: 0, timed_out: false, duration_ms: 10 }] }] })),
+        repositoryConfig: () => ({ ...resolvedConfig(), verify: tricky }),
+      };
+
+      await tick(new Controller(ports));
+
+      expect(ports.issue.pullRequests[0]?.body).toContain("- `` echo `date` ``: 成功 (0.0 秒)");
+    });
   });
 
   it("blocks an Issue whose repository config is invalid without launching a runner", async () => {
@@ -914,7 +1033,7 @@ describe("Controller", () => {
       branch: "aidd/issue-7",
       base: "main",
       title: "x",
-      body: "y",
+      body: expect.stringMatching(/^y\n\n## 検証\n/),
       idempotency_key: "run-1",
     }]);
     expect(ports.runner.collectedRuns).toHaveLength(1);
@@ -1018,5 +1137,262 @@ describe("Controller emergency stop", () => {
 
     expect(ports.store.records.get("run-1")).toEqual(before);
     expect(ports.issue.blocked).toEqual([]);
+  });
+});
+
+describe("Controller split proposals", () => {
+  function splitResult(artifacts: Record<string, string>): RunResult {
+    return {
+      schema_version: 1,
+      run_id: "run-1",
+      status: "split_proposed",
+      finished_at: "2026-07-31T00:00:00.000Z",
+      artifacts: { total_cost: "1.5", ...artifacts },
+    };
+  }
+  const valid = { branch: "aidd/issue-7", doc_path: "docs/design/large.md", split_trigger: "review" };
+
+  it("opens the design-document pull request, comments, and ends the run as split_proposed", async () => {
+    const ports = makePorts(splitResult({ ...valid, pr_title: "model title", pr_body: "model body" }));
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markSplitProposed"]);
+    expect(ports.issue.pullRequests).toEqual([{
+      branch: "aidd/issue-7",
+      base: "main",
+      title: "split #7",
+      body: "doc docs/design/large.md",
+      idempotency_key: "run-1",
+    }]);
+    expect(ports.issue.splitComments).toEqual([{
+      comment: "comment #7 https://example.test/o/r/pull/1 docs/design/large.md review",
+      idempotencyKey: "run-1",
+    }]);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "split_proposed",
+      pull_request_url: "https://example.test/o/r/pull/1",
+      consumed_usd: 1.5,
+    });
+  });
+
+  it("notifies the split proposal with its design pull request, and no pull_request_created", async () => {
+    const events: NotificationEvent[] = [];
+    const ports = makePorts(splitResult(valid));
+
+    await tick(new Controller({ ...ports, notifier: { notify: async (event) => { events.push(event); } } }));
+
+    expect(events).toEqual([{
+      type: "split_proposed",
+      id: "run-1:split_proposed",
+      occurred_at: "2026-07-31T00:00:00.000Z",
+      repository: "o/r",
+      issue_number: 7,
+      run_id: "run-1",
+      pull_request_url: "https://example.test/o/r/pull/1",
+    }]);
+  });
+
+  it.each([
+    ["branch", { doc_path: valid.doc_path, split_trigger: "review" }],
+    ["doc_path", { branch: valid.branch, split_trigger: "review" }],
+    ["split_trigger", { branch: valid.branch, doc_path: valid.doc_path }],
+  ])("blocks a split_proposed result without %s", async (name, artifacts) => {
+    const ports = makePorts(splitResult(artifacts));
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: `Invalid split proposal: missing ${name}` })]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+
+  it.each([
+    ["doc_path", { ...valid, doc_path: "docs/../secrets.md" }],
+    ["doc_path", { ...valid, doc_path: "docs/design/Large.md" }],
+    ["doc_path", { ...valid, doc_path: "docs/design/a.md\nInjected" }],
+    ["doc_path", { ...valid, doc_path: "/etc/design.md" }],
+    ["doc_path", { ...valid, doc_path: "docs/design/a.txt" }],
+    ["branch", { ...valid, branch: "aidd/other" }],
+    ["split_trigger", { ...valid, split_trigger: "model" }],
+  ])("blocks a split_proposed result whose %s fails the check, naming only the check", async (name, artifacts) => {
+    const ports = makePorts(splitResult(artifacts));
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: `Invalid split proposal: ${name}` })]);
+  });
+
+  it("does not open a second pull request or comment when the label update fails and the run is reconciled again", async () => {
+    const ports = makePorts(splitResult(valid), { issue: { markSplitProposedFailures: 1 } });
+    const controller = new Controller(ports);
+
+    await tick(controller).catch(() => undefined);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "collecting", pull_request_url: "https://example.test/o/r/pull/1" });
+
+    await controller.reconcile("run-1");
+
+    expect(ports.issue.pullRequests).toHaveLength(1);
+    expect(ports.issue.splitComments).toHaveLength(1);
+    expect(ports.store.records.get("run-1")?.state).toBe("split_proposed");
+  });
+
+  it("does not publish a split proposal while an emergency stop is in force", async () => {
+    let stopped: string | undefined;
+    const ports = { ...makePorts(splitResult(valid)), emergencyStop: async () => stopped };
+    ports.runner.collect = async () => {
+      stopped = "Emergency stop: split";
+      return undefined;
+    };
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.splitComments).toEqual([]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+});
+
+describe("Controller notifications", () => {
+  class RecordingNotifier implements Notifier {
+    readonly events: NotificationEvent[] = [];
+    constructor(private readonly failure?: Error) {}
+    async notify(event: NotificationEvent): Promise<void> {
+      this.events.push(structuredClone(event));
+      if (this.failure !== undefined) throw this.failure;
+    }
+  }
+  const at = "2026-07-31T00:00:00.000Z";
+
+  it("notifies a created pull request with the run id as its idempotent id", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "secret body" } }));
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([{
+      type: "pull_request_created",
+      id: "run-1:pull_request_created",
+      occurred_at: at,
+      repository: "o/r",
+      issue_number: 7,
+      run_id: "run-1",
+      pull_request_url: "https://example.test/o/r/pull/1",
+    }]);
+    expect(JSON.stringify(notifier.events)).not.toContain("secret body");
+  });
+
+  it("notifies needs-info without the questions", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(needsInfoResult(["What is the private detail?"]));
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([{ type: "needs_info", id: "run-1:needs_info", occurred_at: at, repository: "o/r", issue_number: 7, run_id: "run-1" }]);
+  });
+
+  it("notifies a runner-reported block with a controller-authored reason, never the runner message", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "blocked",
+      finished_at: at,
+      artifacts: { message: "model output that must not leave" },
+    });
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([{
+      type: "blocked",
+      id: "run-1:blocked",
+      occurred_at: at,
+      repository: "o/r",
+      issue_number: 7,
+      run_id: "run-1",
+      reason_code: "workflow_blocked",
+      reason: BLOCK_REASONS.workflow_blocked,
+    }]);
+  });
+
+  it("notifies a controller block with its reason code once the notice is delivered", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { launchError: new Error("runner launch timeout") },
+    });
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([expect.objectContaining({ type: "blocked", id: "run-1:blocked", reason_code: "launch_failed", reason: BLOCK_REASONS.launch_failed })]);
+  });
+
+  it("does not notify a block GitHub has not accepted yet, and notifies it once delivered", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { launchError: new Error("runner launch timeout") },
+      issue: { markBlockedFailures: 1 },
+    });
+    const controller = new Controller({ ...ports, notifier });
+
+    await expect(tick(controller)).rejects.toThrow("GitHub timeout");
+    expect(notifier.events).toEqual([]);
+
+    await controller.reconcile("run-1");
+    expect(notifier.events.map((event) => event.id)).toEqual(["run-1:blocked"]);
+  });
+
+  it("notifies an emergency-stop block with the emergency_stop code", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(retryableModelFailure("model overloaded"));
+    await tick(new Controller(ports));
+
+    await new Controller({ ...ports, notifier }).stopRun("run-1", "Emergency stop: operator text");
+
+    expect(notifier.events).toEqual([expect.objectContaining({ type: "blocked", run_id: "run-1", reason_code: "emergency_stop", reason: BLOCK_REASONS.emergency_stop })]);
+  });
+
+  it("derives a code for a pending notice recorded before notices had codes", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { launchError: new Error("runner launch timeout") },
+      issue: { markBlockedFailures: 1 },
+    });
+    await expect(tick(new Controller(ports))).rejects.toThrow("GitHub timeout");
+    const { code: _code, ...legacyNotice } = ports.store.records.get("run-1")!.pending_notice!;
+    ports.store.records.set("run-1", { ...ports.store.records.get("run-1")!, pending_notice: legacyNotice });
+
+    await new Controller({ ...ports, notifier }).reconcile("run-1");
+
+    expect(notifier.events).toEqual([expect.objectContaining({ type: "blocked", reason_code: "reconcile_failed", reason: BLOCK_REASONS.reconcile_failed })]);
+  });
+
+  it("notifies an Issue blocked before any run with the block's idempotency key", async () => {
+    const notifier = new RecordingNotifier();
+    const conflict: TaskRef = { provider: "github", repository: "o/r", issue_number: 9 };
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), { issue: { sizeConflicts: [conflict] } });
+
+    await new Controller({ ...ports, notifier }).dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 0 });
+
+    expect(notifier.events).toEqual([{
+      type: "blocked",
+      id: "issue:size-conflict:o/r:9",
+      occurred_at: at,
+      repository: "o/r",
+      issue_number: 9,
+      reason_code: "size_conflict",
+      reason: BLOCK_REASONS.size_conflict,
+    }]);
+  });
+
+  it("finishes every transition when the notifier throws", async () => {
+    const notifier = new RecordingNotifier(new Error("webhook down"));
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toHaveLength(1);
+    expect(ports.issue.calls).toContain("markDone");
+    expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
   });
 });

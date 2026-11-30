@@ -1,7 +1,7 @@
 import { Ajv, type ErrorObject, type ValidateFunction } from "ajv";
 import addFormatsPlugin from "ajv-formats";
-import type { RepositoryConfig, RunEvent, RunRequest, RunResult } from "./schemas.js";
-import { repositoryConfigSchema, runEventSchema, runRequestSchema, runResultSchema } from "./schemas.js";
+import type { HarnessVerification, RepositoryConfig, RunEvent, RunRequest, RunResult } from "./schemas.js";
+import { harnessVerificationSchema, repositoryConfigSchema, runEventSchema, runRequestSchema, runResultSchema } from "./schemas.js";
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: string[] };
 
@@ -11,6 +11,7 @@ const validateRequest = ajv.compile<RunRequest>(runRequestSchema);
 const validateResult = ajv.compile<RunResult>(runResultSchema);
 const validateEvent = ajv.compile<RunEvent>(runEventSchema);
 const validateConfig = ajv.compile<RepositoryConfig>(repositoryConfigSchema);
+const validateHarness = ajv.compile<HarnessVerification>(harnessVerificationSchema);
 
 function validate<T>(validator: ValidateFunction<T>, value: unknown): ValidationResult<T> {
   try {
@@ -44,6 +45,7 @@ export const validateRunResult = (value: unknown): ValidationResult<RunResult> =
   return result;
 };
 export const validateRunEvent = (value: unknown): ValidationResult<RunEvent> => validate(validateEvent, value);
+export const validateHarnessVerification = (value: unknown): ValidationResult<HarnessVerification> => validate(validateHarness, value);
 export const validateRepositoryConfig = (value: unknown): ValidationResult<RepositoryConfig> => {
   if (validateConfig(value)) return { ok: true, value };
   return {

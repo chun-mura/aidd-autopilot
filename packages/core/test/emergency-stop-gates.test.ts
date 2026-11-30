@@ -68,6 +68,7 @@ class QueuedIssue implements IssueSource {
     return "https://example.test/o/r/pull/1";
   }
   async markDone(): Promise<void> { this.calls.push("markDone"); }
+  async markSplitProposed(): Promise<void> { this.calls.push("markSplitProposed"); }
 }
 
 function build(result: unknown, stop: { reason?: string }) {
@@ -85,6 +86,7 @@ function build(result: unknown, stop: { reason?: string }) {
     limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 3 },
     workspace: (_task, runId) => ({ branch: `aidd/issue-7-${runId}`, artifact_dir: `/artifacts/${runId}` }),
     modelDataPolicy: () => policy,
+    splitMessages: { pullRequest: () => ({ title: "t", body: "b" }), comment: () => "c" },
     createRunId: () => "run-1",
     emergencyStop: async () => stop.reason,
   });

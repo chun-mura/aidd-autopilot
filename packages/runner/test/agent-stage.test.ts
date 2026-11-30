@@ -48,6 +48,16 @@ describe("agent-stage branch bundle", () => {
     expect(JSON.parse(await readFile(join(artifactDirectory, "result.json"), "utf8"))).toMatchObject({ status: "blocked" });
   });
 
+  it("turns a split_proposed result with no workflow commit into blocked", async () => {
+    const { requestPath, base } = await fixture();
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), status: "split_proposed" });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result.status).toBe("blocked");
+    expect(result.artifacts.failure_code).toBe("no_branch_commits");
+  });
+
   it("bundles the workflow's commits after base, records them in the manifest, and keeps succeeded", async () => {
     const { artifactDirectory, requestPath, base, repository } = await fixture();
     const workflow = await workflowProgram(`
