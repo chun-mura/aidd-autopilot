@@ -828,7 +828,7 @@ describe("StagedDockerRunner bundle and volume sizing", () => {
   });
 
   it("constructs with an output volume too small for the caps, so status and reconcile stay available", async () => {
-    // Composition runs for every command. The size relation is a dispatch gate (assertProductionReleaseConfig),
+    // Composition runs for every command. The size relation is a dispatch gate (assertOutputSize),
     // not a constructor check, so an existing explicit output_size does not stop recovery.
     await expect(fixture({ limits: { outputSize: "256m", maxBundleBytes: 512 * 1024 * 1024 } })).resolves.toBeDefined();
   });
