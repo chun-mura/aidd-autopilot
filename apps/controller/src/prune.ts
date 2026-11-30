@@ -8,7 +8,9 @@ import { workspacePathFor } from "./run-paths.js";
 // RunRecord, once the record's last state change is older than the cutoff. The record goes last: if a
 // removal fails, the record stays and the next prune finds and finishes the same run. The run's lock file
 // and worker log are removed with it. Non-terminal runs,
-// the emergency-stop marker, the tick lock, and unreadable records are never touched.
+// the emergency-stop marker, the tick lock, and unreadable records are never touched. A follow-up ledger is kept
+// while its pull request is open (it holds the counts and processed events that outlive the RunRecords), and is
+// deleted once the pull request closed before the cutoff.
 
 export const PRUNE_MODES = ["production", "shadow"] as const;
 
@@ -25,6 +27,8 @@ export interface PruneCounts {
   runs: number;
   artifacts: number;
   workspaces: number;
+  /** Follow-up ledgers of pull requests that closed before the cutoff. */
+  ledgers: number;
 }
 
 export interface PruneResult {
@@ -57,7 +61,7 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
     dry_run: options.dryRun,
     older_than_days: options.olderThanDays,
     cutoff: new Date(cutoffMs).toISOString(),
-    deleted: { runs: 0, artifacts: 0, workspaces: 0 },
+    deleted: { runs: 0, artifacts: 0, workspaces: 0, ledgers: 0 },
     kept_recent: 0,
     kept_unfinished: 0,
     kept_unreadable: 0,
@@ -110,8 +114,29 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
       await rm(join(options.dataDirectory, mode, "logs", `${record.run_id}.log`), { force: true });
       await rm(join(runsDirectory, name), { force: true });
     }
+    const ledgersDirectory = join(options.dataDirectory, mode, "pull-requests");
+    for (const name of await listJsonFiles(ledgersDirectory)) {
+      const closedAt = await ledgerClosedAt(join(ledgersDirectory, name));
+      if (closedAt === undefined || closedAt > cutoffMs) continue;
+      result.deleted.ledgers += 1;
+      if (!options.dryRun) await rm(join(ledgersDirectory, name), { force: true });
+    }
   }
   return result;
+}
+
+/** When the ledger's pull request was seen closed, or undefined for an open, unreadable, or foreign file. */
+async function ledgerClosedAt(path: string): Promise<number | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(path, "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return undefined;
+    const closed = (parsed as { schema_version?: unknown; closed?: { at?: unknown } }).closed;
+    if ((parsed as { schema_version?: unknown }).schema_version !== 1 || typeof closed?.at !== "string") return undefined;
+    const at = Date.parse(closed.at);
+    return Number.isNaN(at) ? undefined : at;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Every execution of a run: the original run id, then each retry's execution id. Only safe ids are kept. */

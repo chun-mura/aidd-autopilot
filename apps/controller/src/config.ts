@@ -2,7 +2,7 @@ import { createPrivateKey, type KeyObject } from "node:crypto";
 import { constants } from "node:fs";
 import { access, open, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute } from "node:path";
-import { DEFAULT_RUN_ARTIFACT_LIMITS, type ModelDataPolicy, type RunArtifactLimits } from "@aidd-autopilot/core";
+import { DEFAULT_RUN_ARTIFACT_LIMITS, defaultFollowUpPolicy, type FollowUpPolicy, type ModelDataPolicy, type RunArtifactLimits } from "@aidd-autopilot/core";
 import { parseDockerSize, runResourceDemand, type HostResources } from "@aidd-autopilot/platform-docker";
 
 export interface EgressAllowlist {
@@ -56,6 +56,11 @@ export interface ControllerConfig {
     max_wall_clock_seconds: number;
     max_attempts: number;
   };
+  /**
+   * The host follow-up policy for autopilot pull requests. loadConfig always sets it; a config built without it
+   * gets defaultFollowUpPolicy(limits.max_usd).
+   */
+  followUp?: FollowUpPolicy;
 }
 
 const DIGEST_PINNED_IMAGE = /^(?:sha256:[0-9a-f]{64}|[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_.-]+)?@sha256:[0-9a-f]{64})$/;
@@ -90,6 +95,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "max_wall_clock_seconds",
   "max_attempts",
   "max_concurrent_runs",
+  "follow_up",
 ]);
 
 export async function loadConfig(path: string): Promise<ControllerConfig> {
@@ -139,6 +145,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     throw new Error("egress=open requires allow_open_egress: true");
   }
   const egressAllowlist = egressAllowlistStages(value.egress_allowlist);
+  const maxUsdPerTask = optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task");
 
   return {
     repositories,
@@ -165,8 +172,9 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     maxArtifactFiles: optionalPositiveInteger(value.max_artifact_files, 2000, "max_artifact_files"),
     ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
     maxConcurrentRuns: optionalPositiveInteger(value.max_concurrent_runs, 1, "max_concurrent_runs"),
+    followUp: followUpPolicy(value.follow_up, maxUsdPerTask),
     limits: {
-      max_usd: optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task"),
+      max_usd: maxUsdPerTask,
       max_wall_clock_seconds: optionalPositiveInteger(value.max_wall_clock_seconds, 7200, "max_wall_clock_seconds"),
       max_attempts: optionalPositiveInteger(value.max_attempts, 2, "max_attempts"),
     },
@@ -366,6 +374,26 @@ function isCalendarDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+const FOLLOW_UP_KEYS = ["review", "max_runs_per_pull_request", "max_usd_per_pull_request", "max_consecutive_failures", "poll_interval_seconds"];
+
+/** Follow-ups are on by default: three runs, one task budget, two failures in a row, polled every five minutes. */
+function followUpPolicy(value: unknown, maxUsdPerTask: number): FollowUpPolicy {
+  const defaults = defaultFollowUpPolicy(maxUsdPerTask);
+  if (value === undefined) return defaults;
+  if (!isRecord(value)) throw new Error("follow_up must be an object");
+  for (const key of Object.keys(value)) {
+    if (!FOLLOW_UP_KEYS.includes(key)) throw new Error(`follow_up has unknown key: ${key}`);
+  }
+  if (value.review !== undefined && typeof value.review !== "boolean") throw new Error("follow_up.review must be a boolean");
+  return {
+    review: value.review ?? defaults.review,
+    max_runs_per_pull_request: optionalPositiveInteger(value.max_runs_per_pull_request, defaults.max_runs_per_pull_request, "follow_up.max_runs_per_pull_request"),
+    max_usd_per_pull_request: optionalNonNegativeNumber(value.max_usd_per_pull_request, defaults.max_usd_per_pull_request, "follow_up.max_usd_per_pull_request"),
+    max_consecutive_failures: optionalPositiveInteger(value.max_consecutive_failures, defaults.max_consecutive_failures, "follow_up.max_consecutive_failures"),
+    poll_interval_seconds: optionalPositiveInteger(value.poll_interval_seconds, defaults.poll_interval_seconds, "follow_up.poll_interval_seconds"),
+  };
 }
 
 function egressAllowlistStages(value: unknown): EgressAllowlist {

@@ -8,9 +8,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   Controller,
+  defaultFollowUpPolicy,
+  FileFollowUpLedgerStore,
   FileRunArtifacts,
   FileRunStore,
   LEGACY_PULL_REQUEST_BASE,
+  PullRequestHeadMovedError,
   RepositoryConfigTable,
   type PullRequestPolicySource,
   type RepositoryConfigLoader,
@@ -21,7 +24,13 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GitHubApp, GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource } from "@aidd-autopilot/adapter-github";
+import {
+  GitHubApp,
+  GitHubBranchProtection,
+  GitHubIssueSource,
+  GitHubPullRequestSource,
+  GitHubRepositoryConfigSource,
+} from "@aidd-autopilot/adapter-github";
 import {
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,
@@ -144,6 +153,8 @@ export class PreparingRunnerLauncher implements RunnerLauncher {
       runId: request.run_id,
       branch: request.workspace.branch,
       baseBranch: request.workspace.base_branch,
+      // A follow-up starts from its pull request's branch, at the head dispatch pinned.
+      ...(request.follow_up === undefined ? {} : { pullRequestHead: { branch: request.workspace.branch, sha: request.follow_up.head_sha } }),
     });
     return this.staged.launch(requestPath);
   }
@@ -178,14 +189,28 @@ export class GitWorkspaceManager {
    * writes that base commit as one bundle under the run's directory. Only the bundle and a record
    * with its digest leave this function. The source tree is read, never checked out or written.
    */
-  async prepare(input: { repository: string; runId: string; branch: string; baseBranch?: string | undefined }): Promise<PreparedRun> {
+  async prepare(input: {
+    repository: string;
+    runId: string;
+    branch: string;
+    baseBranch?: string | undefined;
+    /** A follow-up's start: the pull request branch, which must still be at this commit. */
+    pullRequestHead?: { branch: string; sha: string };
+  }): Promise<PreparedRun> {
     const source = this.sourceWorkspaces[input.repository];
     if (source === undefined) throw new Error(`No workspace mapping for repository ${input.repository}`);
     await verifyWorkspaceRepository(source, input.repository);
     const target = this.pathForRun(input.runId);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     await chmod(this.root, 0o700);
-    return prepareBaseBundle({ repositoryDirectory: source, remote: "origin", repository: input.repository, target, baseBranch: input.baseBranch });
+    return prepareBaseBundle({
+      repositoryDirectory: source,
+      remote: "origin",
+      repository: input.repository,
+      target,
+      baseBranch: input.pullRequestHead?.branch ?? input.baseBranch,
+      ...(input.pullRequestHead === undefined ? {} : { expectedSha: input.pullRequestHead.sha }),
+    });
   }
 }
 
@@ -200,6 +225,8 @@ export async function prepareBaseBundle(input: {
   repository: string;
   target: string;
   baseBranch?: string | undefined;
+  /** When set, the fetched branch must be at this commit, or nothing is prepared (PullRequestHeadMovedError). */
+  expectedSha?: string;
 }): Promise<PreparedRun> {
   const { repositoryDirectory: source, remote, target } = input;
   await rm(target, { recursive: true, force: true });
@@ -209,6 +236,9 @@ export async function prepareBaseBundle(input: {
     await executeFile("git", ["-C", source, "fetch", "--quiet", "--no-tags", remote, `refs/heads/${baseBranch}`]);
     const baseSha = (await executeFile("git", ["-C", source, "rev-parse", "--verify", "FETCH_HEAD^{commit}"])).trim();
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) throw new Error("Base branch did not resolve to a commit");
+    if (input.expectedSha !== undefined && baseSha !== input.expectedSha) {
+      throw new PullRequestHeadMovedError("The pull request branch moved after the follow-up was dispatched");
+    }
 
     const baseRepository = join(target, "base.git");
     await executeFile("git", ["init", "--quiet", "--bare", "--template=", baseRepository]);
@@ -234,6 +264,11 @@ export async function prepareBaseBundle(input: {
     await rm(target, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Follow-up ledgers of one mode: one file per autopilot pull request. */
+export function ledgerDirectory(dataDirectory: string, mode: "production" | "shadow"): string {
+  return join(dataDirectory, mode, "pull-requests");
 }
 
 export function composeController(config: ControllerConfig, shadowMode = false): ControllerSystem {
@@ -289,12 +324,20 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     shadowMode,
   });
   const runner = new PreparingRunnerLauncher(staged, workspaceManager);
+  const followUpPolicy = config.followUp ?? defaultFollowUpPolicy(config.limits.max_usd);
   const repositoryConfigs = new RepositoryConfigTable(
     new GitHubRepositoryConfigSource({ token: controllerToken }),
     config.repositories,
     config.limits,
     config.maxConcurrentRuns,
+    followUpPolicy,
   );
+  // A shadow run opens no pull request, so it has none to follow up.
+  const followUps = shadowMode ? undefined : {
+    ledger: new FileFollowUpLedgerStore(ledgerDirectory(config.dataDirectory, modeDirectory)),
+    pullRequests: new GitHubPullRequestSource({ repositories: config.repositories, token: controllerToken }),
+    policy: followUpPolicy,
+  };
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
     issue,
@@ -313,6 +356,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     }),
     modelDataPolicy: (repository) => config.repositoryModelDataPolicies[repository],
     repositoryConfig: (repository) => repositoryConfigs.get(repository),
+    ...(followUps === undefined ? {} : { followUps }),
     createRunId: randomUUID,
   });
   return { controller, pullRequestPolicy: branchProtection, repositoryConfigs, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
@@ -393,7 +437,10 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
           verifyImages: dependencies.verifyImages ?? defaultVerifyImages,
           hostResources: dependencies.hostResources ?? defaultHostResources,
         }));
-        stdout.write(renderStatusReport({ records: scan.records, now: now(), emergencyStop: stop, gate }));
+        const haltedPullRequests = (await new FileFollowUpLedgerStore(ledgerDirectory(config.dataDirectory, "production")).list())
+          .filter((ledger) => ledger.halted !== undefined && ledger.closed === undefined)
+          .map((ledger) => ({ repository: ledger.repository, number: ledger.number, reason: ledger.halted!.reason }));
+        stdout.write(renderStatusReport({ records: scan.records, now: now(), emergencyStop: stop, gate, haltedPullRequests }));
       }
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "stop") {
@@ -656,7 +703,9 @@ async function gatedTick(system: ControllerSystem, config: ControllerConfig, env
     if (resolution.ok) addTarget(repository, resolution.base_branch);
   }
   for (const record of beforeDispatch.records) {
-    if (record.state === "retry_wait" && record.request !== undefined) {
+    // An unfinished follow-up pushes to a pull request whose base it pinned at dispatch; that base is gated like a retry's.
+    const unfinishedFollowUp = record.kind === "follow_up" && isUnfinished(record);
+    if ((record.state === "retry_wait" || unfinishedFollowUp) && record.request !== undefined) {
       addTarget(record.request.task.repository, record.request.workspace.base_branch ?? LEGACY_PULL_REQUEST_BASE);
     }
   }

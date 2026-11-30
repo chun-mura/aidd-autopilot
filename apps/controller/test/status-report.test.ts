@@ -168,3 +168,26 @@ describe("display helpers", () => {
     expect(displayWidth(truncateDisplay("理由理由理由", 5))).toBeLessThanOrEqual(5);
   });
 });
+
+describe("renderStatusReport follow-ups", () => {
+  const followUp = (runId: string, state: RunRecord["state"]): RunRecord => record({
+    run_id: runId,
+    state,
+    kind: "follow_up",
+    follow_up: { pull_request: { number: 12, url: "u" }, origin_run_id: "run-1", head_sha: "a".repeat(40), trigger: { event_ids: [], review_ids: [] } },
+    ...withTask("owner/repo", 7),
+  });
+
+  it("counts follow-ups, names halted pull requests, and shows a follow-up's pull request as its target", () => {
+    const text = render([followUp("run-2", "running"), followUp("run-3", "succeeded")], {
+      haltedPullRequests: [{ repository: "owner/repo", number: 9, reason: "max_runs" }],
+    });
+
+    expect(text).toContain("follow-up: 実行中・待ち 1 / 合計 2 / 止まった PR: owner/repo#9 (max_runs)");
+    expect(text).toContain("owner/repo PR #12");
+  });
+
+  it("prints no follow-up line when there is nothing to report", () => {
+    expect(render([record({ run_id: "run-1", state: "running", ...withTask("owner/repo", 1) })])).not.toContain("follow-up:");
+  });
+});
