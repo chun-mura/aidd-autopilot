@@ -75,7 +75,7 @@ export function diagnoseDesignReviewArtifact(value: unknown): FieldFailure[] {
   return [
     ...requireBoolean(value, "critical", "critical"),
     ...requireStringArray(value, "findings", "findings"),
-    ...(value.critical === false || value.split_needed !== undefined ? requireBoolean(value, "split_needed", "split_needed") : []),
+    ...requireBoolean(value, "split_needed", "split_needed"),
   ];
 }
 

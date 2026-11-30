@@ -19,9 +19,9 @@ describe("validateFailureDiagnostics", () => {
     expect(failures).toEqual([{ field: "details", reason: "tool_markup" }]);
   });
 
-  it("names a missing split_needed only on the final design review", () => {
+  it("names a missing split_needed in any design-review round", () => {
     expect(diagnoseDesignReviewArtifact({ critical: false, findings: [] })).toEqual([{ field: "split_needed", reason: "missing" }]);
-    expect(diagnoseDesignReviewArtifact({ critical: true, findings: ["x"] })).toEqual([]);
+    expect(diagnoseDesignReviewArtifact({ critical: true, findings: ["x"] })).toEqual([{ field: "split_needed", reason: "missing" }]);
   });
 
   it("reports an unidentified failure rather than an empty list when no field was named", () => {

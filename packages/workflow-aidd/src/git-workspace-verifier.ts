@@ -59,7 +59,8 @@ function isSafeRelativePath(cwd: string, path: string): boolean {
 
 async function git(cwd: string, arguments_: string[]): Promise<string> {
   return new Promise((resolveOutput, reject) => {
-    execFile("git", arguments_, { cwd }, (error, stdout, stderr) => {
+    // Replacement refs (git replace) would let the workspace show other commits than the branch bundle carries.
+    execFile("git", ["--no-replace-objects", ...arguments_], { cwd }, (error, stdout, stderr) => {
       if (error !== null) reject(new Error(stderr.trim() || error.message));
       else resolveOutput(stdout);
     });

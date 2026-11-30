@@ -206,6 +206,59 @@ describe("ingestRun", () => {
     expect(reasonsOf(await expectReject(run))).toContain("bundle-missing");
   });
 
+  describe("split_proposed", () => {
+    const doc = "docs/design/large.md";
+    const split = { status: "split_proposed" as const, resultArtifacts: { doc_path: doc } };
+
+    it("accepts a branch that only adds the named design document", async () => {
+      const run = await produceRun({ roots, ...split, branchFiles: { [doc]: "design\n" } });
+
+      const report = await ingestRun(optionsFor(run));
+
+      expect(report).toMatchObject({ verdict: "accept", reasons: [] });
+    });
+
+    it.each([
+      ["commits code with the design document", { [doc]: "design\n", "src/feature.ts": "code\n" }, doc],
+      ["only changes code", { "src/feature.ts": "code\n" }, doc],
+      ["adds a document outside docs/design/", { "docs/large.md": "design\n" }, "docs/large.md"],
+      ["adds a different document than it names", { "docs/design/other.md": "design\n" }, doc],
+      ["modifies an existing document", { "docs/design/base.md": "changed\n" }, "docs/design/base.md"],
+    ])("rejects a branch that %s", async (_description, branchFiles, docPath) => {
+      const run = await produceRun({
+        roots,
+        status: "split_proposed",
+        resultArtifacts: { doc_path: docPath },
+        baseFiles: { "docs/design/base.md": "base\n" },
+        branchFiles,
+      });
+
+      expect(reasonsOf(await expectReject(run))).toContain("split-not-design-only");
+    });
+
+    it("rejects code added in one commit and removed in a later one", async () => {
+      const run = await produceRun({
+        roots,
+        ...split,
+        branchFiles: { "src/feature.ts": "code\n", [doc]: "design\n" },
+        branchSteps: [{ path: "src/feature.ts", remove: true }],
+      });
+
+      expect(reasonsOf(await expectReject(run))).toContain("split-not-design-only");
+    });
+
+    it("rejects code commits that a replacement ref disguises as the design document", async () => {
+      const run = await produceRun({
+        roots,
+        ...split,
+        branchFiles: { "src/feature.ts": "code\n", [doc]: "design\n" },
+        replaceTipWithOnly: doc,
+      });
+
+      expect(reasonsOf(await expectReject(run))).toContain("split-not-design-only");
+    });
+  });
+
   it("rejects a split_proposed run whose bundle is missing", async () => {
     const run = await produceRun({ roots, status: "split_proposed", omitBundle: true });
 

@@ -133,6 +133,23 @@ describe("GitWorkspaceVerifier.verifyDesignDocumentOnlyChange", () => {
       .resolves.toBe(false);
   });
 
+  it("ignores a replacement ref that disguises code commits as the design document", async () => {
+    const { repository, base } = await repositoryWithBase();
+    const branch = (await git(repository, ["branch", "--show-current"])).trim();
+    await commitFile(repository, "src/feature.ts", "code\n");
+    await commitFile(repository, "docs/design/new.md", "new\n");
+    const tip = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["checkout", "-q", "-b", "fake", base]);
+    await commitFile(repository, "docs/design/new.md", "new\n");
+    const fake = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["checkout", "-q", branch]);
+    await git(repository, ["replace", tip, fake]);
+    expect(await git(repository, ["diff", "--name-status", `${base}...HEAD`])).toBe("A\tdocs/design/new.md\n");
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base, path: "docs/design/new.md" }))
+      .resolves.toBe(false);
+  });
+
   it("rejects a base that does not resolve to a commit", async () => {
     const { repository } = await repositoryWithBase();
     await commitFile(repository, "docs/design/new.md", "new\n");

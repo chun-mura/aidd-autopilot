@@ -289,7 +289,7 @@ async function runDesign(
   await verifyDesignDocument(request, generated.doc_path);
   for (let reviewNumber = 1; reviewNumber <= maxDesignReviews; reviewNumber += 1) {
     const review = await execute(`design-review-${reviewNumber}`, 120, isDesignReviewArtifact, diagnoseDesignReviewArtifact);
-    if (!review.critical) return { status: "approved", doc_path: generated.doc_path, split_needed: review.split_needed === true };
+    if (!review.critical) return { status: "approved", doc_path: generated.doc_path, split_needed: review.split_needed };
     if (reviewNumber <= maxDesignFixes) {
       await execute(`design-fix-${reviewNumber}`, 120, isDesignFixArtifact, diagnoseDesignFixArtifact);
       await verifyDesignDocument(request, generated.doc_path);
@@ -465,8 +465,8 @@ interface TriageArtifact {
   summary: string;
 }
 interface DesignDocumentArtifact { doc_path: string; }
-/** split_needed is read only from the final review (critical false), so it is required there and ignored before. */
-interface DesignReviewArtifact { critical: boolean; findings: string[]; split_needed?: boolean; }
+/** split_needed is required in every round but read only from the final review (critical false). */
+interface DesignReviewArtifact { critical: boolean; findings: string[]; split_needed: boolean; }
 interface DesignFixArtifact { fixed: boolean; }
 interface ImplementationArtifact { summary: string; }
 interface VerificationArtifact { status: "pass" | "fail"; details: string; checks: string[]; }
@@ -482,8 +482,7 @@ export function isTriageArtifact(value: unknown): value is TriageArtifact {
 export function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
 export function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact {
   return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings)
-    && (value.critical || typeof value.split_needed === "boolean")
-    && (value.split_needed === undefined || typeof value.split_needed === "boolean");
+    && typeof value.split_needed === "boolean";
 }
 export function isDesignFixArtifact(value: unknown): value is DesignFixArtifact { return isRecord(value) && typeof value.fixed === "boolean"; }
 export function isImplementationArtifact(value: unknown): value is ImplementationArtifact { return isRecord(value) && isString(value.summary); }

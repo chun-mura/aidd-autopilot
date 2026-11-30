@@ -78,8 +78,9 @@ design-review のプロンプトに、上の目安をそのまま書く。
 {"critical": false, "findings": [], "split_needed": true}
 ```
 
-`split_needed` は `critical: false` のときだけ boolean 必須 (`critical: true` の途中のラウンドでは見ない)。
-既存の型ガード `isDesignReviewArtifact` と `assets/prompts/design-review.md` の返却形を合わせて直す。
+`split_needed` はすべてのラウンドで boolean 必須とし、読むのは `critical: false` の最後のラウンドだけにする。
+出力 schema に条件付きのキーワード (`if`/`then`) を使わないため (`claude --json-schema` での対応が未確認)。
+既存の型ガード `isDesignReviewArtifact`、出力 schema と `assets/prompts/design-review.md` の返却形を合わせて直す。
 
 ### 止める条件
 
@@ -121,9 +122,10 @@ RunRecord にも `base_sha` として残る。PR の base は `succeeded` と同
 2〜4 が外れたまま返すと、controller の PR 作成が差分なしで恒久的に失敗するか、設計書以外の変更が「設計書 PR」として出るため、ここで止める。
 clean であることは 2 で確かめる (既存の `inspectLocalWorkspace` を別に呼ばない)。
 
-**残るリスク**: 3・4 は commit id で比べるので、ref を動かしてすり抜けることはできない。workflow は agent stage で
-モデルと同じ権限で動くので、検査の実行自体を妨げられる可能性は残る。その場合も ingest stage の検査
-(自動実行されるパスとシンボリックリンクの拒否、base の子孫であること) は別のコンテナで効き、設計書 PR は人がレビューする。
+**この検査は信頼の境界ではない**: workflow は agent stage でモデルと同じ権限で動く。base を commit id にしても、
+モデルは `git replace` で HEAD 側の commit を差し替えて見せる (`git diff` は設計書だけを示し、bundle と push は
+実際のコードの commit を運ぶ) ことや、検査の実行自体を妨げることができる。ここでの検査は早めに止めるためのもので
+(`--no-replace-objects` で置き換えを無視する)、強制は下記「Runner の変更」の ingest stage が行う。
 PR 作成が恒久的に失敗しても、前提条件のとおり、その run だけの失敗にとどまる。
 
 **`WorkspaceVerifier` の変更**: port (`packages/workflow-aidd/src/workspace-verifier.ts`) は `inspectLocal` と
@@ -137,12 +139,18 @@ PR にするので、`succeeded` と同じ扱いにする。
 
 - `packages/runner/src/runner.ts` の `withBranchBundle`: commit の無い `split_proposed` は `succeeded` と同じく
   `blocked` (`no_branch_commits`) に変える
-- `packages/runner/src/ingest.ts`: `split_proposed` も bundle を必須にする (`bundle-missing`)
+- `packages/runner/src/ingest.ts`: `split_proposed` も bundle を必須にする (`bundle-missing`)。さらに、別のコンテナで
+  検証済みの bundle と controller が固定した base について、`base..tip` のすべての commit が触るパスが result の
+  `doc_path` ただ1つで、それが `^docs/design/[a-z0-9][a-z0-9._-]{0,99}\.md$` に一致し、最終の差分が
+  その新規追加1件 (`A`) だけであることを確かめる。外れたら拒否する (`split-not-design-only`)。
+  途中の commit で足して後で消したコードも、merge すると履歴に入るので拒否する
+- `packages/runner/src/git.ts`: runner のすべての git 呼び出しに `GIT_NO_REPLACE_OBJECTS=1` を付け、置き換え ref を無視する
+  (ingest の scratch リポジトリには bundle の1本の branch ref しか取り込まないので、`refs/replace` はもともと入らない)
 - `packages/platform-docker/src/staged-runner.ts`: `split_proposed` も bundle が無ければ恒久的な失敗にし、
   bundle を publish stage で push する
 - `packages/runner/src/cli.ts`: `AIDD_RUNNER_BASE_SHA` を workflow プロセスに渡す (上記「返す直前の検査」)
 
-ingest の検査 (自動実行されるパス・シンボリックリンク・サイズ) は status によらず同じで、変えない。
+ingest のその他の検査 (自動実行されるパス・シンボリックリンク・サイズ) は status によらず同じで、変えない。
 
 ## 契約の変更 (`packages/contracts`)
 
@@ -297,6 +305,8 @@ enum 検査) で拒否し、その run を blocked にする。未知の値を�
   - PR 作成後・コメント後・ラベル置換前の各時点で止まった後の再実行で、PR とコメントを二重に作らない
 - adapter (fake transport): `aidd:split-proposed` の付いた Issue を `listQueued` が拾わない、`markSplitProposed` の冪等性
 - runner: commit の無い `split_proposed` が `blocked` になる、ingest が bundle の無い `split_proposed` を拒否する、
+  ingest が設計書の新規追加1件以外 (コードの同梱、途中の commit で足して消したコード、`docs/design/` の外、
+  既存の書き換え、`git replace` で設計書だけに見せかけた commit) を拒否する、
   staged runner が `split_proposed` の bundle を publish する
 - e2e: L で split_proposed になる fixture を追加する
 

@@ -206,7 +206,8 @@ triage の L だけでは止めない (設計を実施させ、分割の要否�
 - 分割せずに進める場合: `aidd:size-L` が理由なら `aidd:split-proposed` と `aidd:size-L` を外してから `aidd:run` を付ける。
   design-review の判定が理由なら設計書 PR を閉じ、人が実装する (付け直しても同じ設計なら再び分割と判定される)
 - 設計書のブランチが設計書の新規追加1件だけでない場合 (他のファイルを含む、既存の設計書を書き換えただけ) は
-  `aidd:blocked` (`design_doc_not_added`) になる
+  `aidd:blocked` (`design_doc_not_added`) になる。agent と別のコンテナの ingest stage も、検証済みの bundle で同じこと
+  (どの commit も設計書以外に触れないこと) を確かめ、外れた branch は push しない
 
 設計は `docs/superpowers/specs/2026-11-17-split-child-issues-design.md`。
 

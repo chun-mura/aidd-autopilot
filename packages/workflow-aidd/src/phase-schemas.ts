@@ -58,11 +58,10 @@ const designGenerateSchema: JsonSchema = {
 
 const designReviewSchema: JsonSchema = {
   type: "object",
-  required: ["critical", "findings"],
+  // split_needed is required in every round, without conditional keywords (claude --json-schema support for
+  // if/then is unverified). The workflow reads it only from the final round (critical false).
+  required: ["critical", "findings", "split_needed"],
   properties: { critical: { type: "boolean" }, findings: stringArray, split_needed: { type: "boolean" } },
-  // The final review (critical false) decides whether the Issue is split, so it must say so.
-  if: { properties: { critical: { const: false } }, required: ["critical"] },
-  then: { required: ["split_needed"] },
 };
 
 const designFixSchema: JsonSchema = {

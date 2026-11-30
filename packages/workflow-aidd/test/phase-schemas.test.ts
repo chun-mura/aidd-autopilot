@@ -55,7 +55,7 @@ const phaseCases: Array<{ phase: string; guard: (value: unknown) => boolean; val
     valid: [
       { critical: false, findings: [], split_needed: false },
       { critical: false, findings: [], split_needed: true },
-      { critical: true, findings: ["指摘"] },
+      { critical: true, findings: ["指摘"], split_needed: false },
       { critical: true, findings: ["指摘"], split_needed: true },
     ],
     invalid: [
@@ -63,6 +63,7 @@ const phaseCases: Array<{ phase: string; guard: (value: unknown) => boolean; val
       { critical: false, findings: [1], split_needed: false }, { critical: false, findings: "none", split_needed: false },
       { critical: false, findings: [] }, { critical: false, findings: [], split_needed: "yes" },
       { critical: true, findings: [], split_needed: "yes" },
+      { critical: true, findings: ["指摘"] },
     ],
   },
   {

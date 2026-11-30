@@ -175,11 +175,11 @@ describe("aiddWorkflow", () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/change.md" }),
-      "design-review-1": json({ critical: true, findings: ["first"] }),
+      "design-review-1": json({ critical: true, findings: ["first"], split_needed: false }),
       "design-fix-1": json({ fixed: true }),
-      "design-review-2": json({ critical: true, findings: ["second"] }),
+      "design-review-2": json({ critical: true, findings: ["second"], split_needed: false }),
       "design-fix-2": json({ fixed: true }),
-      "design-review-3": json({ critical: true, findings: ["third"] }),
+      "design-review-3": json({ critical: true, findings: ["third"], split_needed: false }),
     });
 
     const result = await aiddWorkflow(request(executor), async () => undefined);
@@ -620,7 +620,7 @@ describe("phase output schemas", () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/example.md" }),
-      "design-review-1": json({ critical: true, findings: ["指摘"] }),
+      "design-review-1": json({ critical: true, findings: ["指摘"], split_needed: false }),
       "design-fix-1": json({ fixed: true }),
       "design-review-2": json({ critical: false, findings: [], split_needed: false }),
       implement: json({ summary: "実装しました" }),
@@ -844,11 +844,11 @@ describe("split proposal", () => {
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_design_review_1_artifact" } });
   });
 
-  it("does not require split_needed from a design review that reports a critical finding", async () => {
+  it("reads split_needed only from the final design review", async () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "M", needs_design: true, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/large.md" }),
-      "design-review-1": json({ critical: true, findings: ["first"] }),
+      "design-review-1": json({ critical: true, findings: ["first"], split_needed: false }),
       "design-fix-1": json({ fixed: true }),
       "design-review-2": json({ critical: false, findings: [], split_needed: true }),
     });

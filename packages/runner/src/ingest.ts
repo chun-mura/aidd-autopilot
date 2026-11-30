@@ -48,6 +48,12 @@ export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
   ".aidd/autopilot.json",
 ];
 
+/**
+ * A split proposal's branch becomes a pull request that a human reads as a design document, so it may add
+ * that one document under docs/design/ and nothing else. Same pattern as the workflow's own check.
+ */
+const SPLIT_DESIGN_DOCUMENT = /^docs\/design\/[a-z0-9][a-z0-9._-]{0,99}\.md$/;
+
 export const DEFAULT_INGEST_LIMITS: IngestLimits = {
   maxTotalBytes: 64 * 1024 * 1024,
   maxFiles: 64,
@@ -231,7 +237,8 @@ async function verify(
   if (bundleBytes === undefined) {
     return { status: runResult.status, tip: null, commits: 0, counts, contents };
   }
-  const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons);
+  const splitDocument = runResult.status === "split_proposed" ? runResult.artifacts.doc_path ?? "" : undefined;
+  const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons, splitDocument);
   if (reasons.length > 0) throw new Rejection(reasons[0]!);
   return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents };
 }
@@ -374,6 +381,8 @@ async function verifyBundle(
   budget: Budget,
   scratch: string,
   reasons: string[],
+  /** Set for a split_proposed result: the only path the branch may touch, and it must add it. */
+  splitDocument?: string,
 ): Promise<BundleVerification> {
   // Re-write the bytes we digested into the scratch area, so the verified copy is the copied copy.
   const bundlePath = join(scratch, BUNDLE_FILE);
@@ -423,6 +432,7 @@ async function verifyBundle(
 
   // Every commit is checked, not only the final diff. A path added by one commit and removed by a later
   // one is absent from base..tip, yet the earlier commit still carries it into any checkout or merge.
+  const touched = new Set<string>();
   const commitIds = (await git(["rev-list", "--reverse", `${options.base}..${tip}`])).stdout
     .split("\n")
     .filter((line) => line.length > 0);
@@ -436,12 +446,22 @@ async function verifyBundle(
       const newMode = meta.split(" ")[1];
       index += 1;
       const path = raw[index] ?? "";
+      touched.add(path);
       const problem = gitPathProblem(path);
       if (problem !== undefined) reasons.push(problem);
       if (matchesAnyPattern(path, limits.autoExecPaths)) reasons.push(`auto-exec-path:${path}`);
       // A symbolic link in the branch is refused: a host checkout of it can point at any file on the
       // host, such as /etc/passwd or the output volume.
       if (newMode === "120000") reasons.push(`symlink:${path}`);
+    }
+  }
+  if (splitDocument !== undefined) {
+    // Every commit, not only the net diff: a commit that adds code and a later one that removes it would
+    // still carry the code into the history of the merged pull request.
+    const finalChange = (await git(["diff", "--name-status", "--no-renames", "-z", options.base, tip])).stdout;
+    if (!SPLIT_DESIGN_DOCUMENT.test(splitDocument) || touched.size !== 1 || !touched.has(splitDocument)
+      || finalChange !== `A\0${splitDocument}\0`) {
+      reasons.push("split-not-design-only");
     }
   }
   return { tip, commits };
