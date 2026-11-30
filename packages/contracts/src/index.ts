@@ -15,6 +15,8 @@ export {
   ALWAYS_HIGH_RISK_PATHS,
   cliResultSubtypes,
   cliStopReasons,
+  MAX_FOLLOW_UP_FINDING_BODY,
+  MAX_FOLLOW_UP_FINDINGS,
   repositoryConfigSchema,
   reviewRiskSchema,
   riskAssessmentSchema,

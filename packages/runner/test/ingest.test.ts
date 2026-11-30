@@ -228,6 +228,14 @@ describe("ingestRun", () => {
     expect(reasonsOf(await expectReject(run))).toContain("bundle-missing");
   });
 
+  it("accepts a no_changes run without a bundle and rejects one that carries a bundle", async () => {
+    const empty = await produceRun({ roots, status: "no_changes", omitBundle: true });
+    expect(await ingestRun(optionsFor(empty))).toMatchObject({ verdict: "accept", status: "no_changes", tip: null });
+
+    const withBundle = await produceRun({ roots, status: "no_changes" });
+    expect(reasonsOf(await expectReject(withBundle))).toContain("bundle-unexpected");
+  });
+
   describe("split_proposed", () => {
     const doc = "docs/design/large.md";
     const split = { status: "split_proposed" as const, resultArtifacts: { doc_path: doc } };

@@ -257,6 +257,11 @@ interface RunContext {
   stageLogs: StageLog[];
   /** Credentials issued for this run only. Kept out of arguments and redacted like the configured ones. */
   secrets: string[];
+  /**
+   * Set for a follow-up, which adds commits to an existing pull request branch from its pinned head (the base
+   * commit here). Only a succeeded result is published, and only if the remote branch is still at that head.
+   */
+  followUp: boolean;
 }
 
 interface StageSpec {
@@ -346,6 +351,9 @@ export class StagedDockerRunner implements RunnerLauncher {
   private async start(request: RunRequest): Promise<LaunchedRun> {
     const workingDirectory = resolve(request.workspace.working_dir ?? "");
     const prepared = await readPreparedBase(workingDirectory, request.task.repository);
+    if (request.follow_up !== undefined && prepared.base_sha !== request.follow_up.head_sha) {
+      throw new Error("Prepared base is not the pinned pull request head");
+    }
     await writeContainerRequest(workingDirectory, request);
 
     const resourceId = resourceRunIdFor(request.run_id);
@@ -366,6 +374,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       highRiskPaths: request.review_risk?.high_risk_paths ?? [],
       stageLogs: [],
       secrets: [],
+      followUp: request.kind === "follow_up",
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -518,8 +527,10 @@ export class StagedDockerRunner implements RunnerLauncher {
       throw new PermanentRunnerError(`${verified.status} result has no verified branch bundle`);
     }
     // Only a verified branch with commits is published; a blocked result publishes its WIP branch
-    // only when the bundle itself was accepted.
-    if (!this.options.shadowMode && bundlePresent && (opensPullRequest || verified.status === "blocked")) {
+    // only when the bundle itself was accepted. A follow-up's branch is an open pull request under review,
+    // so only its succeeded result is published there; no_changes never has a bundle.
+    const publishable = opensPullRequest || (!context.followUp && verified.status === "blocked");
+    if (!this.options.shadowMode && bundlePresent && publishable) {
       if (report.tip === undefined) throw new PermanentRunnerError("Ingest accepted a bundle without a tip");
       await this.publish(context, verifiedDirectory, report.tip);
     }
@@ -669,6 +680,7 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--bundle", `${CONTAINER_PUBLISH}/${BRANCH_BUNDLE_FILE}`,
         "--branch", context.branch,
         "--expected-tip", tip,
+        ...(context.followUp ? ["--expected-remote-tip", context.baseSha] : []),
         "--remote", remote,
         ...testingArguments,
       ],

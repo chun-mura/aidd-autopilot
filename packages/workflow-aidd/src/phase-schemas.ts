@@ -117,7 +117,37 @@ const reviewSchema: JsonSchema = {
   },
 };
 
+/**
+ * A follow-up's answer to each review finding. Every rationale is posted on the pull request, so it gets the
+ * published-text check whatever the status; a fixed finding cites the commits that fixed it.
+ */
+const followUpDispositionSchema: JsonSchema = {
+  type: "object",
+  required: ["finding_id", "status"],
+  properties: {
+    finding_id: { type: "string", pattern: findingIdPattern },
+    status: { enum: ["fixed", "deferred", "rejected"] },
+    evidence: { type: "array", minItems: 1, items: { type: "string", pattern: "^[0-9a-f]{7,64}$" } },
+    rationale: publishedText,
+  },
+  allOf: [
+    { if: { properties: { status: { const: "fixed" } }, required: ["status"] }, then: { required: ["evidence"] } },
+    { if: { properties: { status: { enum: ["deferred", "rejected"] } }, required: ["status"] }, then: { required: ["rationale"] } },
+  ],
+};
+
+const followUpSchema: JsonSchema = {
+  type: "object",
+  required: ["dispositions", "summary"],
+  properties: {
+    // One per finding id the request names; the guard checks the ids against the request.
+    dispositions: { type: "array", items: followUpDispositionSchema },
+    summary: publishedText,
+  },
+};
+
 const phaseSchemas: Record<string, JsonSchema> = {
+  "follow-up": followUpSchema,
   triage: triageSchema,
   "design-generate": designGenerateSchema,
   "design-review": designReviewSchema,

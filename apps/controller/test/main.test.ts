@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RepositoryConfigResolution, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
+import { Controller, FileRunStore, PullRequestHeadMovedError, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RepositoryConfigResolution, type RunnerLauncher, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
@@ -168,6 +168,16 @@ describe("controller configuration", () => {
     await expect(loadConfig(await configFile({
       repository_model_data_policies: { "owner/repo": { ...modelDataPolicy(), extra: true } },
     }))).rejects.toThrow("extra");
+  });
+
+  it("defaults the follow-up policy from the task budget and validates a declared one", async () => {
+    await expect(loadConfig(await configFile({ max_usd_per_task: 4 }))).resolves.toMatchObject({
+      followUp: { review: true, max_runs_per_pull_request: 3, max_usd_per_pull_request: 4, max_consecutive_failures: 2, poll_interval_seconds: 300 },
+    });
+    await expect(loadConfig(await configFile({ follow_up: { review: false, max_runs_per_pull_request: 1, poll_interval_seconds: 60 } })))
+      .resolves.toMatchObject({ followUp: { review: false, max_runs_per_pull_request: 1, poll_interval_seconds: 60 } });
+    await expect(loadConfig(await configFile({ follow_up: { max_runs_per_pull_request: 0 } }))).rejects.toThrow("follow_up.max_runs_per_pull_request");
+    await expect(loadConfig(await configFile({ follow_up: { ci: true } }))).rejects.toThrow("follow_up has unknown key: ci");
   });
 
   it("rejects unknown top-level configuration keys", async () => {
@@ -664,6 +674,40 @@ describe("production command gate", () => {
     expect(calls).toEqual(expected);
   });
 
+  it("checks the ruleset of the base branch an unfinished follow-up pinned", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-follow-up-")));
+    temporaryDirectories.push(directory);
+    const config = controllerConfigAt(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    await mkdir(stateDirectory, { recursive: true });
+    await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
+    await writeFile(join(stateDirectory, "follow-up.json"), JSON.stringify({
+      run_id: "run-follow-up",
+      kind: "follow_up",
+      state: "queued",
+      state_changed_at: "2026-08-01T00:00:01.000Z",
+      runner_cleanup_completed: false,
+      request: { task: { repository: "owner/repo" }, workspace: { base_branch: "release" } },
+    }));
+    const calls: string[] = [];
+
+    const exitCode = await runCli(["tick"], {
+      load: async () => config, verifyImages: imagesPinned, hostResources: hostFits,
+      workers: async () => undefined,
+      compose: () => ({
+        controller: { advance: async () => undefined, dispatch: async () => { calls.push("dispatch"); return []; } } as never,
+        pullRequestPolicy: { assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); } },
+        repositoryConfigs: { load: async () => new Map<string, RepositoryConfigResolution>([["owner/repo", { ok: true, base_branch: "main", limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 }, blob_sha: null }]]) },
+        stateDirectory,
+      }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(calls.sort()).toEqual(["dispatch", "protect:owner/repo:main", "protect:owner/repo:release"]);
+  });
+
   it("refuses a RunRecord that lacks state_changed_at instead of crashing the ordering", async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-untimed-record-")));
     temporaryDirectories.push(directory);
@@ -1114,6 +1158,31 @@ describe("filesystem and repository boundaries", () => {
     const prepared = await prepareBaseBundle({ repositoryDirectory: repository, remote, repository: "owner/repo", target, baseBranch: "develop" });
 
     expect(prepared).toEqual({ directory: target, baseSha: developSha });
+  });
+
+  it("prepares a follow-up from the pull request branch only while it is at the pinned head", async () => {
+    const remote = await mkdtemp(join(tmpdir(), "aidd-controller-remote-"));
+    const repository = await mkdtemp(join(tmpdir(), "aidd-controller-source-"));
+    const worktreeRoot = await mkdtemp(join(tmpdir(), "aidd-controller-worktrees-"));
+    temporaryDirectories.push(remote, repository, worktreeRoot);
+    await run("git", ["init", "-b", "main", remote]);
+    await run("git", ["-C", remote, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "base"]);
+    await run("git", ["-C", remote, "switch", "-c", "aidd/owner-repo-issue-7-run-1"]);
+    await run("git", ["-C", remote, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "pr"]);
+    const head = (await execText("git", ["-C", remote, "rev-parse", "HEAD"])).trim();
+    await run("git", ["-C", remote, "switch", "main"]);
+    await run("git", ["init", "-b", "main", repository]);
+    const target = join(worktreeRoot, "run-2");
+
+    await expect(prepareBaseBundle({
+      repositoryDirectory: repository, remote, repository: "owner/repo", target, baseBranch: "aidd/owner-repo-issue-7-run-1", expectedSha: head,
+    })).resolves.toEqual({ directory: target, baseSha: head });
+
+    const moved = prepareBaseBundle({
+      repositoryDirectory: repository, remote, repository: "owner/repo", target, baseBranch: "aidd/owner-repo-issue-7-run-1", expectedSha: "e".repeat(40),
+    });
+    await expect(moved).rejects.toBeInstanceOf(PullRequestHeadMovedError);
+    await expect(stat(target)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("prepares a fixed base bundle of the default branch without writing into the source tree", async () => {

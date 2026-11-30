@@ -11,6 +11,21 @@ afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
+describe("GitWorkspaceVerifier.commitsSince", () => {
+  it("lists the full ids of the commits after base, oldest first, and refuses a base that is not a full id", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const base = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["commit", "--allow-empty", "-m", "one"]);
+    const first = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["commit", "--allow-empty", "-m", "two"]);
+    const second = (await git(repository, ["rev-parse", "HEAD"])).trim();
+
+    await expect(new GitWorkspaceVerifier().commitsSince({ cwd: repository, base })).resolves.toEqual([first, second]);
+    await expect(new GitWorkspaceVerifier().commitsSince({ cwd: repository, base: second })).resolves.toEqual([]);
+    await expect(new GitWorkspaceVerifier().commitsSince({ cwd: repository, base: "HEAD~1" })).rejects.toThrow();
+  });
+});
+
 describe("GitWorkspaceVerifier", () => {
   it("reports the branch, cleanliness, and the commit the branch points at", async () => {
     const repository = await repositoryWithDesignDirectory();

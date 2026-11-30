@@ -254,6 +254,10 @@ async function verify(
   if ((runResult.status === "succeeded" || runResult.status === "split_proposed") && (!contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] === undefined)) {
     reasons.push("bundle-missing");
   }
+  // no_changes means the run added no commit, so it has nothing to publish.
+  if (runResult.status === "no_changes" && (contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] !== undefined)) {
+    reasons.push("bundle-unexpected");
+  }
   const eventsBytes = contents.get(EVENTS_FILE);
   if (eventsBytes !== undefined) validateEvents(eventsBytes, limits, reasons);
   if (reasons.length > 0) throw new Rejection(reasons[0]!);

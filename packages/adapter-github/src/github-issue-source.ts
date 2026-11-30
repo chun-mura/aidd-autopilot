@@ -17,6 +17,7 @@ import {
 import { isRecord, parseRepository } from "./repository.js";
 
 export { GitHubRepositoryConfigSource, REPOSITORY_CONFIG_MAX_BYTES } from "./github-repository-config-source.js";
+export { GitHubPullRequestSource, type GitHubPullRequestSourceOptions } from "./github-pull-request-source.js";
 
 const AGENT_MARKER = "<!-- aidd-autopilot -->";
 const QUESTION_MARKER = "<!-- aidd-autopilot:question -->";

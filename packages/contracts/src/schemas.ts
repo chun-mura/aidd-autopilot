@@ -14,6 +14,44 @@ const maxUsdBySize = {
 /** One deps-stage command. Control characters are refused: each command is passed as one argv entry. */
 const setupCommand = { type: "string", minLength: 1, maxLength: 1000, pattern: "^[^\\u0000-\\u001f\\u007f]+$" } as const;
 const MAX_SETUP_COMMANDS = 20;
+/** A follow-up finding id is copied into replies and idempotency markers, so it is a short token. */
+const followUpFindingId = { type: "string", pattern: "^[A-Za-z0-9_.-]{1,64}$" } as const;
+/** Upper bounds on what a follow-up request carries from GitHub. The controller truncates to these. */
+export const MAX_FOLLOW_UP_FINDINGS = 100;
+export const MAX_FOLLOW_UP_FINDING_BODY = 8000;
+
+/**
+ * What a follow-up run is asked to address on an existing pull request. Every `body` is untrusted text
+ * written on GitHub; the workflow passes it to the model only inside a delimited data block.
+ */
+const followUpSection = {
+  type: "object", additionalProperties: false,
+  required: ["pull_request", "head_sha", "findings"],
+  properties: {
+    pull_request: {
+      type: "object", additionalProperties: false,
+      required: ["number", "url"],
+      properties: { number: { type: "integer", minimum: 1 }, url: nonEmptyString },
+    },
+    /** The pull request head the run starts from. The workspace's base commit, and the remote tip publish expects. */
+    head_sha: { type: "string", pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    findings: {
+      type: "array", maxItems: MAX_FOLLOW_UP_FINDINGS,
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["id", "kind", "body"],
+        properties: {
+          id: followUpFindingId,
+          kind: { enum: ["review", "review_comment"] },
+          author: nonEmptyString,
+          path: nonEmptyString,
+          line: { type: "integer", minimum: 1 },
+          body: { type: "string", maxLength: MAX_FOLLOW_UP_FINDING_BODY },
+        },
+      },
+    },
+  },
+} as const;
 /** One harness verification command, bounded like a setup command: it is run as `sh -c <command>`. */
 const verifyCommand = setupCommand;
 const MAX_VERIFY_COMMANDS = 20;
@@ -55,6 +93,9 @@ export const runRequestSchema = {
   properties: {
     schema_version: { const: 1 },
     run_id: nonEmptyString,
+    /** Absent means "issue". A follow_up run adds commits to an existing autopilot pull request; it carries `follow_up`. */
+    kind: { enum: ["issue", "follow_up"] },
+    follow_up: followUpSection,
     task: {
       type: "object", additionalProperties: false,
       required: ["provider", "repository", "issue_number"],
@@ -144,7 +185,8 @@ export const runResultSchema = {
   required: ["schema_version", "run_id", "status", "finished_at", "artifacts"],
   properties: {
     schema_version: { const: 1 }, run_id: nonEmptyString,
-    status: { enum: ["succeeded", "needs_info", "blocked", "failed", "split_proposed"] },
+    /** `no_changes` is valid only for a follow_up run: every finding was answered without a commit. The controller enforces it. */
+    status: { enum: ["succeeded", "no_changes", "needs_info", "blocked", "failed", "split_proposed"] },
     finished_at: { type: "string", format: "date-time" },
     artifacts: { type: "object", additionalProperties: { type: "string" } },
     manifest: {
@@ -171,6 +213,8 @@ export const artifactDiagnosticFields = [
   "$", "ambiguous", "questions", "size", "needs_design", "design_reason", "summary", "doc_path", "critical", "findings", "split_needed", "findings[]",
   "findings[].finding_id", "findings[].status", "findings[].evidence", "findings[].rationale",
   "fixed", "status", "details", "checks", "pr", "pr.title", "pr.body",
+  "dispositions", "dispositions[]", "dispositions[].finding_id", "dispositions[].status", "dispositions[].evidence",
+  "dispositions[].rationale",
 ] as const;
 export const artifactDiagnosticReasons = [
   "missing", "not_object", "not_string", "not_boolean", "not_array", "not_string_array", "empty",
@@ -271,6 +315,17 @@ export const repositoryConfigSchema = {
       properties: {
         commands: { type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS, items: verifyCommand },
         timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+    /** Follow-up runs on this repository's autopilot pull requests. Values may only narrow the host's. */
+    follow_up: {
+      type: "object", additionalProperties: false,
+      properties: {
+        /** Start a follow-up on a trusted "changes requested" review. Defaults to true. */
+        review: { type: "boolean" },
+        max_runs_per_pull_request: { type: "integer", minimum: 1 },
+        max_usd_per_pull_request: { type: "number", minimum: 0 },
+        max_consecutive_failures: { type: "integer", minimum: 1 },
       },
     },
     review_risk: {
