@@ -487,7 +487,16 @@ run の label が付いたものを全部削除し、残数が 0 であること
 成果物の検査:
 
 - ingest は network なしで動き、symlink・special file・上限超過・圧縮爆弾・不正な JSON・digest 不一致・
-  自動実行されるパス (`.github/workflows/**` など)・0 commit を拒否する。host は成果物を展開も実行もしない
+  自動実行されるパス・0 commit を拒否する。host は成果物を展開も実行もしない
+- 自動実行されるパスの既定は `packages/runner/src/ingest.ts` の `DEFAULT_AUTO_EXEC_PATHS`。CI・エディタ・git hook・
+  Claude Code が人の確認の前に読み込んで実行するもの (`.github/workflows/**`・`.github/actions/**`・`.gitmodules`・
+  `**/.envrc`・`.vscode/**`・`.devcontainer/**`・`.devcontainer.json`・`.husky/**`・`.githooks/**`・`.pre-commit-config.yaml`・`lefthook.yml`・
+  `.lefthook.yml`・`**/.claude/**`・`**/.mcp.json`) と `.aidd/autopilot.json` を含む。パターンは repository root からの
+  path に当てる。`**/` で始まるものはどの深さでも当たる (`packages/x/.claude/settings.json` も拒否する)。サブディレクトリで
+  起動した Claude Code や、そこへ入った direnv がその場所の設定を読み込むため。どの commit で触れても、後の commit で
+  戻しても拒否する。そのため、これらの変更が要る Issue (`.claude/` の hook・command・skill の追加など) は autopilot では
+  処理できない。run は `ingest_rejected: auto-exec-path:<path>` で blocked になるので、人が変更する。読まれるだけの
+  `CLAUDE.md`・`AGENTS.md` は、どの深さでも対象外
 - 成果物 (`data_directory/production/artifacts/<run-id>/`) は、host が O_NOFOLLOW で読み、digest を照合してから使う
 
 ## Egress 制限
