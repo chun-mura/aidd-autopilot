@@ -175,7 +175,11 @@ export class GitHubApp {
       },
       body: JSON.stringify({ repositories, permissions }),
     });
-    // The body of a refusal is never reported: only the status leaves this function.
+    // The body of a refusal is never reported: only the status, and what was asked for, leave this function.
+    if (response.status === 422) {
+      throw new Error(`GitHub App installation token request for ${owner} failed with HTTP 422: the installation has not granted every requested permission (${describePermissions(permissions)}). `
+        + "If the App gained a permission (Actions: Read for automations), approve the new permissions on the installation (GitHub → Settings → Applications → the App → Review request)");
+    }
     if (response.status !== 201) throw new Error(`GitHub App installation token request for ${owner} failed with HTTP ${response.status}`);
     const value = await response.json() as unknown;
     return this.validate(value, owner, repositories, permissions);
@@ -191,9 +195,16 @@ export class GitHubApp {
     if (Date.parse(value.expires_at) <= this.now().getTime()) throw new Error("GitHub App returned an installation token that has already expired");
     const granted = isRecord(value.permissions) ? value.permissions : {};
     const allowed: Record<string, string> = { ...permissions, ...IMPLICIT_PERMISSIONS };
-    const exact = Object.keys(permissions).every((key) => granted[key] === permissions[key])
-      && Object.keys(granted).every((key) => granted[key] === allowed[key]);
-    if (!exact) throw new Error("GitHub App installation token does not carry exactly the requested permissions");
+    const missing = Object.keys(permissions).filter((key) => granted[key] !== permissions[key]);
+    const extra = Object.keys(granted).filter((key) => granted[key] !== allowed[key]);
+    if (missing.length > 0 || extra.length > 0) {
+      const parts = [
+        ...(missing.length === 0 ? [] : [`missing or lower: ${missing.map((key) => `${key}:${permissions[key]}`).join(", ")}`]),
+        ...(extra.length === 0 ? [] : [`not requested: ${extra.join(", ")}`]),
+      ];
+      throw new Error(`GitHub App installation token does not carry exactly the requested permissions (${parts.join("; ")}). `
+        + "Grant the missing permissions to the App and approve them on the installation");
+    }
     const scoped = Array.isArray(value.repositories) ? value.repositories : undefined;
     const scopedNames = scoped?.map((repository) => isRecord(repository) && typeof repository.full_name === "string" ? repository.full_name.toLowerCase() : undefined);
     const expectedNames = new Set(repositories.map((repo) => `${owner}/${repo}`.toLowerCase()));
@@ -206,6 +217,11 @@ export class GitHubApp {
     }
     return { token: value.token, expires_at: value.expires_at };
   }
+}
+
+/** `issues:write, actions:read`: permission names and levels only. */
+function describePermissions(permissions: GitHubPermissions): string {
+  return Object.entries(permissions).map(([key, level]) => `${key}:${level}`).join(", ");
 }
 
 function base64url(text: string): string {

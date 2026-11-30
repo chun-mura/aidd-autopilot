@@ -938,6 +938,7 @@ async function gatedTick(system: ControllerSystem, config: ControllerConfig, env
   }
   const evaluation = await system.automation.scheduler.evaluate({
     ledger: system.controller.budgetLedger(afterDispatch.records),
+    records: afterDispatch.records,
     slots: { free: config.maxConcurrentRuns - held, activeByRepository, repositoryBound: (repository) => system.controller.repositoryBound(repository) },
     dryRun,
   });

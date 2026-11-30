@@ -186,6 +186,24 @@ describe("GitHubApp", () => {
     expect(error.message).not.toContain("ghs_should_not_leak");
   });
 
+  it("names the requested permissions and the approval step when an installation has not granted them (HTTP 422)", async () => {
+    const github = new FakeGitHub();
+    github.status = 422;
+
+    const error = await app(github).controllerToken("acme").then(() => new Error("minted"), (caught: unknown) => caught as Error);
+
+    expect(error.message).toContain("actions:read");
+    expect(error.message).toContain("approve the new permissions on the installation");
+    expect(error.message).not.toContain("ghs_should_not_leak");
+  });
+
+  it("names the permission a controller token lacks when GitHub grants less than requested", async () => {
+    const github = new FakeGitHub();
+    github.override = { permissions: { issues: "write", pull_requests: "write", contents: "read", administration: "write", metadata: "read" } };
+
+    await expect(app(github).controllerToken("acme")).rejects.toThrow("missing or lower: actions:read");
+  });
+
   it("refuses a repository or owner that the configuration does not list", async () => {
     const github = new FakeGitHub();
     await expect(app(github).mintRunnerCredential("acme/unlisted")).rejects.toThrow("not configured");

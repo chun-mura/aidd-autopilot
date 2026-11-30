@@ -68,7 +68,9 @@ App に付与する repository permission (installation token はこの範囲か
 
 controller の token は上表の controller 用の権限をちょうど要求し、GitHub が返した権限が一致しなければ使わない。
 Actions Read を App に足す前にこの版へ更新すると、controller の token を発行できず tick が止まる。先に App に Actions Read を付けて
-installation で承認してから更新する。
+installation で承認してから更新する。承認していない installation では、token の発行が HTTP 422 で失敗し、そのエラーは要求した
+権限 (`actions:read` を含む) と installation での承認が要ることを示す。GitHub が要求より少ない権限を返した場合は、足りない権限の名前を出す。
+`doctor` の `github_app_token:<owner>` も同じエラーと、Actions: Read の承認を含む直し方を出すので、更新の前に `doctor` で確かめる。
 
 Workflows 権限は付けない。runner の token は `.github/workflows/` を変える push ができない。
 org / enterprise から継承した ruleset の `bypass_actors` は、App に Organization の Administration
@@ -455,6 +457,8 @@ config.json の `budgets` で、日次・月次の上限 (USD) を全体とリ�
 
 `automation` の上限は automation の Issue の run (RunRecord の `origin.kind` が `automation`) だけを数え、全体・リポジトリの上限と
 一緒に効く。automation は、起動を決める前 (fire 記録を書く前) と、作った Issue の dispatch の前の両方で上限を確かめる。
+起動を決める前の確認では、まだ RunRecord の無い仕事 (進行中の fire と、作ったがまだ dispatch していない automation の Issue)
+と同じ tick で先に起動を決めたものを、その automation の1 run の予算 (`limits.max_usd`、無ければリポジトリの `max_usd`) で予約として数える。
 これが無いと automation は起動しない ([automation](#automation-定時base-の-ci-失敗からの起動))。
 
 - 期間は UTC の暦日と暦月。run は **dispatch した時刻** (`started_at`) の日・月に、その run の全体 (retry を含む全 execution) が

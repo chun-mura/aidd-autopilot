@@ -13,6 +13,7 @@ import {
   type PreflightOutcome,
   type RepositoryConfigResolution,
   type ResolvedAutomation,
+  type RunRecord,
   type WorkflowRunSummary,
 } from "../src/index.js";
 
@@ -67,7 +68,7 @@ class FakePreflight implements AutomationPreflight {
   async cleanup(fireId: string) { this.calls.push(`cleanup:${fireId}`); }
 }
 
-function fixture(options: { automation?: ResolvedAutomation; capConfigured?: boolean; ciRuns?: WorkflowRunSummary[] } = {}) {
+function fixture(options: { automation?: ResolvedAutomation; automations?: ResolvedAutomation[]; capConfigured?: boolean; ciRuns?: WorkflowRunSummary[] } = {}) {
   let now = new Date("2026-11-30T10:00:00Z");
   let stop: string | undefined;
   let sequence = 0;
@@ -81,7 +82,7 @@ function fixture(options: { automation?: ResolvedAutomation; capConfigured?: boo
     base_branch: "main",
     limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 1 },
     blob_sha: null,
-    automations: [options.automation ?? weekly],
+    automations: options.automations ?? [options.automation ?? weekly],
   };
   const scheduler = new AutomationScheduler({
     states,
@@ -104,7 +105,7 @@ function fixture(options: { automation?: ResolvedAutomation; capConfigured?: boo
     scheduler, states, fires, issues, preflight, events,
     setNow: (iso: string) => { now = new Date(iso); },
     setStop: (message: string | undefined) => { stop = message; },
-    evaluate: (free = 1, dryRun = false, ledgerOverride?: RecordBudgetLedger) => scheduler.evaluate({ ledger: ledgerOverride ?? ledger(), slots: slots(free), dryRun }),
+    evaluate: (free = 1, dryRun = false, ledgerOverride?: RecordBudgetLedger) => scheduler.evaluate({ ledger: ledgerOverride ?? ledger(), records: [], slots: slots(free), dryRun }),
     state: () => states.states.get(`${repository}:weekly`),
   };
 }
@@ -207,6 +208,56 @@ describe("AutomationScheduler.evaluate", () => {
     expect((await f.evaluate(1, true)).decisions[0]).toMatchObject({ outcome: "fired" });
     expect(f.fires.records.size).toBe(0);
     expect(f.state()).toEqual(before);
+  });
+
+  describe("pre-fire budget reservations", () => {
+    const second: ResolvedAutomation = { ...weekly, id: "nightly" };
+    const capped = () => new RecordBudgetLedger({ global: {}, repository: () => ({}), automation: { daily_usd: 2.4 } }, []);
+    async function due(f: ReturnType<typeof fixture>): Promise<void> {
+      await f.evaluate(5);
+      f.setNow("2026-11-30T11:00:00Z");
+    }
+
+    it("reserves each fire in the same tick, so a second automation cannot fire on the same remaining budget", async () => {
+      const f = fixture({ automations: [weekly, second] });
+      await due(f);
+
+      const evaluation = await f.evaluate(5, false, capped());
+
+      expect(evaluation.decisions.map((decision) => decision.outcome)).toEqual(["fired", "budget_exhausted"]);
+      expect(f.fires.records.size).toBe(1);
+    });
+
+    it("counts an in-flight fire of another automation as reserved", async () => {
+      const f = fixture({ automations: [weekly, second] });
+      await due(f);
+      await f.fires.save({
+        fire_id: "fire-0", repository, automation_id: "nightly", state: "preflight",
+        created_at: "2026-11-30T10:59:00.000Z", state_changed_at: "2026-11-30T10:59:00.000Z", trigger_key: "schedule:x",
+        trigger: { kind: "schedule", automation_id: "nightly", slot: "2026-11-30T10:00:00.000Z" }, base_branch: "main", issue: { title: "t", body: "b" },
+      });
+
+      const evaluation = await f.evaluate(5, false, capped());
+
+      expect(evaluation.decisions.find((decision) => decision.automation_id === "weekly")?.outcome).toBe("budget_exhausted");
+    });
+
+    it("counts an automation Issue not dispatched yet as reserved, but not one whose run is already in the records", async () => {
+      const f = fixture({ automations: [{ ...weekly, limits: { ...weekly.limits, max_concurrent: 5 } }] });
+      await due(f);
+      f.issues.pending = [{ issue_number: 7, automation_id: "nightly", fire_id: "fire-0" }];
+      expect((await f.evaluate(5, false, capped())).decisions[0]!.outcome).toBe("budget_exhausted");
+
+      // With the Issue's run already recorded (and counted by the ledger from its RunRecord), the pending Issue reserves nothing more.
+      const g = fixture({ automations: [{ ...weekly, limits: { ...weekly.limits, max_concurrent: 5 } }] });
+      await due(g);
+      g.issues.pending = [{ issue_number: 7, automation_id: "nightly", fire_id: "fire-0" }];
+      const run = { run_id: "r", state: "succeeded", state_changed_at: "2026-11-29T00:00:00Z", request: { task: { provider: "github", repository, issue_number: 7 } } } as unknown as RunRecord;
+      const evaluation = await g.scheduler.evaluate({
+        ledger: capped(), records: [run], slots: { free: 5, activeByRepository: new Map(), repositoryBound: () => Number.POSITIVE_INFINITY },
+      });
+      expect(evaluation.decisions[0]!.outcome).toBe("fired");
+    });
   });
 
   it("forgets the state of an automation that is no longer declared", async () => {

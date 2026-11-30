@@ -18,8 +18,9 @@ import {
   type TriggerData,
   type WorkflowRunSummary,
 } from "./automation.js";
-import type { BudgetLedger } from "./budget.js";
+import type { BudgetLedger, RecordBudgetLedger } from "./budget.js";
 import type { Notifier } from "./notifications.js";
+import type { RunRecord } from "./run-record.js";
 import type {
   AutomationIssueSink,
   AutomationPreflight,
@@ -29,6 +30,15 @@ import type {
   WorkflowRunSource,
 } from "./ports.js";
 import type { RepositoryConfigResolution, ResolvedRepositoryConfig } from "./repository-config.js";
+
+/** The period ledger, plus reservations for automation work that has no RunRecord yet. */
+export type AutomationLedger = BudgetLedger & Pick<RecordBudgetLedger, "reserve">;
+
+/** What one run of this automation may spend: its own `max_usd`, else the repository's (also for an undeclared id). */
+function runBudget(resolution: RepositoryConfigResolution, automationId: string): number {
+  if (!resolution.ok) return 0;
+  return resolution.automations?.find((automation) => automation.id === automationId)?.limits.max_usd ?? resolution.limits.max_usd;
+}
 
 export interface AutomationSchedulerDependencies {
   states: AutomationStateStore;
@@ -100,17 +110,52 @@ export class AutomationScheduler {
    * left, a due fire waits and its state is not advanced, so the next tick decides it again. Under an emergency
    * stop nothing is decided and no state moves. With `dryRun`, nothing is written and nobody is notified.
    */
-  async evaluate(input: { ledger: BudgetLedger; slots: AutomationSlots; dryRun?: boolean }): Promise<AutomationEvaluation> {
+  async evaluate(input: {
+    ledger: AutomationLedger;
+    /** The RunRecords the ledger was built from: an automation Issue with a run is already counted there. */
+    records: readonly RunRecord[];
+    slots: AutomationSlots;
+    dryRun?: boolean;
+  }): Promise<AutomationEvaluation> {
     const result: AutomationEvaluation = { fire_ids: [], decisions: [], failures: [] };
     if (await this.activeStop() !== undefined) return result;
     const slots = { free: input.slots.free, active: new Map(input.slots.activeByRepository), bound: input.slots.repositoryBound };
     const fires = await this.dependencies.fires.list();
+    const now = this.now();
+    const ready: Array<{ repository: string; resolution: ResolvedRepositoryConfig; pending: readonly PendingAutomationIssue[] }> = [];
     for (const repository of this.dependencies.repositories) {
       const resolution = this.dependencies.repositoryConfig(repository);
       // An invalid config already blocks the repository's Issues; its automations neither fire nor lose state.
       if (!resolution.ok) continue;
+      const automations = resolution.automations ?? [];
       try {
-        await this.evaluateRepository(repository, resolution, fires, input.ledger, slots, input.dryRun === true, result);
+        if (input.dryRun !== true) await this.forgetUndeclared(repository, automations);
+        if (automations.length === 0) continue;
+        if (!this.dependencies.automationCapConfigured) {
+          for (const automation of automations) result.decisions.push({ repository, automation_id: automation.id, outcome: "automation_budget_not_configured" });
+          continue;
+        }
+        ready.push({ repository, resolution, pending: await this.dependencies.issues.listPendingAutomationIssues(repository) });
+      } catch (error: unknown) {
+        result.failures.push({ id: `automations:${repository}`, error });
+      }
+    }
+    // Work that will become an automation run but has no RunRecord yet is reserved first, across every
+    // repository, so the pre-fire check sees what in-flight fires and undispatched Issues may still spend.
+    for (const fire of fires) {
+      if (isTerminalFire(fire.state)) continue;
+      const resolution = this.dependencies.repositoryConfig(fire.repository);
+      input.ledger.reserve({ repository: fire.repository, origin: { kind: "automation", automation_id: fire.automation_id }, usd: runBudget(resolution, fire.automation_id), at: now });
+    }
+    for (const { repository, resolution, pending } of ready) {
+      for (const issue of pending) {
+        if (input.records.some((record) => record.request?.task.repository === repository && record.request.task.issue_number === issue.issue_number)) continue;
+        input.ledger.reserve({ repository, origin: { kind: "automation", automation_id: issue.automation_id }, usd: runBudget(resolution, issue.automation_id), at: now });
+      }
+    }
+    for (const { repository, resolution, pending } of ready) {
+      try {
+        await this.evaluateRepository(repository, resolution, pending, fires, input.ledger, slots, input.dryRun === true, result);
       } catch (error: unknown) {
         result.failures.push({ id: `automations:${repository}`, error });
       }
@@ -121,20 +166,14 @@ export class AutomationScheduler {
   private async evaluateRepository(
     repository: string,
     resolution: ResolvedRepositoryConfig,
+    pending: readonly PendingAutomationIssue[],
     fires: readonly FireRecord[],
-    ledger: BudgetLedger,
+    ledger: AutomationLedger,
     slots: { free: number; active: Map<string, number>; bound: (repository: string) => number },
     dryRun: boolean,
     result: AutomationEvaluation,
   ): Promise<void> {
     const automations = resolution.automations ?? [];
-    if (!dryRun) await this.forgetUndeclared(repository, automations);
-    if (automations.length === 0) return;
-    if (!this.dependencies.automationCapConfigured) {
-      for (const automation of automations) result.decisions.push({ repository, automation_id: automation.id, outcome: "automation_budget_not_configured" });
-      return;
-    }
-    const pending = await this.dependencies.issues.listPendingAutomationIssues(repository);
     const ciRuns = automations.some((automation) => automation.trigger.kind === "ci_failure")
       ? await this.dependencies.workflowRuns.listCompletedRuns({ repository, branch: resolution.base_branch })
       : [];
@@ -152,7 +191,7 @@ export class AutomationScheduler {
     fires: readonly FireRecord[];
     pending: readonly PendingAutomationIssue[];
     ciRuns: readonly WorkflowRunSummary[];
-    ledger: BudgetLedger;
+    ledger: AutomationLedger;
     slots: { free: number; active: Map<string, number>; bound: (repository: string) => number };
     dryRun: boolean;
   }): Promise<AutomationDecision> {
@@ -186,8 +225,9 @@ export class AutomationScheduler {
     if (inFlight >= automation.limits.max_concurrent) {
       return this.discard(base, trigger.advanced, "concurrency_limited", trigger.trigger_key, dryRun);
     }
-    const requested = automation.limits.max_usd ?? input.resolution.limits.max_usd;
-    const budget = await input.ledger.check({ repository, origin: { kind: "automation", automation_id: automation.id }, requested_usd: requested, now });
+    const origin = { kind: "automation" as const, automation_id: automation.id };
+    const requested = runBudget(input.resolution, automation.id);
+    const budget = await input.ledger.check({ repository, origin, requested_usd: requested, now });
     if (!budget.allowed) return this.discard(base, trigger.advanced, "budget_exhausted", trigger.trigger_key, dryRun);
     const active = input.slots.active.get(repository) ?? 0;
     if (input.slots.free <= 0 || active >= input.slots.bound(repository)) {
@@ -195,6 +235,10 @@ export class AutomationScheduler {
       if (!dryRun && JSON.stringify(trigger.waiting) !== JSON.stringify(state)) await this.saveState(trigger.waiting, []);
       return { ...base, outcome: "waiting_for_slot", trigger_key: trigger.trigger_key };
     }
+    // The fire's run budget is reserved at once, so the next automation in this tick sees it.
+    input.ledger.reserve({ repository, origin, usd: requested, at: now });
+    input.slots.free -= 1;
+    input.slots.active.set(repository, active + 1);
     if (dryRun) return { ...base, outcome: "fired", trigger_key: trigger.trigger_key };
 
     const data = await this.withJobNames(repository, trigger.trigger);
@@ -216,8 +260,6 @@ export class AutomationScheduler {
     // The record first, then the state: a crash between them is repaired from the record by the next tick.
     await this.dependencies.fires.save(record);
     await this.saveState(withFire(trigger.advanced, { at: now, fire_id: fireId, trigger_key: trigger.trigger_key }), []);
-    input.slots.free -= 1;
-    input.slots.active.set(repository, active + 1);
     return { ...base, outcome: "fired", trigger_key: trigger.trigger_key, fire_id: fireId };
   }
 

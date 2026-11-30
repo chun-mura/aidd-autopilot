@@ -104,6 +104,7 @@ export function repositoryOfRun(record: RunRecord): string | undefined {
  */
 export class RecordBudgetLedger implements BudgetLedger {
   private readonly records: RunRecord[];
+  private readonly reservations: Array<{ repository: string; origin: RunOrigin; usd: number; at: Date }> = [];
 
   constructor(
     private readonly caps: { global: PeriodCaps; repository: (repository: string) => PeriodCaps; automation?: PeriodCaps },
@@ -114,6 +115,14 @@ export class RecordBudgetLedger implements BudgetLedger {
 
   add(record: RunRecord): void {
     this.records.push(record);
+  }
+
+  /**
+   * Counts work that will become a run but has no RunRecord yet (an automation fire in progress, or an automation
+   * Issue not dispatched yet) as reserved at `usd`, charged to the period that contains `at`.
+   */
+  reserve(input: { repository: string; origin: RunOrigin; usd: number; at: Date }): void {
+    this.reservations.push({ ...input, usd: finiteNonNegative(input.usd) ?? 0 });
   }
 
   /**
@@ -161,6 +170,12 @@ export class RecordBudgetLedger implements BudgetLedger {
       const charge = runCharge(record);
       spent += charge.spent_usd;
       reserved += charge.reserved_usd;
+    }
+    for (const reservation of this.reservations) {
+      if (cap.repository !== undefined && reservation.repository !== cap.repository) continue;
+      if (cap.scope === "automation" && reservation.origin.kind !== "automation") continue;
+      if (periodKey(cap.period, reservation.at) !== key) continue;
+      reserved += reservation.usd;
     }
     return {
       scope: cap.scope,
