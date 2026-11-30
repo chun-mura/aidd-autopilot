@@ -18,9 +18,19 @@ export interface PeriodCaps {
   monthly_usd?: number;
 }
 
-/** The host's period caps. `per_repository` caps apply to one repository's runs only. */
+/**
+ * The host's period caps. `per_repository` caps apply to one repository's runs only. `automation` caps apply to
+ * the runs of automation Issues only, across every repository, so automations cannot use up the budget people's
+ * Issues need. Automations fire only when `automation` sets at least one cap.
+ */
 export interface HostBudgets extends PeriodCaps {
   per_repository: Record<string, PeriodCaps>;
+  automation?: PeriodCaps;
+}
+
+/** True when the host caps what automation runs may spend in a period. Automations do not fire without it. */
+export function hasAutomationCap(budgets: HostBudgets | undefined): boolean {
+  return budgets?.automation?.daily_usd !== undefined || budgets?.automation?.monthly_usd !== undefined;
 }
 
 export type BudgetPeriod = "daily" | "monthly";
@@ -32,7 +42,8 @@ export type RunOrigin = { kind: "issue" } | { kind: "automation"; automation_id:
 export const MIN_RUN_BUDGET_USD = 0.5;
 
 export interface CapUsage {
-  scope: "global" | "repository";
+  /** `automation` counts only the runs of automation Issues. */
+  scope: "global" | "repository" | "automation";
   /** Set for repository caps. */
   repository?: string;
   period: BudgetPeriod;
@@ -93,9 +104,10 @@ export function repositoryOfRun(record: RunRecord): string | undefined {
  */
 export class RecordBudgetLedger implements BudgetLedger {
   private readonly records: RunRecord[];
+  private readonly reservations: Array<{ repository: string; origin: RunOrigin; usd: number; at: Date }> = [];
 
   constructor(
-    private readonly caps: { global: PeriodCaps; repository: (repository: string) => PeriodCaps },
+    private readonly caps: { global: PeriodCaps; repository: (repository: string) => PeriodCaps; automation?: PeriodCaps },
     records: readonly RunRecord[],
   ) {
     this.records = [...records];
@@ -106,12 +118,21 @@ export class RecordBudgetLedger implements BudgetLedger {
   }
 
   /**
+   * Counts work that will become a run but has no RunRecord yet (an automation fire in progress, or an automation
+   * Issue not dispatched yet) as reserved at `usd`, charged to the period that contains `at`.
+   */
+  reserve(input: { repository: string; origin: RunOrigin; usd: number; at: Date }): void {
+    this.reservations.push({ ...input, usd: finiteNonNegative(input.usd) ?? 0 });
+  }
+
+  /**
    * Allows the run when every cap that applies has at least MIN_RUN_BUDGET_USD left (or the whole request,
-   * when that is smaller), and grants the request lowered to the smallest remainder. `origin` selects no
-   * extra cap yet; automation caps are scoped by it.
+   * when that is smaller), and grants the request lowered to the smallest remainder. An automation run is also
+   * held to the automation caps.
    */
   async check(input: BudgetCheckInput): Promise<BudgetDecision> {
-    const usages = this.capsFor(input.repository).map((cap) => this.usage(cap, input.now));
+    const caps = [...this.capsFor(input.repository), ...(input.origin.kind === "automation" ? this.automationCaps() : [])];
+    const usages = caps.map((cap) => this.usage(cap, input.now));
     const remaining = Math.min(input.requested_usd, ...usages.map((usage) => usage.remaining_usd));
     const needed = Math.min(MIN_RUN_BUDGET_USD, input.requested_usd);
     const reached = usages.filter((usage) => usage.remaining_usd < needed);
@@ -119,9 +140,9 @@ export class RecordBudgetLedger implements BudgetLedger {
     return { allowed: true, max_usd: roundUsd(Math.max(0, remaining)) };
   }
 
-  /** Every configured cap for these repositories, as of `now`. */
+  /** Every configured cap for these repositories, and the automation caps, as of `now`. */
   usages(repositories: readonly string[], now: Date): CapUsage[] {
-    const caps = [...this.capsFor(undefined), ...repositories.flatMap((repository) => this.repositoryCaps(repository))];
+    const caps = [...this.capsFor(undefined), ...repositories.flatMap((repository) => this.repositoryCaps(repository)), ...this.automationCaps()];
     return caps.map((cap) => this.usage(cap, now));
   }
 
@@ -133,17 +154,28 @@ export class RecordBudgetLedger implements BudgetLedger {
     return capsOf(this.caps.repository(repository), "repository", repository);
   }
 
+  private automationCaps(): Cap[] {
+    return capsOf(this.caps.automation ?? {}, "automation");
+  }
+
   private usage(cap: Cap, now: Date): CapUsage {
     const key = periodKey(cap.period, now);
     let spent = 0;
     let reserved = 0;
     for (const record of this.records) {
       if (cap.repository !== undefined && repositoryOfRun(record) !== cap.repository) continue;
+      if (cap.scope === "automation" && record.origin?.kind !== "automation") continue;
       const at = chargedAt(record);
       if (at === undefined || periodKey(cap.period, at) !== key) continue;
       const charge = runCharge(record);
       spent += charge.spent_usd;
       reserved += charge.reserved_usd;
+    }
+    for (const reservation of this.reservations) {
+      if (cap.repository !== undefined && reservation.repository !== cap.repository) continue;
+      if (cap.scope === "automation" && reservation.origin.kind !== "automation") continue;
+      if (periodKey(cap.period, reservation.at) !== key) continue;
+      reserved += reservation.usd;
     }
     return {
       scope: cap.scope,
@@ -176,8 +208,31 @@ function capsOf(caps: PeriodCaps, scope: Cap["scope"], repository?: string): Cap
 /** `budget_cap reached: daily`, `budget_cap reached: repository monthly (owner/repo)`, joined by "; ". */
 export function budgetCapReason(reached: readonly CapUsage[]): string {
   return reached
-    .map((usage) => `budget_cap reached: ${usage.scope === "global" ? usage.period : `repository ${usage.period} (${usage.repository})`}`)
+    .map((usage) => `budget_cap reached: ${capLabel(usage)}`)
     .join("; ");
+}
+
+function capLabel(usage: CapUsage): string {
+  if (usage.scope === "global") return usage.period;
+  if (usage.scope === "automation") return `automation ${usage.period}`;
+  return `repository ${usage.period} (${usage.repository})`;
+}
+
+/**
+ * The ledger dispatch and automations both check against: the host's global and automation caps, and each
+ * repository's resolved caps (its declared ones, else the host's for it).
+ */
+export function budgetLedgerFor(
+  budgets: HostBudgets | undefined,
+  repositoryCaps: (repository: string) => PeriodCaps,
+  records: readonly RunRecord[],
+): RecordBudgetLedger {
+  const host = budgets ?? { per_repository: {} };
+  return new RecordBudgetLedger({
+    global: host,
+    repository: repositoryCaps,
+    ...(host.automation === undefined ? {} : { automation: host.automation }),
+  }, records);
 }
 
 /**
@@ -185,7 +240,7 @@ export function budgetCapReason(reached: readonly CapUsage[]): string {
  * one period, so a notifier that records sent ids tells a human once per cap and period.
  */
 export function budgetCapReachedEvent(cap: CapUsage, now: Date): Extract<NotificationEvent, { type: "budget_cap_reached" }> {
-  const scope = cap.scope === "global" ? "global" : `repository:${cap.repository}`;
+  const scope = cap.scope === "repository" ? `repository:${cap.repository}` : cap.scope;
   return {
     type: "budget_cap_reached",
     id: `budget_cap_reached:${scope}:${cap.period}:${cap.period_key}`,
@@ -193,6 +248,7 @@ export function budgetCapReachedEvent(cap: CapUsage, now: Date): Extract<Notific
     period: cap.period,
     period_key: cap.period_key,
     ...(cap.repository === undefined ? {} : { repository: cap.repository }),
+    ...(cap.scope === "automation" ? { automation: true as const } : {}),
     cap_usd: cap.cap_usd,
     spent_usd: cap.spent_usd,
     reserved_usd: cap.reserved_usd,

@@ -186,6 +186,24 @@ describe("GitHubApp", () => {
     expect(error.message).not.toContain("ghs_should_not_leak");
   });
 
+  it("names the requested permissions and the approval step when an installation has not granted them (HTTP 422)", async () => {
+    const github = new FakeGitHub();
+    github.status = 422;
+
+    const error = await app(github).controllerToken("acme").then(() => new Error("minted"), (caught: unknown) => caught as Error);
+
+    expect(error.message).toContain("actions:read");
+    expect(error.message).toContain("approve the new permissions on the installation");
+    expect(error.message).not.toContain("ghs_should_not_leak");
+  });
+
+  it("names the permission a controller token lacks when GitHub grants less than requested", async () => {
+    const github = new FakeGitHub();
+    github.override = { permissions: { issues: "write", pull_requests: "write", contents: "read", administration: "write", metadata: "read" } };
+
+    await expect(app(github).controllerToken("acme")).rejects.toThrow("missing or lower: actions:read");
+  });
+
   it("refuses a repository or owner that the configuration does not list", async () => {
     const github = new FakeGitHub();
     await expect(app(github).mintRunnerCredential("acme/unlisted")).rejects.toThrow("not configured");
@@ -205,7 +223,26 @@ describe("GitHubApp", () => {
       pull_requests: "write",
       contents: "read",
       administration: "write",
+      actions: "read",
     });
+  });
+
+  it("reads the bot login from GET /app once, and reads again after a failure", async () => {
+    const github = new FakeGitHub();
+    let status = 500;
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      if (String(input) !== "https://api.github.com/app") return github.fetch(input, init);
+      github.calls.push({ url: String(input), method: "GET", headers: Object.fromEntries(new Headers(init?.headers).entries()), body: undefined });
+      return new Response(JSON.stringify({ slug: "aidd-autopilot" }), { status });
+    };
+    const subject = new GitHubApp({ appId: 123, privateKey: async () => privateKey, installations: { acme: 77 }, repositories: ["acme/widgets"], fetch, now: () => NOW });
+
+    await expect(subject.botLogin()).rejects.toThrow("HTTP 500");
+    status = 200;
+    await expect(subject.botLogin()).resolves.toBe("aidd-autopilot[bot]");
+    await expect(subject.botLogin()).resolves.toBe("aidd-autopilot[bot]");
+    expect(github.calls.filter((call) => call.url === "https://api.github.com/app")).toHaveLength(2);
+    expect(github.calls.at(-1)!.headers.authorization).toMatch(/^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
   });
 
   it("caches the controller token in memory until it is within the refresh margin of its expiry", async () => {

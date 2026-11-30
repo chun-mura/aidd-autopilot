@@ -6,14 +6,15 @@ export type GitHubPermissions = Readonly<Record<string, GitHubPermissionLevel>>;
 
 /**
  * The controller's own token: labels and comments (issues), pull requests, the default-branch config
- * file (contents read), and ruleset bypass actors, which GitHub returns only to a caller with write
- * access to the ruleset (administration write).
+ * file (contents read), ruleset bypass actors, which GitHub returns only to a caller with write
+ * access to the ruleset (administration write), and completed GitHub Actions runs (actions read).
  */
 export const CONTROLLER_PERMISSIONS: GitHubPermissions = Object.freeze({
   issues: "write",
   pull_requests: "write",
   contents: "read",
   administration: "write",
+  actions: "read",
 });
 
 /** The publish stage's token: push to the working branch of the one run repository. */
@@ -61,6 +62,7 @@ export class GitHubApp {
   private readonly now: () => Date;
   private readonly controllerTokens = new Map<string, Promise<{ token: string; expiresAtMs: number }>>();
   private key: Promise<KeyObject> | undefined;
+  private bot: Promise<string> | undefined;
 
   constructor(private readonly options: GitHubAppOptions) {
     if (!Number.isInteger(options.appId) || options.appId < 1) throw new Error("GitHub App id must be a positive integer");
@@ -81,6 +83,29 @@ export class GitHubApp {
     }));
     const signature = sign("sha256", Buffer.from(`${header}.${payload}`), privateKey).toString("base64url");
     return `${header}.${payload}.${signature}`;
+  }
+
+  /**
+   * The login of the App's bot user (`<slug>[bot]`), which authors every Issue the controller opens. Read once
+   * from GET /app with the App JWT and kept; a failed read is tried again next time.
+   */
+  botLogin(): Promise<string> {
+    if (this.bot === undefined) {
+      const loading = (async () => {
+        const response = await this.fetch(`${API_BASE_URL}/app`, {
+          headers: { accept: "application/vnd.github+json", authorization: `Bearer ${await this.appJwt()}`, "x-github-api-version": "2022-11-28" },
+        });
+        if (response.status !== 200) throw new Error(`GitHub App lookup failed with HTTP ${response.status}`);
+        const value = await response.json() as unknown;
+        if (!isRecord(value) || typeof value.slug !== "string" || !/^[a-z0-9][a-z0-9-]{0,99}$/.test(value.slug)) {
+          throw new Error("GitHub App lookup returned no valid slug");
+        }
+        return `${value.slug}[bot]`;
+      })();
+      this.bot = loading;
+      loading.catch(() => { if (this.bot === loading) this.bot = undefined; });
+    }
+    return this.bot;
   }
 
   /** Revokes an installation token with that token. A refusal is reported by HTTP status only. */
@@ -150,7 +175,11 @@ export class GitHubApp {
       },
       body: JSON.stringify({ repositories, permissions }),
     });
-    // The body of a refusal is never reported: only the status leaves this function.
+    // The body of a refusal is never reported: only the status, and what was asked for, leave this function.
+    if (response.status === 422) {
+      throw new Error(`GitHub App installation token request for ${owner} failed with HTTP 422: the installation has not granted every requested permission (${describePermissions(permissions)}). `
+        + "If the App gained a permission (Actions: Read for automations), approve the new permissions on the installation (GitHub → Settings → Applications → the App → Review request)");
+    }
     if (response.status !== 201) throw new Error(`GitHub App installation token request for ${owner} failed with HTTP ${response.status}`);
     const value = await response.json() as unknown;
     return this.validate(value, owner, repositories, permissions);
@@ -166,9 +195,16 @@ export class GitHubApp {
     if (Date.parse(value.expires_at) <= this.now().getTime()) throw new Error("GitHub App returned an installation token that has already expired");
     const granted = isRecord(value.permissions) ? value.permissions : {};
     const allowed: Record<string, string> = { ...permissions, ...IMPLICIT_PERMISSIONS };
-    const exact = Object.keys(permissions).every((key) => granted[key] === permissions[key])
-      && Object.keys(granted).every((key) => granted[key] === allowed[key]);
-    if (!exact) throw new Error("GitHub App installation token does not carry exactly the requested permissions");
+    const missing = Object.keys(permissions).filter((key) => granted[key] !== permissions[key]);
+    const extra = Object.keys(granted).filter((key) => granted[key] !== allowed[key]);
+    if (missing.length > 0 || extra.length > 0) {
+      const parts = [
+        ...(missing.length === 0 ? [] : [`missing or lower: ${missing.map((key) => `${key}:${permissions[key]}`).join(", ")}`]),
+        ...(extra.length === 0 ? [] : [`not requested: ${extra.join(", ")}`]),
+      ];
+      throw new Error(`GitHub App installation token does not carry exactly the requested permissions (${parts.join("; ")}). `
+        + "Grant the missing permissions to the App and approve them on the installation");
+    }
     const scoped = Array.isArray(value.repositories) ? value.repositories : undefined;
     const scopedNames = scoped?.map((repository) => isRecord(repository) && typeof repository.full_name === "string" ? repository.full_name.toLowerCase() : undefined);
     const expectedNames = new Set(repositories.map((repo) => `${owner}/${repo}`.toLowerCase()));
@@ -181,6 +217,11 @@ export class GitHubApp {
     }
     return { token: value.token, expires_at: value.expires_at };
   }
+}
+
+/** `issues:write, actions:read`: permission names and levels only. */
+function describePermissions(permissions: GitHubPermissions): string {
+  return Object.entries(permissions).map(([key, level]) => `${key}:${level}`).join(", ");
 }
 
 function base64url(text: string): string {

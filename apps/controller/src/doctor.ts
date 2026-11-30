@@ -187,7 +187,7 @@ function hintFor(name: string, detail: string): string | undefined {
       return "check that the GitHub App is installed on the owner with Contents read, and that github.com is reachable";
     case "run_records": return "check that data_directory/production/runs is readable by you";
     case "pull_request_required": return `require a pull request on ${subject ?? "the base branch"} with a ruleset that has no bypass actors (README: 本番 dispatch の検査)`;
-    case "github_app_token": return `check github_app.app_id and github_app.installations["${subject}"], and that the App is installed on ${subject} with the permissions in README (GitHub App)`;
+    case "github_app_token": return `check github_app.app_id and github_app.installations["${subject}"], and that the App is installed on ${subject} with the permissions in README (GitHub App), including Actions: Read; after adding a permission to the App, approve it on the ${subject} installation, or every tick fails to mint its token`;
     case "service": return "run scripts/install-launchd.sh (macOS) or scripts/install-systemd.sh (Linux) once doctor shows no NG; run it again after an update that changes the unit";
     case "host_capacity": return "lower max_concurrent_runs, container_cpus, or container_memory, or give Docker more CPUs and memory";
     default: return undefined;

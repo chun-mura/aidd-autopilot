@@ -354,6 +354,39 @@ describe("Controller.advance", () => {
     expect(runner.launched).toEqual([]);
     expect(store.records.get("r-1")?.state).toBe("blocked");
   });
+
+  it("counts each unfinished automation fire as a held slot, in its repository too", async () => {
+    const issues = new ListingIssueSource({ queued: [issue("o/a", 1), issue("o/b", 2)] });
+    const { controller, store } = system({
+      issue: issues,
+      repositoryConfig: (repository) => ({
+        ok: true, base_branch: "main", limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 }, blob_sha: null,
+        ...(repository === "o/a" ? { max_concurrent_runs: 1 } : {}),
+      }),
+    });
+
+    const dispatched = await controller.dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 2, reservedSlots: ["o/a"] });
+
+    expect(tasksOf(store, dispatched)).toEqual(["o/b#2"]);
+  });
+
+  it("records an automation Issue's origin, narrows its budget to the automation's, and keeps the origin out of the request", async () => {
+    const automationIssue: TaskRef = { ...issue("o/a", 5), origin: { kind: "automation", automation_id: "weekly", fire_id: "fire-1" } };
+    const { controller, store } = system({
+      issue: new ListingIssueSource({ queued: [automationIssue] }),
+      repositoryConfig: () => ({
+        ok: true, base_branch: "main", limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 }, blob_sha: null,
+        automations: [{ id: "weekly", trigger: { kind: "schedule", cron: "0 1 * * 1" }, issue: { title_template: "t", body_template: "b" }, limits: { max_fires_per_hour: 1, max_concurrent: 1, max_usd: 2 } }],
+      }),
+    });
+
+    const [runId] = await controller.dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 1 });
+
+    const saved = store.records.get(runId!)!;
+    expect(saved.origin).toEqual({ kind: "automation", automation_id: "weekly" });
+    expect(saved.task_limits?.max_usd).toBe(2);
+    expect(saved.request?.task).toEqual(issue("o/a", 5));
+  });
 });
 
 async function until(condition: () => boolean): Promise<void> {

@@ -75,6 +75,7 @@ const everyEvent: NotificationEvent[] = [
   { type: "emergency_stop", id: "emergency_stop:stop-1", occurred_at: "2026-11-30T00:00:00.000Z" },
   { type: "emergency_resume", id: "emergency_resume:stop-1", occurred_at: "2026-11-30T00:00:00.000Z" },
   { type: "budget_cap_reached", id: "budget_cap_reached:global:monthly:2026-11", occurred_at: "2026-11-30T00:00:00.000Z", period: "monthly", period_key: "2026-11", cap_usd: 300, spent_usd: 290.5, reserved_usd: 9.75 },
+  { type: "automation_discarded", id: "automation_discarded:o/r:weekly:schedule:x", occurred_at: "2026-11-30T00:00:00.000Z", repository: "o/r", automation_id: "weekly", reason: "rate_limited" },
 ];
 
 async function filesUnder(directory: string): Promise<string> {
@@ -97,6 +98,7 @@ describe("WebhookNotifier", () => {
       event: { ...blocked, issue_url: "https://github.com/o/r/issues/7" },
     });
     for (const body of webhook.bodies) expect(typeof (body as { text: unknown }).text).toBe("string");
+    expect((webhook.bodies.at(-1) as { text: string }).text).toBe("[aidd-autopilot] automation o/r:weekly did not open its Issue (rate_limited). See controller status.");
   });
 
   it("sends only the configured event types", async () => {

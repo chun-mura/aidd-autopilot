@@ -1,6 +1,8 @@
 import {
   isRiskLabel,
   KNOWLEDGE_LABEL,
+  type AutomationIssueSink,
+  type PendingAutomationIssue,
   type PullRequestPolicySource,
   type IssueContext,
   type IssueSource,
@@ -19,6 +21,7 @@ import {
 import { isRecord, parseRepository } from "./repository.js";
 
 export { GitHubRepositoryConfigSource, REPOSITORY_CONFIG_MAX_BYTES } from "./github-repository-config-source.js";
+export { GitHubWorkflowRuns } from "./github-workflow-runs.js";
 export { GitHubPullRequestSource, type GitHubPullRequestSourceOptions } from "./github-pull-request-source.js";
 
 const AGENT_MARKER = "<!-- aidd-autopilot -->";
@@ -31,6 +34,15 @@ interface GitHubIssue {
   body: string | null;
   labels: Array<string | { name?: string }>;
   pull_request?: unknown;
+  user?: { login?: string; type?: string } | null;
+}
+
+const AUTOMATION_LABEL = "aidd:automation";
+/** `<!-- aidd-automation:<repository>:<automation id>:<fire id> -->`, the last line of every automation Issue. */
+const AUTOMATION_MARKER = /<!-- aidd-automation:([^:\s/]+\/[^:\s/]+):([a-z0-9][a-z0-9-]{0,39}):(fire-[A-Za-z0-9-]{1,64}) -->/;
+
+function automationMarker(repository: string, automationId: string, fireId: string): string {
+  return `<!-- aidd-automation:${repository}:${automationId}:${fireId} -->`;
 }
 
 interface GitHubComment {
@@ -49,6 +61,11 @@ export interface GitHubIssueSourceOptions {
   repositories: readonly string[];
   transport?: GitHubTransport;
   token?: GitHubTokenProvider;
+  /**
+   * The login of this controller's App bot. An Issue counts as an automation Issue only when this bot authored
+   * it and it carries the automation marker: anyone can write the marker. Absent: no Issue is an automation Issue.
+   */
+  automationAuthor?: () => Promise<string>;
 }
 
 export interface GitHubBranchProtectionOptions {
@@ -136,20 +153,85 @@ interface GitHubLabel {
   name: string;
 }
 
-export class GitHubIssueSource implements IssueSource, PullRequestLabeler, KnowledgePullRequestSource {
+export class GitHubIssueSource implements IssueSource, PullRequestLabeler, KnowledgePullRequestSource, AutomationIssueSink {
   private readonly repositories: readonly string[];
   private readonly transport: GitHubTransport;
+  private readonly automationAuthor: (() => Promise<string>) | undefined;
 
   constructor(options: GitHubIssueSourceOptions) {
     if (options.repositories.length === 0) throw new Error("At least one GitHub repository is required");
     options.repositories.forEach(parseRepository);
     this.repositories = [...new Set(options.repositories)];
+    this.automationAuthor = options.automationAuthor;
     if (options.transport !== undefined) {
       this.transport = options.transport;
     } else {
       if (options.token === undefined) throw new Error("GitHub token is required");
       this.transport = new OctokitGitHubTransport({ token: options.token });
     }
+  }
+
+  /**
+   * The automation an Issue belongs to: its marker names this repository, and this controller's App bot wrote
+   * it. Undefined for every other Issue, including one whose marker a person copied.
+   */
+  private async automationOrigin(repository: string, issue: GitHubIssue): Promise<NonNullable<TaskRef["origin"]> | undefined> {
+    const match = AUTOMATION_MARKER.exec(issue.body ?? "");
+    if (match === null || this.automationAuthor === undefined) return undefined;
+    if (match[1]!.toLowerCase() !== repository.toLowerCase()) return undefined;
+    if (issue.user?.type !== "Bot" || issue.user.login !== await this.automationAuthor()) return undefined;
+    return { kind: "automation", automation_id: match[2]!, fire_id: match[3]! };
+  }
+
+  async listPendingAutomationIssues(repository: string): Promise<PendingAutomationIssue[]> {
+    const { owner, repo } = this.taskRepository({ provider: "github", repository, issue_number: 1 });
+    const pending: PendingAutomationIssue[] = [];
+    for (let page = 1; ; page += 1) {
+      const issues = await this.transport.request<GitHubIssue[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/issues",
+        parameters: { owner, repo, labels: AUTOMATION_LABEL, state: "open", per_page: 100, page },
+      });
+      for (const issue of issues) {
+        if (issue.pull_request !== undefined) continue;
+        const names = issue.labels.map(labelName);
+        // An Issue that reached a pull request waits for a human review; it does not hold back the next fire.
+        if (names.includes("aidd:done") || names.includes("aidd:split-proposed")) continue;
+        const origin = await this.automationOrigin(repository, issue);
+        if (origin !== undefined) pending.push({ issue_number: issue.number, automation_id: origin.automation_id, fire_id: origin.fire_id });
+      }
+      if (issues.length < 100) return pending;
+    }
+  }
+
+  async createAutomationIssue(input: {
+    repository: string;
+    automation_id: string;
+    fire_id: string;
+    title: string;
+    body: string;
+    created_after: string;
+  }): Promise<number> {
+    const { owner, repo } = this.taskRepository({ provider: "github", repository: input.repository, issue_number: 1 });
+    const marker = automationMarker(input.repository, input.automation_id, input.fire_id);
+    // A previous attempt of this fire may have opened the Issue before its record was saved.
+    for (let page = 1; ; page += 1) {
+      const issues = await this.transport.request<GitHubIssue[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/issues",
+        parameters: { owner, repo, labels: AUTOMATION_LABEL, state: "all", since: input.created_after, per_page: 100, page },
+      });
+      for (const issue of issues.filter((candidate) => candidate.pull_request === undefined && candidate.body?.includes(marker) === true)) {
+        if (await this.automationOrigin(input.repository, issue) !== undefined) return issue.number;
+      }
+      if (issues.length < 100) break;
+    }
+    const created = await this.transport.request<GitHubIssue>({
+      method: "POST",
+      path: "/repos/{owner}/{repo}/issues",
+      parameters: { owner, repo, title: input.title, body: `${input.body}\n\n${marker}`, labels: ["aidd:run", AUTOMATION_LABEL] },
+    });
+    return created.number;
   }
 
   async listQueued(): Promise<TaskRef[]> {
@@ -211,7 +293,11 @@ export class GitHubIssueSource implements IssueSource, PullRequestLabeler, Knowl
             continue;
           }
           const size = sizes[0];
-          tasks.push({ task: { ...task, ...(size === undefined ? {} : { size }) }, created_at: issue.created_at ?? "" });
+          const origin = await this.automationOrigin(repository, issue);
+          tasks.push({
+            task: { ...task, ...(size === undefined ? {} : { size }), ...(origin === undefined ? {} : { origin }) },
+            created_at: issue.created_at ?? "",
+          });
         }
         if (issues.length < 100) break;
       }
@@ -480,8 +566,9 @@ function labelName(label: string | { name?: string }): string | undefined {
   return typeof label === "string" ? label : label.name;
 }
 
+/** Size labels and the automation label are not states: a state change keeps them. */
 function isAiddStateLabel(label: string): boolean {
-  return label.startsWith("aidd:") && !label.startsWith("aidd:size-");
+  return label.startsWith("aidd:") && !label.startsWith("aidd:size-") && label !== AUTOMATION_LABEL;
 }
 
 function isTrustedAssociation(association: string | undefined): boolean {

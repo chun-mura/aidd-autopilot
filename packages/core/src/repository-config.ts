@@ -1,6 +1,8 @@
 import { knowledgePathPatternProblem, validateRepositoryConfig, type RepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
 import { defaultFollowUpPolicy, type FollowUpPolicy } from "./follow-up.js";
+import { templateErrors, type ResolvedAutomation } from "./automation.js";
 import type { HostBudgets, PeriodCaps } from "./budget.js";
+import { parseCron } from "./cron.js";
 
 export const REPOSITORY_CONFIG_PATH = ".aidd/autopilot.json";
 
@@ -47,7 +49,18 @@ export type ResolvedRepositoryConfig = {
   reviewRisk?: RepositoryReviewRisk;
   /** This repository's period caps: its declared ones, else the host's for it. Absent when neither sets one. */
   budgets?: PeriodCaps;
+  /** Declared automations, within the host's automation limits. Absent when none is declared. */
+  automations?: ResolvedAutomation[];
 };
+
+/** The host's bounds on what one automation may declare. */
+export interface HostAutomationLimits {
+  max_fires_per_hour: number;
+  max_concurrent: number;
+}
+
+export const DEFAULT_HOST_AUTOMATION_LIMITS: HostAutomationLimits = { max_fires_per_hour: 4, max_concurrent: 2 };
+const DEFAULT_PREFLIGHT_TIMEOUT_SECONDS = 120;
 
 export type RepositoryConfigResolution =
   | ResolvedRepositoryConfig
@@ -111,6 +124,8 @@ interface ResolveInput {
   hostBudgets?: HostBudgets;
   /** Which repository the snapshot is of. Needed to find the host's caps for it. */
   repository?: string;
+  /** Absent: DEFAULT_HOST_AUTOMATION_LIMITS. */
+  hostAutomationLimits?: HostAutomationLimits;
   snapshot: RepositoryConfigSnapshot;
 }
 
@@ -169,6 +184,7 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
     ? undefined
     : { mode: declared.review_risk.mode ?? "shadow", high_risk_paths: [...(declared.review_risk.high_risk_paths ?? [])] };
   const budgets = resolveBudgets(declared.budgets, input.hostBudgets ?? { per_repository: {} }, hostRepositoryCaps, errors);
+  const automations = resolveAutomations(declared.automations, limits.max_usd, input.hostAutomationLimits ?? DEFAULT_HOST_AUTOMATION_LIMITS, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
   return withBudgets({
     ok: true,
@@ -179,9 +195,60 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
     ...(knowledge === undefined ? {} : { knowledge }),
     ...(setup === undefined ? {} : { setup }),
     ...(verify === undefined ? {} : { verify }),
+    ...(automations === undefined ? {} : { automations }),
     ...(followUp === undefined ? {} : { follow_up: followUp }),
     ...(reviewRisk === undefined ? {} : { reviewRisk }),
   }, budgets);
+}
+
+/**
+ * Each automation's limits may only narrow the host's: a larger value is an error, never clamped. Its run
+ * budget is checked against the effective task budget, so it can never exceed the host's or the repository's.
+ */
+function resolveAutomations(
+  declared: RepositoryConfig["automations"],
+  taskMaxUsd: number,
+  host: HostAutomationLimits,
+  errors: string[],
+): ResolvedAutomation[] | undefined {
+  if (declared === undefined || declared.length === 0) return undefined;
+  const seen = new Set<string>();
+  return declared.map((entry, index) => {
+    const path = `/automations/${index}`;
+    if (seen.has(entry.id)) errors.push(`${path}/id ${JSON.stringify(entry.id)} is declared twice`);
+    seen.add(entry.id);
+    let trigger: ResolvedAutomation["trigger"];
+    if (entry.trigger.schedule !== undefined) {
+      trigger = { kind: "schedule", cron: entry.trigger.schedule.cron };
+      try {
+        parseCron(trigger.cron);
+      } catch (error: unknown) {
+        errors.push(`${path}/trigger/schedule/${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      trigger = { kind: "ci_failure", workflows: [...(entry.trigger.ci_failure?.workflows ?? [])] };
+    }
+    errors.push(...templateErrors(entry.issue.title_template, trigger.kind, `${path}/issue/title_template`));
+    errors.push(...templateErrors(entry.issue.body_template, trigger.kind, `${path}/issue/body_template`));
+    const firesPerHour = entry.limits?.max_fires_per_hour ?? 1;
+    if (firesPerHour > host.max_fires_per_hour) {
+      errors.push(`${path}/limits/max_fires_per_hour ${firesPerHour} exceeds the host limit ${host.max_fires_per_hour}`);
+    }
+    const concurrent = entry.limits?.max_concurrent ?? 1;
+    if (concurrent > host.max_concurrent) {
+      errors.push(`${path}/limits/max_concurrent ${concurrent} exceeds the host limit ${host.max_concurrent}`);
+    }
+    const maxUsd = entry.limits?.max_usd;
+    if (maxUsd !== undefined && maxUsd > taskMaxUsd) errors.push(`${path}/limits/max_usd ${maxUsd} exceeds max_usd ${taskMaxUsd}`);
+    const timeout = entry.preflight?.timeout_seconds ?? DEFAULT_PREFLIGHT_TIMEOUT_SECONDS;
+    return {
+      id: entry.id,
+      trigger,
+      ...(entry.preflight === undefined ? {} : { preflight: { commands: [...entry.preflight.commands], timeout_seconds: timeout } }),
+      issue: { title_template: entry.issue.title_template, body_template: entry.issue.body_template },
+      limits: { max_fires_per_hour: firesPerHour, max_concurrent: concurrent, ...(maxUsd === undefined ? {} : { max_usd: maxUsd }) },
+    };
+  });
 }
 
 const PERIOD_KEYS = ["daily_usd", "monthly_usd"] as const;
@@ -283,6 +350,7 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
     private readonly hostMaxConcurrentRuns: number,
     private readonly hostFollowUp?: FollowUpPolicy,
     private readonly hostBudgets?: HostBudgets,
+    private readonly hostAutomationLimits?: HostAutomationLimits,
   ) {}
 
   async load(): Promise<ReadonlyMap<string, RepositoryConfigResolution>> {
@@ -294,6 +362,7 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
         hostMaxConcurrentRuns: this.hostMaxConcurrentRuns,
         ...(this.hostFollowUp === undefined ? {} : { hostFollowUp: this.hostFollowUp }),
         ...(this.hostBudgets === undefined ? {} : { hostBudgets: this.hostBudgets }),
+        ...(this.hostAutomationLimits === undefined ? {} : { hostAutomationLimits: this.hostAutomationLimits }),
         repository,
         snapshot,
       })]);

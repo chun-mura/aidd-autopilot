@@ -187,6 +187,7 @@ describe("doctor and tick share the dispatch gates", () => {
     const failing = await runDoctor(scenario, { mintToken: async () => { throw new Error("GitHub App installation token request failed with HTTP 404"); } });
     expect(failing.exitCode).toBe(1);
     expect(failing.text).toMatch(/NG\s+github_app_token:owner\s+[^\n]*HTTP 404\n\s+fix: check github_app\.app_id and github_app\.installations\["owner"\]/);
+    expect(failing.text).toContain("including Actions: Read; after adding a permission to the App, approve it on the owner installation");
 
     const keyPath = join(directory, "missing-key");
     scenario.config = { ...scenario.config, githubApp: { ...scenario.config.githubApp, privateKeyPath: keyPath } };

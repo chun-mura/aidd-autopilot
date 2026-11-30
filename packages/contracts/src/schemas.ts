@@ -60,6 +60,7 @@ const followUpSection = {
 /** One harness verification command, bounded like a setup command: it is run as `sh -c <command>`. */
 const verifyCommand = setupCommand;
 const MAX_VERIFY_COMMANDS = 20;
+const MAX_AUTOMATIONS = 10;
 
 /**
  * Tool-call markup that leaked into model text, such as the closing tags of a tool call. Free text that
@@ -347,6 +348,62 @@ export const repositoryConfigSchema = {
       properties: {
         commands: { type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS, items: verifyCommand },
         timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+    /** Issues the controller opens by itself, on a schedule or when the base branch's CI fails. */
+    automations: {
+      type: "array", maxItems: MAX_AUTOMATIONS,
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["id", "trigger", "issue"],
+        properties: {
+          id: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,39}$" },
+          trigger: {
+            type: "object", additionalProperties: false,
+            minProperties: 1, maxProperties: 1,
+            properties: {
+              /** Five fields (minute hour day month weekday), UTC. */
+              schedule: {
+                type: "object", additionalProperties: false,
+                required: ["cron"],
+                properties: { cron: { type: "string", minLength: 9, maxLength: 100, pattern: "^[0-9*,/ -]+$" } },
+              },
+              /** GitHub Actions workflow names whose completed push runs on the base branch are watched. */
+              ci_failure: {
+                type: "object", additionalProperties: false,
+                required: ["workflows"],
+                properties: {
+                  workflows: { type: "array", minItems: 1, maxItems: 10, uniqueItems: true, items: { ...setupCommand, maxLength: 100 } },
+                },
+              },
+            },
+          },
+          /** Run without network or secrets on the base commit. Any non-zero exit means "do not open the Issue". */
+          preflight: {
+            type: "object", additionalProperties: false,
+            required: ["commands"],
+            properties: {
+              commands: { type: "array", minItems: 1, maxItems: 5, items: setupCommand },
+              timeout_seconds: { type: "integer", minimum: 1, maximum: 600 },
+            },
+          },
+          issue: {
+            type: "object", additionalProperties: false,
+            required: ["title_template", "body_template"],
+            properties: {
+              title_template: { type: "string", minLength: 1, maxLength: 2000 },
+              body_template: { type: "string", minLength: 1, maxLength: 2000 },
+            },
+          },
+          limits: {
+            type: "object", additionalProperties: false,
+            properties: {
+              max_fires_per_hour: { type: "integer", minimum: 1, maximum: 12 },
+              max_concurrent: { type: "integer", minimum: 1, maximum: 5 },
+              max_usd: { type: "number", minimum: 0 },
+            },
+          },
+        },
       },
     },
     /** Follow-up runs on this repository's autopilot pull requests. Values may only narrow the host's. */

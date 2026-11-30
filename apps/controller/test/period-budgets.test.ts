@@ -34,6 +34,30 @@ describe("budgets configuration", () => {
   ])("rejects %j", async (budgets, message) => {
     await expect(loadConfig(await configFile({ budgets }))).rejects.toThrow(message);
   });
+
+  it("reads the automation caps and the host's automation bounds, with defaults", async () => {
+    await expect(loadConfig(await configFile())).resolves.toMatchObject({ automationMaxFiresPerHour: 4, automationMaxConcurrent: 2, catchUpWindowMinutes: 60 });
+    await expect(loadConfig(await configFile({
+      budgets: { automation: { daily_usd: 3 } },
+      automation_max_fires_per_hour: 2,
+      automation_max_concurrent: 1,
+      catch_up_window_minutes: 180,
+    }))).resolves.toMatchObject({
+      budgets: { per_repository: {}, automation: { daily_usd: 3 } },
+      automationMaxFiresPerHour: 2,
+      automationMaxConcurrent: 1,
+      catchUpWindowMinutes: 180,
+    });
+  });
+
+  it.each([
+    [{ budgets: { automation: { hourly_usd: 1 } } }, "budgets.automation has unknown key: hourly_usd"],
+    [{ automation_max_fires_per_hour: 13 }, "automation_max_fires_per_hour must be an integer from 1 to 12"],
+    [{ automation_max_concurrent: 0 }, "automation_max_concurrent must be an integer from 1 to 5"],
+    [{ catch_up_window_minutes: 1.5 }, "catch_up_window_minutes must be an integer from 1 to 1440"],
+  ])("rejects automation setting %j", async (overrides, message) => {
+    await expect(loadConfig(await configFile(overrides))).rejects.toThrow(message);
+  });
 });
 
 describe("controller cost", () => {
