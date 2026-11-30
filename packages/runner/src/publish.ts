@@ -125,7 +125,8 @@ async function pushKnowledge(
   const ref = `refs/heads/${knowledge.branch}`;
   try {
     await git(
-      ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", resolve(knowledge.bundlePath), `${ref}:${ref}`],
+      // No background auto maintenance after this second fetch: the scratch repository is removed right after the push.
+      ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", resolve(knowledge.bundlePath), `${ref}:${ref}`],
       repository,
       timeoutMs,
       "bundle-invalid",

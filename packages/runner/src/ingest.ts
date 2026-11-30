@@ -321,7 +321,9 @@ async function knowledgeProposal(
     const heads = (await git(["bundle", "list-heads", bundlePath])).stdout.split("\n").filter((line) => line.length > 0)
       .map((line) => line.split(" ")[1] ?? "");
     if (heads.length !== 1 || heads[0] !== ref) throw new Rejection("knowledge-bundle-invalid");
-    await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
+    // No detached auto maintenance, as for the work branch's fetch.
+    await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+      "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
     tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
     if (tip === options.base) throw new Rejection("knowledge-zero-commits");
     if ((await git(["merge-base", "--is-ancestor", options.base, tip], [0, 1])).exitCode !== 0) throw new Rejection("knowledge-not-descendant");
@@ -533,7 +535,10 @@ async function verifyBundle(
   // fsck on fetch refuses malformed trees (a `..` or `.git` entry) where git applies it: observed on git 2.54,
   // not on the runner image's git 2.39.5, which accepts such a bundle. gitPathProblem below is the rule that
   // holds in both, so it is the one that must not be weakened.
-  await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
+  // Recent git detaches auto maintenance after a fetch; it would still be writing in the scratch repository when
+  // that is removed. Nothing here needs it.
+  await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+    "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
 
   const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
   const baseExists = await git(["cat-file", "-e", `${options.base}^{commit}`], [0, 1, 128]);
