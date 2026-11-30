@@ -1,9 +1,9 @@
 # automation (schedule と base branch の CI 失敗からの起動) 設計書
 
 **日付**: 2026-11-30
-**status**: proposed
+**status**: approved
 **対象 issue**: chun-mura/aidd-autopilot#27
-**前提**: main (042a007) に、open の PR #66 (run ごとの worker プロセス、dispatch / advance の分割、run lock)、#63 (GitHub App)、#68 (ハーネス検証) がマージされた状態を前提にする。base branch の CI 失敗の trigger は、follow-up run の設計 (`2026-11-30-follow-up-runs-design.md`) の #23 が controller の App に足す actions:read を使う。予算は #28 に依存する (下の「#28 に求める interface」)。
+**前提**: main (5088c70)。#66 (run ごとの worker プロセス、dispatch / advance の分割、run lock) と #63 (GitHub App) はマージ済み。open の #68 (ハーネス検証) がマージされた状態を前提にする。base branch の CI 失敗の trigger は、follow-up run の設計 (`2026-11-30-follow-up-runs-design.md`) の #23 が controller の App に足す actions:read を使う。予算は #28 に依存する (下の「#28 に求める interface」)。
 
 ## 背景
 
@@ -24,7 +24,7 @@
 
 - Slack、外部から叩ける webhook、LLM の preflight (Issue の範囲外どおり)。webhook を入れるなら別 Issue にする。
 - base branch 以外 (PR の branch、任意の branch) の CI 失敗。PR の CI 失敗は follow-up run (#23) が扱う。
-- CI ログの末尾を Issue に載せること。所有者の決定は「本文はテンプレートと trigger のデータだけ」で、ログはデータとして載せない (下の「所有者に確かめたいこと」)。
+- CI ログの末尾を Issue に載せること。所有者の決定は「本文はテンプレートと trigger のデータだけ」で、ログはデータとして載せない (下の「残る注意点」)。
 - 過去の起動の取りこぼしを全部やり直すこと (backfill)。
 - cron 式の名前 (`MON`、`JAN`) と拡張 (`@daily`、`L`、`W`、`#`、秒の欄)。
 - 期間ごとの予算の集計と上限そのもの (#28)。
@@ -193,11 +193,15 @@ automation は2か所で `check` を呼ぶ。(1) tick が fire 記録を書く�
 
 ## 依存と順序
 
-1. #66 (worker と枠)、#63 (App)、#28 (期間の予算) のマージ。
+1. #28 (期間の予算) のマージ。#66 (worker と枠) と #63 (App) はマージ済み。
 2. ci_failure の trigger は #23 (actions:read) のマージの後。schedule だけを先に入れる場合は、ci_failure の schema を受け入れずに設定エラーにしておき、#23 の後に足す。
 
-## 所有者に確かめたいこと
+## 設計のレビューで所有者が決めたこと (2026-11-30)
 
-- **#28 を前提にする**: 期間の上限が無いまま定時の起動を入れないため、#27 の実装は #28 の後にした。automation ごとの `limits.max_usd` と `max_fires_per_hour` だけで先に入れてよいなら、release gate の条件を外せる。
+- **#27 は #28 の後**: 期間の上限が無いまま定時の起動を入れない。#27 の実装 PR は #28 のマージ後にマージし、release gate は automation の宣言があるリポジトリに #28 の期間の上限を要求する。
+- **base の CI 失敗の trigger が使う権限は actions:read だけ** (#23 と同じ決定)。対象は GitHub Actions の workflow run に限る。
+
+## 残る注意点
+
 - **CI ログを Issue に載せない**: base の CI 失敗の automation では、agent は GitHub に通信できないので、ログを読めずに再現から始めることになる。載せるなら、Issue の本文ではなく、#23 の follow-up と同じく request の信頼しないデータとして渡す形を別に設計する。
 - **catch-up の窓の既定 60 分**: 長く止まった後の1回を捨てる。夜間の仕事を朝に必ず1回動かしたいなら、automation ごとに窓を指定できるようにする。

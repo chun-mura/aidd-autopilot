@@ -1,9 +1,9 @@
 # 知見の提案 (知識ファイルへの PR) 設計書
 
 **日付**: 2026-11-30
-**status**: proposed
+**status**: approved
 **対象 issue**: chun-mura/aidd-autopilot#30
-**前提**: main (042a007) に、open の PR #66 (run ごとの worker)、#63 (GitHub App。runner token は publish の直前に発行)、#67 (`split_proposed`。ingest の「設計書だけ」の検査)、#68 (ハーネス検証) がマージされた状態を前提にする。aidd は vendor の pin (`image/vendor/LOCK.json`、aidd 0.109.0) の時点。
+**前提**: main (5088c70)。#66 (run ごとの worker) と #63 (GitHub App。runner token は publish の直前に発行) はマージ済み。open の #67 (`split_proposed`。ingest の「設計書だけ」の検査) と #68 (ハーネス検証) がマージされた状態を前提にする。aidd は vendor の pin (`image/vendor/LOCK.json`、aidd 0.109.0) の時点。
 
 ## 背景
 
@@ -26,7 +26,7 @@
 - 知見の抽出の手順そのもの (aidd の担当)。
 - follow-up run (#22/#23) の後の知見の提案。follow-up のレビュー指摘は知見の材料として有力だが、初版は Issue の run の成功時だけにする。follow-up の仕組みが入った後に、同じ phase を follow-up の成功時にも動かすかを決める。
 - 知識ファイルの整理・削除 (aidd の `asset-audit` の担当で、人が手元で行う)。
-- `.claude/**` を自動実行される path に足すこと (下の「所有者に確かめたいこと」。別 Issue にする)。
+- `.claude/**` を自動実行される path に足すこと。所有者の決定で、別の PR で `DEFAULT_AUTO_EXEC_PATHS` に足す (下の「設計のレビューで所有者が決めたこと」)。
 
 ## 決めたこと
 
@@ -35,15 +35,15 @@
 | 同じ PR か別 PR か | **別 PR にする**。知見の変更は、作業の PR とは別の branch (`aidd/<...>-knowledge-<run_id>`) に、作業の branch ではなく base commit から作り、別の PR (`知見: #<Issue 番号>`、ラベル `aidd:knowledge`) にする | 下の「別 PR を選んだ理由」 |
 | 知識ファイルの変更の検査 | ingest に「知識ファイルだけ」の検査を足す。知見の branch は、`base..tip` のどの commit もリポジトリ設定の `knowledge.paths` に合う通常のファイルだけに触れ、各ファイルは `.md` で、追加・変更だけ (削除と rename は拒否)、足した行の合計が `knowledge.max_added_lines` 以下、差分の合計が `knowledge.max_bytes` 以下であることを確かめる。外れたら知見の branch だけを捨てる (`knowledge-rejected`)。作業の branch の結果には影響させない | #67 の `split-not-design-only` と同じく、agent の container の中の検査は偽装できる (`git replace` など) ので、検証済みの bundle と固定した base の上で ingest が強制する。知見の失敗で、本来の仕事 (作業の PR) を失わない |
 | 置き場の制限 | `knowledge.paths` は `CLAUDE.md`、`AGENTS.md`、`docs/` 配下のパターン (`docs/agents/**` など) に限る。`.claude/**`、`.github/**`、`.aidd/**`、自動実行される path に重なるもの、`..` や絶対パスは設定エラー | 知識は読まれる文書に限り、実行される設定 (`.claude/settings.json` の hooks など) に広げない |
-| 作業の PR の中の知識ファイルの変更 | この設計では拒否しない。作業の PR が `knowledge.paths` に触れているとき、controller は PR 本文の末尾に固定文「この PR は知識ファイル (<path>) を変更しています。次の run からの指示が変わります」を足す | 人が Issue で `CLAUDE.md` の更新を頼むことは正当にある。拒否すると正当な仕事が止まる。見落としを防ぐために目立たせる。拒否するか、#24 のリスクの振り分けで扱うかは所有者に確かめる |
-| aidd の skill の使い方 | autopilot は、aidd が提供する**モデルが起動できる・質問をしない**知見の抽出の skill を、知見の phase のプロンプトから1回起動し、その skill が返す構造化の出力 (下の「aidd に求める interface」) を検査するだけにする。今の `retro` は対象が違い (aidd 自身の資産)、`incident-retro` は対話型で `disable-model-invocation` なので、どちらもそのままは使えない。aidd 側に Issue を作り、その skill (または `incident-retro` の headless の出力形式) を足してもらう | autopilot に「何を知見とするか」の判断を書くと、aidd と autopilot で同じ種類の知識が二重になる (CLAUDE.md の「重複禁止」)。Issue の決めること「aidd の retro に autopilot 向けの出力形式が要るか」への答えは「要る。ただし対象は retro ではなく incident-retro の系統」 |
+| 作業の PR の中の知識ファイルの変更 | この設計では拒否しない。作業の PR が `knowledge.paths` に触れているとき、controller は PR 本文の末尾に固定文「この PR は知識ファイル (<path>) を変更しています。次の run からの指示が変わります」を足す | 人が Issue で `CLAUDE.md` の更新を頼むことは正当にある。拒否すると正当な仕事が止まる。見落としを防ぐために目立たせる (所有者の決定) |
+| aidd の skill の使い方 | autopilot は、aidd が提供する**モデルが起動できる・質問をしない**知見の抽出の skill を、知見の phase のプロンプトから1回起動し、その skill が返す構造化の出力 (下の「aidd に求める interface」) を検査するだけにする。今の `retro` は対象が違い (aidd 自身の資産)、`incident-retro` は対話型で `disable-model-invocation` なので、どちらもそのままは使えない。所有者の決定で、aidd のリポジトリに headless の知見の抽出の skill を足し、autopilot は vendor の pin を上げてそれを呼ぶ | autopilot に「何を知見とするか」の判断を書くと、aidd と autopilot で同じ種類の知識が二重になる (CLAUDE.md の「重複禁止」)。Issue の決めること「aidd の retro に autopilot 向けの出力形式が要るか」への答えは「要る。ただし対象は retro ではなく incident-retro の系統」 |
 | 抽出の材料 | 同じ run の phase の成果物 (triage、design、implement、verify の各回の結果、review の指摘と disposition)、ハーネス検証の失敗の要約 (#68)、知識ファイルの今の内容。Issue の本文は今どおり信頼しないデータとして区切る | 「次の run に効く」知見は、この run で手戻りになったこと (検証の失敗、review の指摘) に出る。成果物は Issue の本文の影響を受けうるので、提案は信頼しないものとして人がレビューする |
 | いつ動かすか | Issue の run が `succeeded` になる直前 (review の後、成果物を書く前)。`needs_info`・`blocked`・`split_proposed` では動かさない | 作業の PR が作られる run だけを対象にし、PR の数を作業の PR 1つにつき最大1つに抑える。失敗した run の知見は重要だが、作業の PR が無いと人が文脈を追えない (範囲外の候補) |
 | 予算 | 知見の phase の予算は、run の残り予算と `knowledge.max_usd` (既定 0.5、ホストの `max_usd_per_task` の 20% 以下) の小さい方。残りが足りなければ phase を飛ばし、作業の結果は変えない | 知見のために本来の仕事の予算を食わない |
 | 有効にする条件 | リポジトリ設定 `knowledge.enabled` (既定 false)。ホスト config の `knowledge_proposals` (既定 false) と両方が true のときだけ動く | PR が増え、指示の汚染の経路にもなるので、既定では動かさない (opt-in) |
 | PR の数の上限 | `knowledge.max_open_pull_requests` (既定 1)。dispatch の時点で、そのリポジトリの open の `aidd:knowledge` PR がこの数以上なら、request の `knowledge.enabled` を false にして run を出す | レビューされない知見の PR が積み上がると、人が全部を読まなくなる。読まれない提案は意味がない |
 | 知見の PR の本文 | controller が固定の書式で組み立てる。冒頭に「この PR は次の run から読まれる指示を変えます。自動ではマージされません。内容がモデルの出力で、Issue の本文の影響を受けうることを前提にレビューしてください」を置き、元の Issue と作業の PR へのリンク、変更したファイルと行数を書く。モデルが書いた要約 (`knowledge_summary`) は 2000 文字に切り、`@` をメンションとして効かない形にして、引用の中に置く | レビューする人に、これが何を変える PR かを最初に伝える |
-| 人のレビュー | 知見の PR の base は作業の PR と同じ base branch で、release gate がすでに「PR 必須」の ruleset を確かめている。autopilot は approve もマージもしない (今の不変条件)。ruleset で必須の承認数を 1 以上にすることを README で求める | Issue の「人のレビューなしにマージされる経路がない」。ruleset の承認数は GitHub の外部状態なので、release gate で検査するかは所有者に確かめる |
+| 人のレビュー | 知見の PR の base は作業の PR と同じ base branch で、release gate がすでに「PR 必須」の ruleset を確かめている。autopilot は approve もマージもしない (今の不変条件)。ruleset で必須の承認数を 1 以上にすることを README で求める | Issue の「人のレビューなしにマージされる経路がない」。所有者の決定で、ruleset の承認数に頼り、release gate では検査しない |
 | publish | publish stage が2つの branch を順に push する (作業の branch、知見の branch)。runner token は #63 のまま1つで、push のたびに force を使わない。知見の branch の push が失敗しても作業の branch の結果は変えない | token の発行と失効を1回に保つ。新しい branch なので fast-forward の問題は起きない |
 | PR の作成の順序 | 作業の PR を作り、`markDone` の前に知見の PR を作る。知見の PR の作成に失敗したら、作業の PR にコメントで知らせ (冪等)、run は `succeeded` にする | 知見は付属物で、本来の仕事の完了を妨げない |
 
@@ -65,7 +65,7 @@
 
 ## aidd に求める interface
 
-aidd 側の Issue として、次を満たす skill (名前は aidd が決める。ここでは `knowledge-proposal` と呼ぶ) を求める。
+aidd のリポジトリに、次を満たす skill (名前は aidd が決める。ここでは `knowledge-proposal` と呼ぶ) を求める。
 
 - モデルが Skill ツールで起動できる (`disable-model-invocation` を付けない)。質問をせず、材料が足りなければ「提案なし」を返す。
 - 入力: 対象リポジトリの作業コピー (cwd)、知識ファイルの置き場 (`knowledge.paths`)、量の上限、run の材料 (上の「抽出の材料」。プロンプトで渡す)。
@@ -146,9 +146,9 @@ aidd 側の skill が入るまで、#30 の実装は始めない。vendor の pi
 - 次の run で、マージされた知識が参照される (CLAUDE.md / AGENTS.md 経由。実機の記録)
 - `npm test` / `npm run typecheck` / `npm run test:e2e` が通り、`npm run test:docker` の記録がある
 
-## 所有者に確かめたいこと
+## 設計のレビューで所有者が決めたこと (2026-11-30)
 
-- **aidd 側の Issue**: 今の `retro` は対象が違い、`incident-retro` は対話型でモデルが起動できない。知見の抽出の skill (または `incident-retro` の headless の出力形式) を aidd に足す Issue を作る必要がある。aidd 側の変更が入るまで #30 は実装できない。
-- **`.claude/**` が自動実行される path に入っていない**: 対象リポジトリの `.claude/settings.json` の hooks は、そのリポジトリで Claude Code を使う人の手元と、次の run の agent stage で自動で実行される。`.vscode/**` や `.husky/**` と同じ性質なので、`DEFAULT_AUTO_EXEC_PATHS` に `.claude/**` を足すことを別 Issue で提案する (この設計の範囲外。足すと、`.claude/` を変える Issue は autopilot では処理できなくなる)。
-- **作業の PR の中の知識ファイルの変更**: この設計では拒否せず、PR 本文に固定文を足して目立たせる。拒否する、または #24 のリスクの振り分けで高リスクにする方が良いかを決めてほしい。
-- **ruleset の承認数**: 「人のレビュー必須」を GitHub の ruleset の必須承認数 (1 以上) で担保する前提にした。release gate で承認数まで検査するかは決めていない (今の gate は PR 必須と bypass actor だけを見る)。
+- **aidd に headless の知見の抽出の skill を足す**: モデルが起動でき、`AskUserQuestion` を使わない skill を aidd のリポジトリに足す。autopilot は vendor の pin を上げてその skill を呼ぶ。上の「aidd に求める interface」の JSON の形を、aidd と autopilot の間の契約とする。aidd 側の変更が入るまで #30 は実装しない。
+- **`.claude/**` は自動実行される path にする**: 対象リポジトリの `.claude/settings.json` の hooks は、そのリポジトリで Claude Code を使う人の手元と、次の run の agent stage で自動で実行される。別の PR で `DEFAULT_AUTO_EXEC_PATHS` に `.claude/**` を足す。`.claude/` を変える Issue は autopilot では処理しない。この設計の `knowledge.paths` が `.claude/**` を設定エラーにすることと整合する。
+- **作業の PR の中の知識ファイルの変更は拒否しない**: PR 本文の末尾に固定文を足して目立たせる (上の表のとおり)。
+- **人のレビュー必須は ruleset の必須承認数で担保する**: release gate で承認数までは検査しない (今の gate は PR 必須と bypass actor を見る)。README で、base branch の ruleset の必須承認数を 1 以上にすることを求める。

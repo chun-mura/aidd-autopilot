@@ -1,9 +1,9 @@
 # follow-up run (レビュー指摘と CI 失敗への追従) 設計書
 
 **日付**: 2026-11-30
-**status**: proposed
+**status**: approved
 **対象 issue**: chun-mura/aidd-autopilot#22 (レビュー指摘)、#23 (CI 失敗)
-**前提**: main (042a007) に、open の PR #66 (run ごとの worker プロセス、dispatch / advance の分割、run lock)、#63 (GitHub App。controller が installation token を発行し、runner には publish の直前に contents:write の run ごとの token を発行して、publish の後に失効させる)、#67 (終端状態 `split_proposed`)、#68 (ハーネス検証 `verify.commands`) がマージされた状態を前提にする。行番号は main の時点のもの。
+**前提**: main (5088c70)。#66 (run ごとの worker プロセス、dispatch / advance の分割、run lock) と #63 (GitHub App。controller が installation token を発行し、runner には publish の直前に contents:write の run ごとの token を発行して、publish の後に失効させる) はマージ済み。open の #67 (終端状態 `split_proposed`) と #68 (ハーネス検証 `verify.commands`) がマージされた状態を前提にする。行番号は 042a007 の時点のもの。
 
 ## 背景
 
@@ -45,7 +45,7 @@
 | コンフリクト | 人に回す。PR にコメントし、merge commit を自動で作らない |
 | force push | しない。commit を足すだけ |
 | 信頼しないデータ | review の本文とコメント、CI ログの末尾は、区切って信頼しないデータとして渡す |
-| 権限 | controller の App に actions:read を足す。#23 の実装 PR でだけ足す |
+| 権限 | controller の App に actions:read だけを足す。#23 の実装 PR でだけ足す。CI は GitHub Actions だけを対象にする |
 | 指摘への返事 | fixed / deferred / rejected を PR に返信する |
 
 ### この設計で決めたこと
@@ -176,7 +176,7 @@
 1. **PR 1 (#22)**: follow-up run の仕組み全体とレビューの起動。contracts・core・台帳・workspace の準備・publish の事前確認・`no_changes`・workflow の `follow-up` phase・返事・上限・コンフリクト・stop/cleanup/reconcile/並列。CI の起動は入れない。App の権限は変えない (PR と review の読み取りは pull_requests read で足りる)。
 2. **PR 2 (#23)**: CI の起動。App の権限に actions:read、workflow run と job の読み取り、ログの取得と整形と redaction、失敗の署名と連続失敗の上限。README に App の権限の変更手順 (GitHub の App 設定で権限を足し、installation の所有者が承認する) を書く。
 
-PR 1 は #66・#63・#68 のマージ後に始める。PR 2 は PR 1 のマージ後に始める。
+#66・#63 はマージ済み。PR 1 は #68 のマージ後に始める。PR 2 は PR 1 のマージ後に始める。
 
 ## 試験計画
 
@@ -217,8 +217,8 @@ PR 1 は #66・#63・#68 のマージ後に始める。PR 2 は PR 1 のマー�
 - controller の App の権限に actions:read が入り、README に権限の変更手順がある
 - `npm test` / `npm run typecheck` / `npm run test:e2e` が通る
 
-## 所有者に確かめたいこと
+## 設計のレビューで所有者が決めたこと (2026-11-30)
 
-- **GitHub Actions 以外の CI を対象にしない**: 他の App の check run と commit status を読むには Checks read・Commit statuses read が要る。所有者の決定 (actions:read だけを足す) に合わせ、初版は GitHub Actions に限った。広げるなら別 Issue にする。
-- **止まった PR を戻すコマンドを作らない**: 戻すには台帳のファイルを手で消す運用にした。頻繁に要るなら `controller follow-up reset <PR>` のようなコマンドを別に足す。
-- **既定で有効**: ホスト config に `follow_up` を書かなくても、上限の既定値 (3回、`max_usd_per_task` 分) で有効になる。導入時に無効から始めたい場合は、既定を無効に変える。
+- **CI は GitHub Actions だけ**: controller の App に足す権限は actions:read だけ。他の App の check run と commit status (Checks read・Commit statuses read が要る) は対象にしない。広げるなら別 Issue にする。
+- **止まった PR を戻すコマンドは作らない**: 戻すには台帳のファイルを手で消す。README にその手順を書く。
+- **既定で有効**: ホスト config に `follow_up` を書かなくても、上限の既定値 (3回、`max_usd_per_task` 分、連続失敗2回) で有効になる。
