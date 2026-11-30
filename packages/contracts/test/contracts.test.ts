@@ -295,8 +295,14 @@ describe("follow-up contracts", () => {
       ...request, kind: "follow_up", follow_up: { ...followUp, findings: [{ id: "has space", kind: "review", body: "x" }] },
     }).ok).toBe(false);
     expect(validateRunRequest({
-      ...request, kind: "follow_up", follow_up: { ...followUp, findings: [{ id: "ci-1", kind: "ci", body: "x" }] },
+      ...request, kind: "follow_up", follow_up: { ...followUp, findings: [{ id: "check-1", kind: "check_run", body: "x" }] },
     }).ok).toBe(false);
+  });
+
+  it("accepts a failed CI job as a ci finding", () => {
+    expect(validateRunRequest({
+      ...request, kind: "follow_up", follow_up: { ...followUp, findings: [{ id: "ci-1", kind: "ci", body: "Workflow: ci\nJob: test" }] },
+    }).ok).toBe(true);
   });
 
   it("accepts the no_changes result status", () => {

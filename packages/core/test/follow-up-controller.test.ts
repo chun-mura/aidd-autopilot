@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   autopilotLedger,
   autopilotPullRequest,
+  FakeCiSource,
   FakePullRequestSource,
   FOLLOW_UP_HEAD,
   followUpResult,
@@ -83,6 +84,7 @@ function system(options: {
   /** Repositories with a model data policy (configured ones). Default: all. */
   configured?: string[];
   notifier?: Notifier;
+  ci?: FakeCiSource;
 } = {}) {
   const store = new MemoryRunStore();
   const issues = new RecordingIssues();
@@ -112,7 +114,10 @@ function system(options: {
     modelDataPolicy: (repository) => options.configured !== undefined && !options.configured.includes(repository)
       ? undefined
       : { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" },
-    followUps: { ledger: ledgers, pullRequests, policy: defaultFollowUpPolicy(5), warn: (message) => warnings.push(message) },
+    followUps: {
+      ledger: ledgers, pullRequests, policy: defaultFollowUpPolicy(5), warn: (message) => warnings.push(message),
+      ...(options.ci === undefined ? {} : { ci: options.ci }),
+    },
     ...(options.notifier === undefined ? {} : { notifier: options.notifier }),
     ...(options.repositoryConfig === undefined ? {} : { repositoryConfig: options.repositoryConfig }),
     ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
@@ -354,6 +359,145 @@ describe("follow-up dispatch", () => {
 
     expect(await dispatchAll(controller)).toEqual([]);
     expect(ledgers.get("owner/repo", 12)?.closed).toEqual({ at: NOW.toISOString() });
+  });
+});
+
+describe("CI follow-ups", () => {
+  const NEXT_HEAD = "d".repeat(40);
+
+  it("records a follow-up for a settled CI failure on the head, with its runs and signature", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const { controller, store, ledgers } = system({ ci });
+    await ledgers.save(autopilotLedger());
+
+    expect(await dispatchAll(controller)).toEqual(["run-2"]);
+    expect(store.records.get("run-2")?.follow_up?.trigger).toMatchObject({
+      event_ids: [`ci:${FOLLOW_UP_HEAD}`], review_ids: [], ci: { head_sha: FOLLOW_UP_HEAD, run_ids: [9], repeats: 0 },
+    });
+    expect(ledgers.get("owner/repo", 12)).toMatchObject({ last_ci_signature: expect.stringMatching(/^[0-9a-f]{64}$/), consecutive_failures: { ci: 0 } });
+  });
+
+  it("starts nothing while CI is still running, or after it passed", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    ci.runs.get(FOLLOW_UP_HEAD)![0]!.status = "in_progress";
+    const running = system({ ci });
+    await running.ledgers.save(autopilotLedger());
+    expect(await dispatchAll(running.controller)).toEqual([]);
+
+    ci.runs.get(FOLLOW_UP_HEAD)![0]!.status = "completed";
+    ci.runs.get(FOLLOW_UP_HEAD)![0]!.conclusion = "success";
+    const passed = system({ ci });
+    await passed.ledgers.save(autopilotLedger());
+    expect(await dispatchAll(passed.controller)).toEqual([]);
+  });
+
+  it("gives the run the failed job and its bounded log tail as an untrusted ci finding", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD, { log: "npm test\nexpected 1 to be 2" });
+    const f = system({ ci, result: (runId) => followUpResult({ runId, branch: BRANCH, fixed: ["ci-77"] }) });
+    await f.ledgers.save(autopilotLedger());
+    const [runId] = await dispatchAll(f.controller);
+
+    await f.controller.advance(runId!);
+
+    expect(f.artifacts.requests[0]!.follow_up!.findings).toEqual([{
+      id: "ci-77", kind: "ci", body: "Workflow: ci\nJob: test\nConclusion: failure\nLog (last part):\nnpm test\nexpected 1 to be 2",
+    }]);
+    expect(f.store.records.get(runId!)?.state).toBe("succeeded");
+    expect(f.pullRequests.comments).toEqual([expect.objectContaining({ body: expect.stringContaining("### ci-77") })]);
+  });
+
+  it("never starts a second follow-up for the same head sha, and follows the next head's failure", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const f = system({ ci, result: (runId) => followUpResult({ runId, branch: BRANCH, fixed: ["ci-77"] }) });
+    await f.ledgers.save(autopilotLedger());
+    const [first] = await dispatchAll(f.controller);
+    await f.controller.advance(first!);
+
+    await f.ledgers.save(withoutPoll(f.ledgers.get("owner/repo", 12)!));
+    expect(await dispatchAll(f.controller, f.store.all())).toEqual([]);
+
+    // The follow-up's own push moved the head; the same job fails there again.
+    f.pullRequests.pullRequests.set(12, autopilotPullRequest({ head: { ref: BRANCH, sha: NEXT_HEAD, repository: "owner/repo" } }));
+    ci.failOn(NEXT_HEAD, { runId: 10, jobId: 78 });
+    await f.ledgers.save(withoutPoll(f.ledgers.get("owner/repo", 12)!));
+    const [second] = await dispatchAll(f.controller, f.store.all());
+    expect(f.store.records.get(second!)?.follow_up?.trigger.ci).toMatchObject({ head_sha: NEXT_HEAD, repeats: 1 });
+  });
+
+  it("halts the pull request once the same failure has come back the limit's number of times", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const { controller, ledgers, pullRequests, store } = system({ ci });
+    const signature = (await (async () => {
+      const probe = system({ ci });
+      await probe.ledgers.save(autopilotLedger());
+      await dispatchAll(probe.controller);
+      return probe.ledgers.get("owner/repo", 12)!.last_ci_signature!;
+    })());
+    await ledgers.save(autopilotLedger({ last_ci_signature: signature, consecutive_failures: { run: 0, ci: 1 } }));
+
+    expect(await dispatchAll(controller)).toEqual([]);
+    expect(store.records.size).toBe(0);
+    expect(ledgers.get("owner/repo", 12)?.halted?.reason).toBe("ci_repeated");
+    expect(pullRequests.comments).toEqual([expect.objectContaining({ key: "follow-up-halted:owner/repo#12:ci_repeated" })]);
+  });
+
+  it("still dispatches a review follow-up, and counts the poll, when the Actions API refuses", async () => {
+    const ci = new FakeCiSource();
+    ci.failure = new Error("GitHub 403: Resource not accessible by integration");
+    const { controller, ledgers, pullRequests, store, warnings } = system({ ci });
+    withReview(pullRequests);
+    await ledgers.save(autopilotLedger());
+
+    expect(await dispatchAll(controller)).toEqual(["run-2"]);
+    expect(store.records.get("run-2")?.follow_up?.trigger).toEqual({ event_ids: ["review:101"], review_ids: [101] });
+    expect(ledgers.get("owner/repo", 12)?.last_polled_at).toBe(NOW.toISOString());
+    expect(warnings).toEqual([expect.stringContaining("CI of owner/repo#12 could not be read")]);
+  });
+
+  it("counts the poll when the Actions API refuses and there is no review", async () => {
+    const ci = new FakeCiSource();
+    ci.failure = new Error("GitHub 403");
+    const { controller, ledgers } = system({ ci });
+    await ledgers.save(autopilotLedger());
+
+    expect(await dispatchAll(controller)).toEqual([]);
+    expect(ledgers.get("owner/repo", 12)?.last_polled_at).toBe(NOW.toISOString());
+  });
+
+  it("goes on with the review findings when the failed jobs cannot be read at launch", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const f = system({ ci });
+    withReview(f.pullRequests);
+    await f.ledgers.save(autopilotLedger());
+    const [runId] = await dispatchAll(f.controller);
+    ci.failure = new Error("GitHub 502");
+
+    await f.controller.advance(runId!);
+
+    expect(f.artifacts.requests[0]!.follow_up!.findings.map((finding) => finding.id)).toEqual(["review-101", "comment-501"]);
+    expect(f.warnings).toEqual([expect.stringContaining("goes on without them")]);
+  });
+
+  it("reads no CI when the repository turns CI follow-ups off", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const { controller, ledgers } = system({
+      ci,
+      repositoryConfig: () => ({
+        ok: true, blob_sha: "b".repeat(40), base_branch: "main", limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 },
+        follow_up: { ...defaultFollowUpPolicy(5), ci: false },
+      }),
+    });
+    await ledgers.save(autopilotLedger());
+
+    expect(await dispatchAll(controller)).toEqual([]);
+    expect(ci.calls).toEqual([]);
   });
 });
 

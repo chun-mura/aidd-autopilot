@@ -24,6 +24,8 @@ const followUpFindingId = { type: "string", pattern: "^[A-Za-z0-9_.-]{1,64}$" } 
 /** Upper bounds on what a follow-up request carries from GitHub. The controller truncates to these. */
 export const MAX_FOLLOW_UP_FINDINGS = 100;
 export const MAX_FOLLOW_UP_FINDING_BODY = 8000;
+/** At most this many failed CI jobs are handed to one follow-up, each as one `ci` finding. */
+export const MAX_FOLLOW_UP_CI_JOBS = 3;
 
 /**
  * What a follow-up run is asked to address on an existing pull request. Every `body` is untrusted text
@@ -47,7 +49,8 @@ const followUpSection = {
         required: ["id", "kind", "body"],
         properties: {
           id: followUpFindingId,
-          kind: { enum: ["review", "review_comment"] },
+          /** `ci`: a failed GitHub Actions job (workflow, job, and a bounded, sanitized log tail in `body`). */
+          kind: { enum: ["review", "review_comment", "ci"] },
           author: nonEmptyString,
           path: nonEmptyString,
           line: { type: "integer", minimum: 1 },
@@ -412,6 +415,8 @@ export const repositoryConfigSchema = {
       properties: {
         /** Start a follow-up on a trusted "changes requested" review. Defaults to true. */
         review: { type: "boolean" },
+        /** Start a follow-up on a failed GitHub Actions run on the pull request head. Defaults to true. */
+        ci: { type: "boolean" },
         max_runs_per_pull_request: { type: "integer", minimum: 1 },
         max_usd_per_pull_request: { type: "number", minimum: 0 },
         max_consecutive_failures: { type: "integer", minimum: 1 },

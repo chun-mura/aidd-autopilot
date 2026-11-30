@@ -1,5 +1,8 @@
 import type {
   ChangesRequestedReview,
+  CiRun,
+  CiSource,
+  FailedCiJob,
   FollowUpFinding,
   FollowUpLedger,
   FollowUpLedgerStore,
@@ -153,4 +156,43 @@ export function followUpResult(input: {
       total_cost: "0.5",
     },
   };
+}
+
+/** GitHub Actions in memory: runs per head sha, failed jobs per run, log tails per job. */
+export class FakeCiSource implements CiSource {
+  readonly runs = new Map<string, CiRun[]>();
+  readonly jobs = new Map<number, FailedCiJob[]>();
+  readonly logs = new Map<number, string>();
+  readonly calls: string[] = [];
+  /** When set, every Actions read throws it (a missing permission, an outage). */
+  failure: Error | undefined;
+
+  async listHeadRuns(input: { repository: string; branch: string; head_sha: string }): Promise<CiRun[]> {
+    this.calls.push(`runs:${input.head_sha.slice(0, 7)}`);
+    if (this.failure !== undefined) throw this.failure;
+    return structuredClone(this.runs.get(input.head_sha) ?? []);
+  }
+
+  async listFailedJobs(input: { repository: string; run_id: number }): Promise<FailedCiJob[]> {
+    this.calls.push(`jobs:${input.run_id}`);
+    if (this.failure !== undefined) throw this.failure;
+    return structuredClone(this.jobs.get(input.run_id) ?? []);
+  }
+
+  async readJobLogTail(input: { repository: string; job_id: number }): Promise<string | undefined> {
+    this.calls.push(`log:${input.job_id}`);
+    return this.logs.get(input.job_id);
+  }
+
+  /** A completed, failed `ci` run on `headSha` with one failed job, created long enough ago to be settled. */
+  failOn(headSha: string, input: { runId?: number; jobId?: number; job?: string; log?: string; branch?: string } = {}): void {
+    const runId = input.runId ?? 9;
+    const jobId = input.jobId ?? 77;
+    this.runs.set(headSha, [{
+      id: runId, name: "ci", head_sha: headSha, head_branch: input.branch ?? "aidd/owner-repo-issue-7-run-1",
+      status: "completed", conclusion: "failure", created_at: "2026-11-30T00:00:00.000Z",
+    }]);
+    this.jobs.set(runId, [{ job_id: jobId, workflow: "ci", job: input.job ?? "test", conclusion: "failure" }]);
+    if (input.log !== undefined) this.logs.set(jobId, input.log);
+  }
 }

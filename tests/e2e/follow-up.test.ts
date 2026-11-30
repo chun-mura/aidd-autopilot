@@ -19,7 +19,7 @@ import {
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GitHubPullRequestSource, type GitHubRequest, type GitHubTransport } from "@aidd-autopilot/adapter-github";
+import { GitHubPullRequestSource, GitHubWorkflowRuns, type GitHubRequest, type GitHubTransport } from "@aidd-autopilot/adapter-github";
 import { autopilotLedger, followUpResult } from "../../fixtures/follow-up.js";
 import { fixedRepositoryConfigs } from "../../fixtures/repository-configs.js";
 import { testGitHubApp } from "../../fixtures/github-app.js";
@@ -65,6 +65,36 @@ describe("follow-up runs", () => {
     expect(f.github.labelHistory).toEqual([["aidd:running"], []]);
 
     // The same review never starts a second run.
+    await f.expirePoll();
+    expect(await f.tick()).toBe(0);
+    await f.workersDone();
+    expect(await f.records()).toHaveLength(1);
+  });
+
+  it("follows a failed GitHub Actions run on the head once, with the job's log tail as an untrusted finding", async () => {
+    const f = await fixture({ ci: true });
+    f.github.workflowRuns.push({
+      id: 9, name: "ci", workflow_id: 501, head_sha: HEAD, head_branch: BRANCH, head_repository: { full_name: "owner/repo" },
+      event: "pull_request", status: "completed", conclusion: "failure",
+      created_at: "2026-11-30T00:00:00Z",
+    });
+    f.github.jobs.set(9, [{ id: 77, name: "test", workflow_name: "ci", conclusion: "failure" }]);
+
+    expect(await f.tick()).toBe(0);
+    await f.workersDone();
+
+    const [record] = await f.records();
+    expect(record).toMatchObject({
+      kind: "follow_up", state: "succeeded",
+      follow_up: { head_sha: HEAD, trigger: { event_ids: [`ci:${HEAD}`], review_ids: [], ci: { run_ids: [9], repeats: 0 } } },
+    });
+    expect(f.runner.requests[0]!.follow_up!.findings).toEqual([{
+      id: "ci-77", kind: "ci", body: "Workflow: ci\nJob: test\nConclusion: failure\nLog (last part):\nFAIL src/a.test.ts\nexpected 1 to be 2 [REDACTED]",
+    }]);
+    expect(f.logRequests).toEqual(["https://api.github.com/repos/owner/repo/actions/jobs/77/logs", "https://logs.example.test/77"]);
+    expect(f.github.issueComments.map((comment) => comment.body)).toEqual([expect.stringContaining("### ci-77")]);
+
+    // The same head sha never starts a second run.
     await f.expirePoll();
     expect(await f.tick()).toBe(0);
     await f.workersDone();
@@ -126,6 +156,8 @@ class InMemoryGitHub implements GitHubTransport {
   readonly issueComments: Array<{ body: string }> = [];
   readonly replies: Array<{ comment_id: number; body: string }> = [];
   readonly labelHistory: string[][] = [];
+  readonly workflowRuns: Array<Record<string, unknown>> = [];
+  readonly jobs = new Map<number, Array<Record<string, unknown>>>();
   private labels: string[] = [];
 
   async request<T>(request: GitHubRequest): Promise<T> {
@@ -157,6 +189,10 @@ class InMemoryGitHub implements GitHubTransport {
         this.labels = [...(request.parameters.labels as string[])];
         this.labelHistory.push([...this.labels]);
         return {} as T;
+      case "GET /repos/{owner}/{repo}/actions/runs":
+        return { workflow_runs: this.workflowRuns.filter((run) => run.head_sha === request.parameters.head_sha) } as T;
+      case "GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs":
+        return { jobs: this.jobs.get(Number(request.parameters.run_id)) ?? [] } as T;
       default:
         throw new Error(`unexpected GitHub request ${key}`);
     }
@@ -209,20 +245,26 @@ class FollowUpRunner implements RunnerLauncher {
   async cleanup(): Promise<void> {}
 }
 
+/** Answers each run's findings: the review and every CI job fixed, inline comments rejected. */
 class RequestArtifacts implements RunArtifacts {
+  private readonly findingIds = new Map<string, string[]>();
   async writeRequest(request: RunRequest): Promise<string> {
+    this.findingIds.set(request.run_id, (request.follow_up?.findings ?? []).map((finding) => finding.id));
     await mkdir(request.workspace.artifact_dir, { recursive: true });
     const path = join(request.workspace.artifact_dir, "request.json");
     await writeFile(path, JSON.stringify(request));
     return path;
   }
   async readResult(runId: string): Promise<unknown> {
-    return followUpResult({ runId, branch: BRANCH, fixed: ["review-101"], rejected: ["comment-501"] });
+    const ids = this.findingIds.get(runId) ?? [];
+    return followUpResult({
+      runId, branch: BRANCH, fixed: ids.filter((id) => !id.startsWith("comment-")), rejected: ids.filter((id) => id.startsWith("comment-")),
+    });
   }
   async writeResult(_result: RunResult): Promise<void> {}
 }
 
-async function fixture(options: { runs?: Parameters<typeof autopilotLedger>[0]["runs"]; holdRun?: boolean } = {}) {
+async function fixture(options: { runs?: Parameters<typeof autopilotLedger>[0]["runs"]; holdRun?: boolean; ci?: boolean } = {}) {
   await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
   const directory = await realpath(await mkdtemp(join(temporaryRoot, "aidd-e2e-follow-up-")));
   temporaryDirectories.push(directory);
@@ -234,6 +276,14 @@ async function fixture(options: { runs?: Parameters<typeof autopilotLedger>[0]["
   const ledgers = new FileFollowUpLedgerStore(ledgerDirectory(directory, "production"));
   await ledgers.save(autopilotLedger(options.runs === undefined ? {} : { runs: options.runs }));
   const github = new InMemoryGitHub();
+  const logRequests: string[] = [];
+  // GitHub answers a job log request with one redirect to the log's storage.
+  const logFetch = (async (url: string | URL | Request) => {
+    logRequests.push(String(url));
+    return logRequests.length % 2 === 1
+      ? new Response(null, { status: 302, headers: { location: "https://logs.example.test/77" } })
+      : new Response(`FAIL src/a.test.ts\nexpected 1 to be 2 ghp_${"x".repeat(36)}`, { status: 200 });
+  }) as typeof globalThis.fetch;
   const issues = new RecordingIssues();
   const runner = new FollowUpRunner(directory, options.holdRun === true);
   let sequence = 1;
@@ -253,6 +303,7 @@ async function fixture(options: { runs?: Parameters<typeof autopilotLedger>[0]["
       ledger: ledgers,
       pullRequests: new GitHubPullRequestSource({ repositories: config.repositories, transport: github }),
       policy: defaultFollowUpPolicy(config.limits.max_usd),
+      ...(options.ci === true ? { ci: new GitHubWorkflowRuns({ transport: github, token: async () => "installation-token", fetch: logFetch }) } : {}),
     },
     createRunId: () => `run-${++sequence}`,
   });
@@ -275,6 +326,7 @@ async function fixture(options: { runs?: Parameters<typeof autopilotLedger>[0]["
   const quiet = () => new Writable({ write(_chunk, _encoding, done) { done(); } });
   return {
     github,
+    logRequests,
     issues,
     runner,
     tick: () => runCli(["tick"], {

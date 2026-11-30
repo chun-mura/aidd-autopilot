@@ -443,7 +443,7 @@ function isCalendarDate(value: string): boolean {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
-const FOLLOW_UP_KEYS = ["review", "max_runs_per_pull_request", "max_usd_per_pull_request", "max_consecutive_failures", "poll_interval_seconds"];
+const FOLLOW_UP_KEYS = ["review", "ci", "max_runs_per_pull_request", "max_usd_per_pull_request", "max_consecutive_failures", "poll_interval_seconds"];
 
 /** Follow-ups are on by default: three runs, one task budget, two failures in a row, polled every five minutes. */
 function followUpPolicy(value: unknown, maxUsdPerTask: number): FollowUpPolicy {
@@ -454,8 +454,10 @@ function followUpPolicy(value: unknown, maxUsdPerTask: number): FollowUpPolicy {
     if (!FOLLOW_UP_KEYS.includes(key)) throw new Error(`follow_up has unknown key: ${key}`);
   }
   if (value.review !== undefined && typeof value.review !== "boolean") throw new Error("follow_up.review must be a boolean");
+  if (value.ci !== undefined && typeof value.ci !== "boolean") throw new Error("follow_up.ci must be a boolean");
   return {
     review: value.review ?? defaults.review,
+    ci: value.ci ?? defaults.ci,
     max_runs_per_pull_request: optionalPositiveInteger(value.max_runs_per_pull_request, defaults.max_runs_per_pull_request, "follow_up.max_runs_per_pull_request"),
     max_usd_per_pull_request: optionalNonNegativeNumber(value.max_usd_per_pull_request, defaults.max_usd_per_pull_request, "follow_up.max_usd_per_pull_request"),
     max_consecutive_failures: optionalPositiveInteger(value.max_consecutive_failures, defaults.max_consecutive_failures, "follow_up.max_consecutive_failures"),
