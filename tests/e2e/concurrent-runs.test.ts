@@ -19,6 +19,7 @@ import {
 } from "@aidd-autopilot/core";
 import { succeededResult } from "../../fixtures/workflows/fake-runner.js";
 import { fixedRepositoryConfigs } from "../../fixtures/repository-configs.js";
+import { testGitHubApp } from "../../fixtures/github-app.js";
 import type { ControllerConfig } from "../../apps/controller/src/config.js";
 import { activeEmergencyStopMessage } from "../../apps/controller/src/emergency-stop.js";
 import { runCli } from "../../apps/controller/src/main.js";
@@ -219,9 +220,7 @@ async function fixture(queued: TaskRef[]) {
 function controllerConfig(dataDirectory: string): ControllerConfig {
   return {
     repositories: ["owner/repo"],
-    controllerGithubToken: "controller-token",
-    runnerGithubToken: "runner-token",
-    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    githubApp: testGitHubApp(),
     runnerModelToken: "model-token",
     runnerModelAuthMode: "oauth",
     runnerImage: `sha256:${"a".repeat(64)}`,

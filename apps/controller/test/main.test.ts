@@ -702,7 +702,7 @@ describe("production command gate", () => {
     const result = await runGate("tick", config);
 
     expect(result.exitCode).toBe(1);
-    expect(result.calls).toEqual(["reconcile:run-live"]);
+    expect(result.calls).toEqual(["advance:run-live"]);
     expect(result.stderr).toContain("Production dispatch refused: github_app.private_key_path must be owner-only");
   });
 

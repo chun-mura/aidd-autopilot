@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Controller, FileRunStore, type IssueContext, type IssueSource, type PullRequestInput, type RunArtifacts, type RunRecord, type TaskRef } from "@aidd-autopilot/core";
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
+import { testGitHubApp, testGitHubAppKeyPath } from "../../../fixtures/github-app.js";
 import { assertHostCapacity, loadConfig, type ControllerConfig } from "../src/config.js";
 import { runCli } from "../src/main.js";
 import { runLockPath, spawnDetachedWorker, withRunLock } from "../src/run-worker.js";
@@ -332,9 +333,7 @@ function modelDataPolicy() {
 function baseConfig(dataDirectory: string): ControllerConfig {
   return {
     repositories: ["owner/repo"],
-    controllerGithubToken: "controller-token",
-    runnerGithubToken: "runner-token",
-    runnerGithubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    githubApp: testGitHubApp(),
     runnerModelToken: "model-token",
     runnerModelAuthMode: "oauth",
     runnerImage: `sha256:${"a".repeat(64)}`,
@@ -366,12 +365,10 @@ async function configFile(overrides: Record<string, unknown> = {}): Promise<stri
   const path = join(directory, "config.json");
   await writeFile(path, `${JSON.stringify({
     repositories: ["owner/repo"],
-    controller_github_token: "controller-token",
-    runner_github_token: "runner-token",
+    github_app: { app_id: 1, private_key_path: testGitHubAppKeyPath(), installations: { owner: 1 } },
     runner_model_token: "model-token",
     runner_model_auth_mode: "oauth",
     runner_image: `sha256:${"a".repeat(64)}`,
-    runner_github_token_expires_at: "2099-01-01T00:00:00Z",
     repository_workspaces: { "owner/repo": "/work/repo" },
     repository_model_data_policies: { "owner/repo": modelDataPolicy() },
     data_directory: "/private/controller",
