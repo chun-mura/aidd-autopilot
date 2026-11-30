@@ -110,7 +110,7 @@ function options(artifactRoot: string, remote: string): StagedRunnerOptions {
     proxyImage: PROXY_IMAGE,
     runtime: RUNTIME,
     artifactRoot,
-    egress: { deps: [], agent: ["api.anthropic.com"], publish: ["github.com"] },
+    egress: { deps: ["registry.npmjs.org"], agent: ["api.anthropic.com"], publish: ["github.com"] },
     limits: {
       cpus: 1,
       memory: "1g",
@@ -125,8 +125,8 @@ function options(artifactRoot: string, remote: string): StagedRunnerOptions {
     },
     modelToken: MODEL_SECRET,
     modelEnvironmentName: "CLAUDE_CODE_OAUTH_TOKEN",
-    runnerGitHubToken: GITHUB_SECRET,
-    runnerGitHubTokenExpiresAt: "2099-01-01T00:00:00Z",
+    runnerGitHubCredential: async () => ({ token: GITHUB_SECRET, expires_at: "2099-01-01T00:00:00Z" }),
+    revokeRunnerGitHubCredential: async () => undefined,
     testing: { localPublishRemote: remote },
   };
 }
