@@ -17,3 +17,4 @@ export {
   runResultSchema,
 } from "./schemas.js";
 export { validateRepositoryConfig, validateRunEvent, validateRunRequest, validateRunResult, type ValidationResult } from "./validate.js";
+export { isKnowledgeFile, KNOWLEDGE_BUNDLE_FILE, knowledgeBranchFor, knowledgePathPatternProblem } from "./knowledge.js";

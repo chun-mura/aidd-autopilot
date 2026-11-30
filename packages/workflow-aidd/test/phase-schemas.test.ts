@@ -1,5 +1,6 @@
 import { Ajv } from "ajv";
 import { describe, expect, it } from "vitest";
+import { isKnowledgeArtifact } from "../src/knowledge.js";
 import { schemaForPhase } from "../src/phase-schemas.js";
 import {
   isDesignDocumentArtifact,
@@ -132,7 +133,36 @@ const phaseCases: Array<{ phase: string; guard: (value: unknown) => boolean; val
       { findings: [], pr: { title: "変更する</invoke> (#7)", body: "PR本文" } },
     ],
   },
+  {
+    phase: "knowledge",
+    guard: isKnowledgeArtifact,
+    valid: [
+      { proposals: [], summary: "候補なし" },
+      { proposals: [knowledgeProposal()], summary: "lint のコマンドを足す" },
+      { proposals: Array.from({ length: 5 }, () => knowledgeProposal()), summary: "x".repeat(2000) },
+    ],
+    invalid: [
+      { proposals: [] },
+      { summary: "x" },
+      { proposals: [], summary: "" },
+      { proposals: [], summary: "  " },
+      { proposals: [], summary: "x".repeat(2001) },
+      { proposals: [], summary: "要約</invoke>" },
+      { proposals: Array.from({ length: 6 }, () => knowledgeProposal()), summary: "x" },
+      { proposals: [knowledgeProposal({ path: "" })], summary: "x" },
+      { proposals: [knowledgeProposal({ rationale: "" })], summary: "x" },
+      { proposals: [knowledgeProposal({ rationale: "理由</parameter>" })], summary: "x" },
+      { proposals: [knowledgeProposal({ evidence: [] })], summary: "x" },
+      { proposals: [knowledgeProposal({ evidence: ["verify 1"] })], summary: "x" },
+      { proposals: [knowledgeProposal({ change: "## 検証\n<invoke name=\"Bash\">" })], summary: "x" },
+      { proposals: [knowledgeProposal({ change: 1 })], summary: "x" },
+    ],
+  },
 ];
+
+function knowledgeProposal(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { path: "CLAUDE.md", rationale: "verify で同じ失敗が2回あった", evidence: ["verify-1"], change: "## 検証\n- lint は npm run lint:all", ...overrides };
+}
 
 describe.each(phaseCases)("$phase output schema", ({ phase, guard, valid, invalid }) => {
   const validate = ajv.compile(schemaForPhase(phase));

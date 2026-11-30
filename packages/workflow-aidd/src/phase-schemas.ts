@@ -118,6 +118,29 @@ const reviewSchema: JsonSchema = {
   },
 };
 
+/** aidd:knowledge-proposal's output. Placement, evidence ids, and limits are checked by planKnowledge in knowledge.ts. */
+const knowledgeSchema: JsonSchema = {
+  type: "object",
+  required: ["proposals", "summary"],
+  properties: {
+    proposals: {
+      type: "array",
+      maxItems: 5,
+      items: {
+        type: "object",
+        required: ["path", "rationale", "evidence", "change"],
+        properties: {
+          path: nonEmptyString,
+          rationale: publishedText,
+          evidence: { type: "array", minItems: 1, items: { type: "string", pattern: findingIdPattern } },
+          change: { type: "string", not: { pattern: toolMarkupPattern } },
+        },
+      },
+    },
+    summary: { ...publishedText, maxLength: 2000, pattern: "\\S" },
+  },
+};
+
 const phaseSchemas: Record<string, JsonSchema> = {
   triage: triageSchema,
   "design-generate": designGenerateSchema,
@@ -126,6 +149,7 @@ const phaseSchemas: Record<string, JsonSchema> = {
   implement: implementSchema,
   verify: verifySchema,
   review: reviewSchema,
+  knowledge: knowledgeSchema,
 };
 
 /** Maps a workflow phase such as "verify-2" or "design-review-1" onto the schema of its artifact. */
