@@ -22,6 +22,7 @@ export type BlockReasonCode =
   | "task_limit_exhausted"
   | "launch_failed"
   | "invalid_result"
+  | "verification_failed"
   | "reconcile_failed"
   | "emergency_stop"
   | "question_limit"
@@ -35,6 +36,7 @@ export const BLOCK_REASONS: Readonly<Record<BlockReasonCode, string>> = {
   task_limit_exhausted: "Task budget or wall-clock limit exhausted",
   launch_failed: "The runner could not be launched",
   invalid_result: "The runner result was rejected",
+  verification_failed: "Harness verification did not pass; the pushed branch stays on the remote",
   reconcile_failed: "The run could not be reconciled",
   emergency_stop: "Emergency stop",
   question_limit: "Question round limit exhausted",

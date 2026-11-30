@@ -314,7 +314,7 @@ Slack の Incoming Webhook にそのまま送れる JSON (`text`) に、構造�
 | `budget_cap_reached` | 期間の予算上限に達した (#28 が送る) | #28 が決める |
 
 `reason_code`: `workflow_blocked`・`workflow_failed` (workflow が止まった・失敗した)、`retry_exhausted`、`task_limit_exhausted`、
-`launch_failed`、`invalid_result`、`reconcile_failed`、`emergency_stop`、`question_limit`、`size_conflict`、`repository_config_invalid`。
+`launch_failed`、`invalid_result`、`verification_failed` (ハーネスの検証が通らなかった)、`reconcile_failed`、`emergency_stop`、`question_limit`、`size_conflict`、`repository_config_invalid`。
 
 - 送る内容: repository、Issue と PR の番号・URL、状態、`reason_code`、controller が書いた固定の理由、run id、時刻。
   Issue の本文・コメント・コード・PR の本文・モデルの出力・Issue に書いた block の文言・`stop --reason` の理由は送らない
