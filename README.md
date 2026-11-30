@@ -584,14 +584,18 @@ run は毎回まっさらな状態で始まる。前の run で分かったこ�
   `aidd/<作業の branch>-knowledge` に commit する。作業の branch とは別の、base commit から作る branch で、作業の branch と HEAD は変えない。
   提案0件・検査に通らない・予算不足・モデルの失敗はどれも、成果物 `knowledge_skipped` に理由を残すだけで、作業の結果は変えない
 - 検査: ingest は知見の branch の thin bundle (`knowledge.bundle`) を、作業の branch を検証した同じリポジトリで検査する。
-  `base..tip` のどの commit も `knowledge.paths` に合う通常の `.md` ファイルの追加・変更だけで (削除・rename・symlink・
-  自動実行される path は拒否)、足した行とバイトが上限以内であること。外れたら知見の branch だけを捨て (`knowledge_rejected`)、
+  `base..tip` のどの commit も `knowledge.paths` に合う通常の `.md` ファイルへの追記だけで (行の削除・ファイルの削除・rename・symlink・
+  自動実行される path は拒否。後の commit で戻した削除も拒否)、足した行とバイトが上限以内であること。末尾に改行の無い知識ファイルには
+  追記できないので、workflow はその提案を `no_final_newline` で飛ばす。外れたら知見の branch だけを捨て (`knowledge_rejected`)、
   作業の branch はそのまま publish する
-- publish: publish stage が作業の branch、続けて知見の branch を同じ runner token で push する。知見の push の失敗は作業の結果を変えない
+- publish: publish stage が作業の branch、続けて知見の branch を同じ runner token で push する。知見の push は stage の時間上限から
+  余裕 30 秒を引いた残りの中でだけ動き、残りが足りなければ飛ばす (`knowledge_rejected: publish-failed:timeout`)。知見の push の失敗は作業の結果を変えない
 - PR: controller は作業の PR を作ったあと、`markDone` の前に知見の PR (`知見: #<番号>`、ラベル `aidd:knowledge`) を作る。
   本文は固定の書式で、冒頭に「この PR は次の run から読まれる指示を変えます。自動ではマージされません。…」を置き、元の Issue と
   作業の PR、変更したファイルと行数 (ingest が数えたもの) を書く。モデルの要約は 2000 文字に切り、`@` をメンションとして効かない形にし、
   `<` を無害化して引用にする。知見の PR の作成に失敗したら、作業の PR に一度だけコメントで知らせ、run は `succeeded` にする
+- `controller status` は `knowledge_proposals` が `true` のとき、リポジトリごとの open の `aidd:knowledge` PR の数を表示する。
+  緊急停止の出力 (`runs[]`) は、提案できた run に `knowledge_branch` を出す (停止の前に push 済みのことがある)
 - 作業の PR が `knowledge.paths` の知識ファイルに触れている場合 (ingest が数える)、controller は作業の PR 本文の末尾に
   「この PR は知識ファイル (<path>) を変更しています。次の run からの指示が変わります」を足す。拒否はしない
 - 人のレビュー: autopilot は approve もマージもしない。知見の PR の base は作業の PR と同じ base branch で、release gate が
