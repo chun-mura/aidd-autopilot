@@ -77,9 +77,10 @@ export async function runInit(arguments_: string[], dependencies: InitDependenci
     // Refuse before asking for anything, so an operator does not type a token for nothing.
     const existing = await existingFile(configPath);
     if (existing && !options.force) throw new InitError(`${configPath} already exists. Pass --force to replace it; the current file is kept as an owner-only backup.`);
+    const parentExists = await assertOwnerOnlyParent(dirname(configPath));
 
     const config = await collectConfig(options, configPath, dependencies, prompt);
-    await ensureOwnerOnlyParent(dirname(configPath));
+    if (!parentExists) await createOwnerOnlyParent(dirname(configPath));
     const backup = existing ? await backupConfig(configPath, dependencies.now()) : undefined;
     await writeOwnerOnly(configPath, `${JSON.stringify(config, null, 2)}\n`);
 
@@ -239,16 +240,24 @@ async function existingFile(path: string): Promise<boolean> {
   }
 }
 
-/** Creates the config directory 0700. An existing one must already be closed to group and others. */
-async function ensureOwnerOnlyParent(directory: string): Promise<void> {
+/**
+ * An existing config directory must already be closed to group and others. Returns false when it is missing.
+ * Checked before any prompt, so an operator does not type a token into a run that cannot write it.
+ */
+async function assertOwnerOnlyParent(directory: string): Promise<boolean> {
   try {
     const metadata = await lstat(directory);
     if (!metadata.isDirectory()) throw new InitError(`${directory} is not a directory`);
     if ((metadata.mode & 0o077) !== 0) throw new InitError(`${directory} must be owner-only: chmod 700 ${directory}`);
-    return;
+    return true;
   } catch (error: unknown) {
-    if (!isMissing(error)) throw error;
+    if (isMissing(error)) return false;
+    throw error;
   }
+}
+
+/** Created only after every value is collected, so a refused or aborted init leaves no directory behind. */
+async function createOwnerOnlyParent(directory: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
 }
