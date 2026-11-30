@@ -18,6 +18,18 @@ const MAX_SETUP_COMMANDS = 20;
 const verifyCommand = setupCommand;
 const MAX_VERIFY_COMMANDS = 20;
 
+/**
+ * Tool-call markup that leaked into model text, such as the closing tags of a tool call. Free text that
+ * reaches a PR body, an Issue comment, or validation_summary must not carry it.
+ */
+export const toolMarkupPattern = "</?(?:antml:)?(?:invoke|parameter|function_calls)\\b";
+
+/** A high-risk path pattern of the review risk policy (matchesAnyPattern syntax). It is rendered into the PR body. */
+const riskPathPattern = { type: "string", minLength: 1, maxLength: 200, pattern: "^[^\\u0000-\\u001f\\u007f`]+$" } as const;
+const MAX_RISK_PATH_PATTERNS = 50;
+/** `shadow` computes and shows the classification in the pull request body only; `label` also applies the risk label. */
+const reviewRiskMode = { enum: ["shadow", "label"] } as const;
+
 export const runRequestSchema = {
   $id: "https://aidd.dev/autopilot/run-request-1.json",
   type: "object",
@@ -95,6 +107,15 @@ export const runRequestSchema = {
         commands: { type: "array", minItems: 1, maxItems: MAX_VERIFY_COMMANDS, items: verifyCommand },
         /** Per-command timeout. The remaining wall-clock limit can make it shorter. */
         timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+    /** Resolved review risk policy from the default branch. Absent when the repository declares none: shadow mode, no paths. */
+    review_risk: {
+      type: "object", additionalProperties: false,
+      required: ["mode", "high_risk_paths"],
+      properties: {
+        mode: reviewRiskMode,
+        high_risk_paths: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS, items: riskPathPattern },
       },
     },
   },
@@ -221,6 +242,52 @@ export const repositoryConfigSchema = {
         timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
+    review_risk: {
+      type: "object", additionalProperties: false,
+      properties: {
+        mode: reviewRiskMode,
+        high_risk_paths: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS, items: riskPathPattern },
+      },
+    },
+  },
+} as const;
+
+/** Paths that make a pull request high risk whatever the repository declares: the policy file itself. */
+export const ALWAYS_HIGH_RISK_PATHS: readonly string[] = [".aidd/autopilot.json"];
+
+/** One line of model-written text that reaches the PR body: bounded, single line, no tool-call markup. */
+const riskText = (maxLength: number) => ({
+  type: "string", minLength: 1, maxLength, pattern: "^[^\\u0000-\\u001f\\u007f]*\\S[^\\u0000-\\u001f\\u007f]*$",
+  not: { pattern: toolMarkupPattern },
+}) as const;
+
+/**
+ * The risk phase's model output: aidd autonomous-review's high-risk areas applied to the branch. Untrusted: the
+ * workflow and the controller both validate it, and only its level and these bounded lines are used.
+ */
+export const riskAssessmentSchema = {
+  type: "object", additionalProperties: false,
+  required: ["level", "reasons", "checklist"],
+  properties: {
+    level: { enum: ["low", "high"] },
+    reasons: { type: "array", minItems: 1, maxItems: 10, items: riskText(300) },
+    checklist: { type: "array", minItems: 1, maxItems: 10, items: riskText(200) },
+  },
+} as const;
+
+/**
+ * The `review_risk` result artifact. `matched_rules` are the policy patterns (or ALWAYS_HIGH_RISK_PATHS entries)
+ * that a changed path matched; the workflow computed them without the model. `level` is high when the model said
+ * high or any rule matched.
+ */
+export const reviewRiskSchema = {
+  $id: "https://aidd.dev/autopilot/review-risk-1.json",
+  type: "object", additionalProperties: false,
+  required: ["level", "model", "matched_rules"],
+  properties: {
+    level: { enum: ["low", "high"] },
+    model: riskAssessmentSchema,
+    matched_rules: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS + 1, uniqueItems: true, items: riskPathPattern },
   },
 } as const;
 
@@ -262,6 +329,8 @@ export const harnessVerificationSchema = {
 } as const;
 
 export type RunRequest = FromSchema<typeof runRequestSchema>;
+export type RiskAssessment = FromSchema<typeof riskAssessmentSchema>;
+export type ReviewRisk = FromSchema<typeof reviewRiskSchema>;
 export type HarnessVerification = FromSchema<typeof harnessVerificationSchema>;
 export type RunResult = FromSchema<typeof runResultSchema>;
 export type RunEvent = FromSchema<typeof runEventSchema>;

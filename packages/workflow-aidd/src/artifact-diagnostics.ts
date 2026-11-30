@@ -83,6 +83,11 @@ export function diagnoseDesignFixArtifact(value: unknown): FieldFailure[] {
   return isRecord(value) ? requireBoolean(value, "fixed", "fixed") : rootFailure();
 }
 
+/** The risk artifact's fields are not in the diagnostic allowlist; a rejected object reports as unidentified. */
+export function diagnoseRiskArtifact(value: unknown): FieldFailure[] {
+  return isRecord(value) ? [] : rootFailure();
+}
+
 export function diagnoseImplementationArtifact(value: unknown): FieldFailure[] {
   return isRecord(value) ? requireString(value, "summary", "summary") : rootFailure();
 }

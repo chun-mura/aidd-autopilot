@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
+import { matchesAnyPattern, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
 import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
 
 /**
@@ -33,8 +33,9 @@ export interface IngestLimits {
   maxJsonBytes: number;
   wallClockMs: number;
   /**
-   * Glob-like patterns: `dir/**` (prefix) or an exact path, anchored at the repository root. A pattern whose first path
-   * component is `**` also matches the rest of the pattern below any directory. Matched case-insensitively.
+   * Glob-like patterns (matchesAnyPattern in contracts): `dir/**` (prefix) or an exact path, anchored at the repository
+   * root. A pattern whose first path component is `**` also matches the rest of the pattern below any directory.
+   * Matched case-insensitively.
    */
   autoExecPaths: readonly string[];
 }
@@ -512,23 +513,6 @@ export function gitPathProblem(path: string): string | undefined {
     if (component.toLowerCase().replace(/[. ]+$/, "") === ".git") return `path-escape:${path}`;
   }
   return undefined;
-}
-
-export function matchesAnyPattern(path: string, patterns: readonly string[]): boolean {
-  const lowered = path.toLowerCase();
-  return patterns.some((pattern) => {
-    const normalized = pattern.toLowerCase();
-    if (!normalized.startsWith("**/")) return matchesRootPattern(lowered, normalized);
-    // Try the rest of the pattern against the path and against every suffix that starts after a "/".
-    const rest = normalized.slice(3);
-    const segments = lowered.split("/");
-    return segments.some((_, index) => matchesRootPattern(segments.slice(index).join("/"), rest));
-  });
-}
-
-function matchesRootPattern(path: string, pattern: string): boolean {
-  if (pattern.endsWith("/**")) return path.startsWith(pattern.slice(0, -2));
-  return path === pattern;
 }
 
 /** Rejects nesting deeper than `maxDepth` by scanning brackets outside strings, before any parse. */

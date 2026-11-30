@@ -4,4 +4,6 @@ export interface WorkspaceVerifier {
   verifyDesignDocument(input: { cwd: string; branch: string; path: string }): Promise<boolean>;
   /** True when the base commit resolves and HEAD differs from it only by adding `path`. */
   verifyDesignDocumentOnlyChange(input: { cwd: string; base: string; path: string }): Promise<boolean>;
+  /** Every path HEAD changes against the base commit (a full object id), renames as delete plus add. Throws when it cannot tell. */
+  changedPaths(input: { cwd: string; base: string }): Promise<string[]>;
 }
