@@ -93,6 +93,11 @@ describe.skipIf(!enabled)("harness verification on real Docker", () => {
     // The fix phase saw the failing command's output, and its fix is on the branch.
     expect(git(remote, ["show", `${branch}:fix-saw-output.txt`])).not.toBe("0");
     expect(git(remote, ["show", `${branch}:state.txt`])).toBe("fixed");
+    // Recorded for the verification document, not asserted: same-uid processes whose /proc environ still
+    // names a model credential (the workflow's exec-time copy). See README "ハーネス検証".
+    const procEnviron = git(remote, ["show", `${branch}:proc-environ.txt`]);
+    expect(procEnviron).toMatch(/^PROC_ENVIRON_CREDENTIAL_PROCESSES=(\d+|unknown)$/u);
+    console.info(`harness-verify: ${procEnviron}`);
     // Command output never enters the result artifacts.
     expect(JSON.stringify(collected.artifacts)).not.toContain("HARNESS_MARKER_FAIL");
     expect(JSON.stringify(collected)).not.toContain(MODEL_SECRET);

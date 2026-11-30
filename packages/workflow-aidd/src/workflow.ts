@@ -434,10 +434,11 @@ class HarnessVerification {
     for (const command of this.verify.commands) {
       const remainingMs = this.deadline - this.now().getTime();
       if (remainingMs <= 0) throw new VerificationError("verification_wall_clock_exhausted");
+      const declaredMs = this.verify.timeout_seconds * 1000;
       const outcome = await this.runner.run({
         command,
         cwd: workspaceInput(this.request).cwd,
-        timeoutMs: Math.min(this.verify.timeout_seconds * 1000, remainingMs),
+        timeoutMs: Math.min(declaredMs, remainingMs),
       });
       if (run.commands.length === 0) this.runs.push(run);
       run.commands.push({
@@ -447,6 +448,8 @@ class HarnessVerification {
         duration_ms: Math.max(0, Math.round(outcome.durationMs)),
       });
       this.artifacts.harness_verification = JSON.stringify({ runs: this.runs });
+      // Cut short by the task's wall-clock limit rather than its own timeout: no time is left for a fix phase.
+      if (outcome.timedOut && remainingMs < declaredMs) throw new VerificationError("verification_wall_clock_exhausted");
       if (outcome.timedOut || outcome.exitCode !== 0) {
         failure = { command, outcome };
         break;
@@ -545,7 +548,8 @@ function verificationFailureBlock(command: string, outcome: VerificationCommandR
     `Command: ${command}`,
     outcome.timedOut ? "Timed out: the harness killed the command" : `Exit code: ${String(outcome.exitCode)}`,
     "Output (last part):",
-    outcome.outputTail.replaceAll(VERIFICATION_OUTPUT_TAG, "UNTRUSTED_OUTPUT_TAG_REMOVED"),
+    // Any spelling of the tag name (case, spaces, hyphens) is replaced, so no form of the closing tag survives.
+    outcome.outputTail.replace(/untrusted[\s_-]*verification[\s_-]*output/giu, "UNTRUSTED_OUTPUT_TAG_REMOVED"),
   ].join("\n");
 }
 

@@ -18,6 +18,8 @@ export interface VerificationCommandRunner {
 export const OUTPUT_TAIL_BYTES = 8 * 1024;
 /** Raw bytes kept while the command runs; escape sequences removed later shrink it below this. */
 const RAW_TAIL_BYTES = 64 * 1024;
+/** How long the output pipes may stay open after the command exited or was killed. */
+const CLOSE_GRACE_MS = 2_000;
 
 /**
  * Runs a declared verify command as `sh -c <command>` in the workspace, as the workflow identity, with the
@@ -42,6 +44,8 @@ export class ShellVerificationCommandRunner implements VerificationCommandRunner
       child.stderr.on("data", (chunk: Buffer) => tail.push(chunk));
       let timedOut = false;
       let exitCode: number | null = null;
+      let settled = false;
+      let grace: NodeJS.Timeout | undefined;
       const killGroup = (): void => {
         try {
           if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
@@ -49,16 +53,28 @@ export class ShellVerificationCommandRunner implements VerificationCommandRunner
           // The group is already gone.
         }
       };
+      // A descendant that left the group (setsid) can hold the output pipes open, and the group kill cannot
+      // reach it. So `close` is awaited only for a short grace after the exit or the timeout kill.
+      const startGrace = (): void => {
+        grace ??= setTimeout(() => finish(), CLOSE_GRACE_MS);
+      };
       const timer = setTimeout(() => {
         timedOut = true;
         killGroup();
+        startGrace();
       }, Math.max(1, input.timeoutMs));
       child.once("exit", (code) => {
         exitCode = code;
         killGroup();
+        startGrace();
       });
       const finish = (spawnError?: Error): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        if (grace !== undefined) clearTimeout(grace);
+        child.stdout.destroy();
+        child.stderr.destroy();
         resolveResult({
           exitCode: spawnError === undefined && !timedOut ? exitCode : null,
           timedOut,
@@ -93,7 +109,8 @@ class TailBuffer {
 
 /**
  * Makes command output safe to quote in a prompt: escape sequences and control characters (except tab and
- * newline) are removed, tool-call markup is defused, and only the last OUTPUT_TAIL_BYTES are kept.
+ * newline) and invisible formatting characters are removed, tool-call markup is defused, and only the last
+ * OUTPUT_TAIL_BYTES are kept.
  */
 export function sanitizeOutputTail(raw: Buffer): string {
   const text = raw.toString("utf8")
@@ -102,6 +119,8 @@ export function sanitizeOutputTail(raw: Buffer): string {
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, "")
     .replace(/\r\n?/g, "\n")
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
+    // Invisible characters that can hide or reorder text: zero-width, bidi controls, BOM, and Unicode tags.
+    .replace(/[​-‏‪-‮⁠-⁩﻿\u{e0000}-\u{e007f}]/gu, "")
     .replace(new RegExp(toolMarkupPattern, "g"), (match) => match.replace("<", "&lt;"));
   const bytes = Buffer.from(text, "utf8");
   if (bytes.length <= OUTPUT_TAIL_BYTES) return text;

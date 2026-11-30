@@ -66,6 +66,34 @@ describe("ShellVerificationCommandRunner", () => {
     expect(Date.now() - started).toBeLessThan(10_000);
   });
 
+  // python3 detaches the grandchild into its own session, out of reach of the process-group kill.
+  const detachedHolder = "python3 -c 'import os, time; os.setsid(); time.sleep(20)' &";
+
+  it("returns shortly after the command exits even when a setsid grandchild holds the output open", async () => {
+    const started = Date.now();
+    const result = await new ShellVerificationCommandRunner({ PATH: process.env.PATH }).run({
+      command: `${detachedHolder} echo done`,
+      cwd: await workspace(),
+      timeoutMs: 60_000,
+    });
+
+    expect(result).toMatchObject({ exitCode: 0, timedOut: false });
+    expect(result.outputTail).toContain("done");
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
+  it("returns shortly after the timeout kill even when a setsid grandchild holds the output open", async () => {
+    const started = Date.now();
+    const result = await new ShellVerificationCommandRunner({ PATH: process.env.PATH }).run({
+      command: `${detachedHolder} sleep 30`,
+      cwd: await workspace(),
+      timeoutMs: 300,
+    });
+
+    expect(result).toMatchObject({ exitCode: null, timedOut: true });
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
   it("keeps only the last part of a long output", async () => {
     const result = await new ShellVerificationCommandRunner({ PATH: process.env.PATH }).run({
       command: "i=0; while [ $i -lt 3000 ]; do echo line-$i; i=$((i+1)); done; echo LAST",
@@ -82,6 +110,11 @@ describe("ShellVerificationCommandRunner", () => {
 describe("sanitizeOutputTail", () => {
   it("removes escape sequences and control characters but keeps tabs and newlines", () => {
     expect(sanitizeOutputTail(Buffer.from("\u001b[31mFAIL\u001b[0m\ta\r\nb\u0007\u001b]0;title\u0007c\u0000"))).toBe("FAIL\ta\nbc");
+  });
+
+  it("removes zero-width, bidi, BOM, and Unicode tag characters", () => {
+    const hidden = "a​b‍c‮d⁦e﻿f\u{e0041}\u{e007f}g";
+    expect(sanitizeOutputTail(Buffer.from(hidden))).toBe("abcdefg");
   });
 
   it("defuses tool-call markup", () => {

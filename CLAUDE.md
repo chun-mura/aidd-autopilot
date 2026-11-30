@@ -137,8 +137,9 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   a git bundle, and the host never runs git inside the source workspace.
 - A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
   branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
-- Declared `verify.commands` are run by the workflow itself in the agent stage (child processes without the model
-  token), never by the model. No pull request is opened unless the last run passed every declared command in order;
+- Declared `verify.commands` are run by the workflow itself in the agent stage, never by the model. The model token is
+  not in a command's environment, but the commands run as the workflow's uid, so they can still read it from
+  `/proc/<workflow pid>/environ` (the exec-time copy), as the model's own Bash already can. No pull request is opened unless the last run passed every declared command in order;
   the controller re-checks this against the structured `harness_verification` artifact and composes the PR body's
   "## 検証" section from it. Command output goes only to the fix-phase prompt as untrusted data, never into artifacts
   or the PR body.

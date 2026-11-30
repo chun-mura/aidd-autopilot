@@ -466,16 +466,18 @@ config.json の値で動く。
 `verify.commands` を書いたリポジトリでは、実装のあとの検証をモデルに任せず、workflow 自身が実行する。
 
 - 実行場所は agent stage。workflow (uid 10001) が `sh -c <command>` を子プロセスとして、リポジトリの中で宣言順に動かす。
-  環境は agent stage が workflow に渡すもの (`setup` のキャッシュ変数を含む) と `CI=true` で、model token は入らない。
-  stdin は空、network は agent stage と同じ (モデル API だけ)。モデルはもともと同じ stage で任意のリポジトリのコードを
-  動かせるため、新しい露出は増えない
+  環境は agent stage が workflow に渡すもの (`setup` のキャッシュ変数を含む) と `CI=true` で、コマンドの環境変数に model token は入らない。
+  ただしコマンドは workflow と同じ uid で動くため、`/proc/<workflow の pid>/environ` (起動時の環境の写し) から token を読める。
+  これはモデルの Bash がもともとできることと同じである。stdin は空、network は agent stage と同じ (モデル API だけ)。
+  モデルはもともと同じ stage で任意のリポジトリのコードを動かせるため、新しい露出は増えない
 - 最初に 0 以外で終わったコマンド (時間切れを含む) で止める。そのコマンドの出力の末尾 8 KiB (ANSI エスケープと制御文字を除き、
   ツール呼び出しの記法を無害化したもの) を、信頼しないデータとして修正フェーズ (implement のプロンプト) に渡し、全コマンドを最初から
   実行し直す。実行は最大3回 (今の verify の上限と同じ)
 - 全コマンドが 0 で終わらない限り PR を作らない (`verification_failed` で `aidd:blocked`)。モデルの判定より優先する。
   宣言したリポジトリでは、モデルによる verify フェーズは動かない
 - レビューのフェーズがコミットした場合は、そのコミットでもう一度だけ実行し、失敗すれば PR を作らない
-- 実行時間はモデルの費用に数えないが、タスクの `max_wall_clock_seconds` は消費する。残りが無ければ `verification_wall_clock_exhausted` で止める
+- 実行時間はモデルの費用に数えないが、タスクの `max_wall_clock_seconds` は消費する。残りが無いとき、または残り時間で短くした timeout でコマンドが打ち切られたときは、修正フェーズに入らず `verification_wall_clock_exhausted` で止める。
+  出力の末尾が 2 秒たっても閉じない (setsid した孫プロセスが握っている) 場合は、待たずに結果を返す
 - 結果は成果物 `harness_verification` に残る (試行ごとに、コマンド・終了コード・時間切れか・所要時間)。出力は成果物にも PR にも残さない
 - controller は PR 本文の末尾に固定書式の「## 検証」節を書く。宣言したコマンドと結果を、run request と `harness_verification` から組み立てる。
   `harness_verification` が宣言と合わない、または最後の実行が全コマンド成功でなければ、run の結果が succeeded でも PR を作らずに止める

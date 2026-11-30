@@ -11,7 +11,8 @@ export GIT_COMMITTER_EMAIL="harness-claude@example.invalid"
 if printf '%s\n' "$prompt" | grep -qx '<UNTRUSTED_VERIFICATION_OUTPUT>'; then
   echo fixed > state.txt
   printf '%s\n' "$prompt" | grep -c 'HARNESS_MARKER_FAIL' > fix-saw-output.txt
-  git add state.txt fix-saw-output.txt
+  { printf '%s\n' "$prompt" | grep -o 'PROC_ENVIRON_CREDENTIAL_PROCESSES=[0-9]*' || echo "PROC_ENVIRON_CREDENTIAL_PROCESSES=unknown"; } > proc-environ.txt
+  git add state.txt fix-saw-output.txt proc-environ.txt
 fi
 git -c core.hooksPath=/dev/null commit --allow-empty -q -m "harness claude phase"
 cat <<'EOF'

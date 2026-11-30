@@ -539,7 +539,8 @@ export class Controller {
       }
       const verification = verificationSection(request.verify, result.artifacts.harness_verification);
       if (!verification.ok) {
-        await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}`);
+        // The publish stage has already pushed the branch, so the notice names it for the operator.
+        await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; branch ${branch} was pushed and stays on the remote`);
         return;
       }
       body = `${body}\n\n${verification.text}`;

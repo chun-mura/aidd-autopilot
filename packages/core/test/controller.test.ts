@@ -308,6 +308,7 @@ describe("Controller", () => {
 
       expect(ports.issue.pullRequests).toEqual([]);
       expect(ports.issue.blocked[0]?.message).toContain("Harness verification did not pass");
+      expect(ports.issue.blocked[0]?.message).toContain("branch aidd/issue-7 was pushed");
     });
 
     it("quotes a command that contains backticks without breaking the code span", async () => {
