@@ -716,7 +716,7 @@ describe("StagedDockerRunner knowledge proposals", () => {
       publishStdout: `${JSON.stringify({ status: "published", branch: "aidd/issue-1", tip: TIP, knowledge: { status: "published", branch: "aidd/issue-1-knowledge", tip: KNOWLEDGE_TIP } })}\n`,
     });
     const publishArguments = docker.stageRuns("publish")[0]!.arguments.join(" ");
-    expect(publishArguments).toContain(`--knowledge-bundle /run/aidd-publish/knowledge.bundle --knowledge-branch aidd/issue-1-knowledge --knowledge-expected-tip ${KNOWLEDGE_TIP}`);
+    expect(publishArguments).toContain(`--knowledge-bundle /run/aidd-publish/knowledge.bundle --knowledge-branch aidd/issue-1-knowledge --knowledge-expected-tip ${KNOWLEDGE_TIP} --time-budget-ms 270000`);
     expect(collected).toMatchObject({
       status: "succeeded",
       artifacts: { knowledge_branch: "aidd/issue-1-knowledge", knowledge_files: '[{"path":"CLAUDE.md","added_lines":2}]', knowledge_summary: "要約" },

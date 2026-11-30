@@ -49,6 +49,12 @@ export interface PublishOptions {
   scratchDirectory?: string;
   timeoutMs?: number;
   /**
+   * Time the whole publish may take, from the start of publishBranch. The knowledge push gets only what the work
+   * branch's push left, and is skipped (refused with "timeout") when too little is left, so it can never make the
+   * stage overrun its timeout after the work branch was pushed.
+   */
+  timeBudgetMs?: number;
+  /**
    * Test-only. `allowLocalRemote` accepts an absolute local repository path, and `allowRemote`
    * accepts one exact URL. The CLI never sets either, so production remotes are limited to
    * https://github.com/<owner>/<repo>.git.
@@ -68,6 +74,9 @@ const PRODUCTION_REMOTE = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]
 const EXPIRY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 const TOKEN = /^[\x21-\x7e]{1,4096}$/;
 
+/** Below this much time left, a knowledge step is not started. */
+const MIN_KNOWLEDGE_STEP_MS = 5_000;
+
 export function isProductionRemote(remote: string): boolean {
   return PRODUCTION_REMOTE.test(remote);
 }
@@ -85,6 +94,7 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
   checkCredential(options.credential, options.now ?? new Date());
 
   const timeoutMs = options.timeoutMs ?? 120_000;
+  const deadline = Date.now() + (options.timeBudgetMs ?? Number.POSITIVE_INFINITY);
   const ref = `refs/heads/${options.branch}`;
   const scratch = await mkdtemp(join(options.scratchDirectory ?? tmpdir(), "aidd-publish-"));
   try {
@@ -108,7 +118,7 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
       ...credentialEnvironment(options.remote, options.credential.token),
     });
     if (options.knowledge === undefined) return { branch: options.branch, tip };
-    return { branch: options.branch, tip, knowledge: await pushKnowledge(options, options.knowledge, repository, timeoutMs) };
+    return { branch: options.branch, tip, knowledge: await pushKnowledge(options, options.knowledge, repository, timeoutMs, deadline) };
   } catch (error: unknown) {
     throw redact(error, options.credential.token);
   } finally {
@@ -121,19 +131,26 @@ async function pushKnowledge(
   knowledge: NonNullable<PublishOptions["knowledge"]>,
   repository: string,
   timeoutMs: number,
+  deadline: number,
 ): Promise<NonNullable<PublishResult["knowledge"]>> {
   const ref = `refs/heads/${knowledge.branch}`;
+  // Each step gets the smaller of its usual timeout and what is left before the deadline.
+  const stepTimeout = (): number => {
+    const left = deadline - Date.now();
+    if (left < MIN_KNOWLEDGE_STEP_MS) throw new PublishError("timeout", "Too little publish time is left for the knowledge branch");
+    return Math.min(timeoutMs, left);
+  };
   try {
     await git(
       // No background auto maintenance after this second fetch: the scratch repository is removed right after the push.
       ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", resolve(knowledge.bundlePath), `${ref}:${ref}`],
       repository,
-      timeoutMs,
+      stepTimeout(),
       "bundle-invalid",
     );
-    const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, timeoutMs, "bundle-invalid")).stdout.trim();
+    const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, stepTimeout(), "bundle-invalid")).stdout.trim();
     if (tip !== knowledge.expectedTip) throw new PublishError("tip-mismatch", "Knowledge bundle tip does not match the expected tip");
-    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", {
+    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, stepTimeout(), "push-failed", {
       ...proxyEnvironment(process.env),
       ...credentialEnvironment(options.remote, options.credential.token),
     });

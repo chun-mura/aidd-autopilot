@@ -139,6 +139,8 @@ const SETUP_COMMANDS_SCRIPT = [
 
 const DEFAULT_STAGE_TIMEOUT_MS = { seed: 300_000, deps: 900_000, publish: 300_000 } as const;
 const DEFAULT_GRACE_SECONDS = 60;
+/** Publish stage time kept back from the CLI's time budget for starting the container and finishing the CLI. */
+const PUBLISH_STAGE_MARGIN_MS = 30_000;
 /** Clock skew allowance between the host and GitHub on top of the publish stage's own timeout. */
 const CREDENTIAL_EXPIRY_MARGIN_MS = 60_000;
 
@@ -688,6 +690,9 @@ export class StagedDockerRunner implements RunnerLauncher {
           "--knowledge-bundle", `${CONTAINER_PUBLISH}/${KNOWLEDGE_BUNDLE}`,
           "--knowledge-branch", knowledgeBranchFor(context.branch),
           "--knowledge-expected-tip", knowledgeTip,
+          // The knowledge push only uses what is left of the stage, so it cannot get the stage killed after the
+          // work branch was pushed. The margin covers container start and the CLI's own work around the pushes.
+          "--time-budget-ms", String(Math.max(1, this.publishTimeoutMs() - PUBLISH_STAGE_MARGIN_MS)),
         ]),
         ...testingArguments,
       ],

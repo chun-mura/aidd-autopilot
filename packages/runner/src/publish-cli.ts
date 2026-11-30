@@ -12,11 +12,11 @@ export const PUBLISH_EXIT = { published: 0, refused: 1, usage: 2, internal: 3 } 
 
 const USAGE = "Usage: aidd-publish --bundle <file> --branch <aidd/...> --expected-tip <sha> "
   + "--remote <https://github.com/owner/repo.git> "
-  + "[--knowledge-bundle <file> --knowledge-branch <aidd/...> --knowledge-expected-tip <sha>]\n"
+  + "[--knowledge-bundle <file> --knowledge-branch <aidd/...> --knowledge-expected-tip <sha>] [--time-budget-ms n]\n"
   + "  stdin: one JSON line {\"schema\":\"aidd-runner-secrets/v1\",\"token\":...,\"expires_at\":...}\n";
 
 type PublishFlag = "bundle" | "branch" | "expectedTip" | "remote" | "testingLocalRemote" | "testingRemote"
-  | "knowledgeBundle" | "knowledgeBranch" | "knowledgeExpectedTip";
+  | "knowledgeBundle" | "knowledgeBranch" | "knowledgeExpectedTip" | "timeBudgetMs";
 
 /**
  * `--testing-local-remote` and `--testing-remote` are only ever passed by the orchestrator's test
@@ -33,9 +33,10 @@ const FLAGS: Record<string, PublishFlag> = {
   "--knowledge-bundle": "knowledgeBundle",
   "--knowledge-branch": "knowledgeBranch",
   "--knowledge-expected-tip": "knowledgeExpectedTip",
+  "--time-budget-ms": "timeBudgetMs",
 };
 const KNOWLEDGE_FLAGS: readonly PublishFlag[] = ["knowledgeBundle", "knowledgeBranch", "knowledgeExpectedTip"];
-const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["testingLocalRemote", "testingRemote", ...KNOWLEDGE_FLAGS]);
+const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["testingLocalRemote", "testingRemote", "timeBudgetMs", ...KNOWLEDGE_FLAGS]);
 
 /** Credential input limits. The line carries one short token and one timestamp. */
 const ENVELOPE_MAX_BYTES = 8 * 1024;
@@ -78,6 +79,7 @@ export async function runPublishCli(argv: readonly string[], stdin: Readable): P
       remote: flags.remote,
       credential,
       ...(knowledge === undefined ? {} : { knowledge }),
+      ...(flags.timeBudgetMs === undefined ? {} : { timeBudgetMs: Number(flags.timeBudgetMs) }),
       ...(testing === undefined ? {} : { testing }),
     });
     process.stdout.write(`${JSON.stringify({
@@ -125,6 +127,9 @@ function parseFlags(argv: readonly string[]): Partial<Record<PublishFlag, string
   for (const flag of Object.keys(FLAGS)) {
     const key = FLAGS[flag]!;
     if (!OPTIONAL_FLAGS.has(key) && values[key] === undefined) throw new Error(`${flag} is required`);
+  }
+  if (values.timeBudgetMs !== undefined && !/^[1-9][0-9]{0,8}$/.test(values.timeBudgetMs)) {
+    throw new Error("--time-budget-ms must be a positive integer");
   }
   const knowledgeGiven = KNOWLEDGE_FLAGS.filter((key) => values[key] !== undefined).length;
   if (knowledgeGiven !== 0 && knowledgeGiven !== KNOWLEDGE_FLAGS.length) {

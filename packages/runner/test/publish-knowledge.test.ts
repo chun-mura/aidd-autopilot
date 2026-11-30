@@ -70,6 +70,18 @@ describe("knowledge bundle and publish", () => {
     expect(git(fx.remote, ["for-each-ref", "--format=%(refname)"])).toBe(`refs/heads/${BRANCH}`);
   });
 
+  it("skips the knowledge push when the time budget left after the work branch is too short, and keeps the work branch", async () => {
+    const fx = await fixture();
+    const result = await publishBranch({
+      bundlePath: fx.bundlePath, branch: BRANCH, expectedTip: fx.tip, remote: fx.remote, credential,
+      knowledge: { bundlePath: fx.knowledgeBundle, branch: KNOWLEDGE, expectedTip: fx.knowledgeTip },
+      timeBudgetMs: 1,
+      testing: { allowLocalRemote: true },
+    });
+    expect(result.knowledge).toEqual({ status: "refused", code: "timeout" });
+    expect(git(fx.remote, ["for-each-ref", "--format=%(refname)"])).toBe(`refs/heads/${BRANCH}`);
+  });
+
   it("refuses a knowledge branch outside aidd/ or equal to the work branch before any git command", async () => {
     const fx = await fixture();
     for (const branch of ["main", BRANCH]) {
