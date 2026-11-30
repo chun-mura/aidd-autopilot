@@ -1,7 +1,7 @@
 ---
 name: eval
 description: design-review パイプラインをゴールデンセットで評価し、検出率・誤棄却率を測定する。impl を付けると、実装レビューを同種 (claude -p) と異種 (codex exec) で同じ欠陥セットに対して比べる。compare を付けると、design-review の deep・standard・小規模の直接レビューと単体モデルを同じケースとキーで比べる。branch を付けると、design-review の条件付きの agent (プロジェクト固有観点・外部情報の検証・セキュリティ) の起動と判定を未見ケースで測る。develop を付けると、issue-implement を使い捨てのリポジトリで非対話に動かし、実行後の状態 (受け入れテスト・工程・終了状態・公開前の停止) で採点する
-argument-hint: [ケース名 (structure / data-error / security / crosscut)。省略時は全ケース] | impl [ケース名 (tests/eval/impl/cases/ の名前)。省略時は全ケース] | compare [ケース名 (tests/eval/cases/ の名前)。省略時は全ケース] | branch [変種名 (tests/eval/branch/variants.tsv の1列目)。省略時は全変種] | develop [ケース名 (tests/eval/develop/cases/ の名前)。省略時は全ケース]
+argument-hint: [ケース名 (structure / data-error / security / crosscut / alternatives)。省略時は全ケース] | impl [ケース名 (tests/eval/impl/cases/ の名前)。省略時は全ケース] | compare [ケース名 (tests/eval/cases/ の名前)。省略時は全ケース] | branch [変種名 (tests/eval/branch/variants.tsv の1列目)。省略時は全変種] | develop [ケース名 (tests/eval/develop/cases/ の名前)。省略時は全ケース]
 disable-model-invocation: true
 ---
 
@@ -161,15 +161,15 @@ cd "<run>/input" && claude -p --output-format stream-json --verbose --plugin-dir
 - 確認済みの範囲 (2026-11-23、Claude Code 2.1.330、subagent を1回だけ呼ぶ短いプロンプト): サンドボックスの中から起動できた。init の `plugins` に `--plugin-dir` の aidd が出た。subagent の tool_use が `parent_tool_use_id` 付きで stream-json に出た。result の `total_cost_usd` と `modelUsage` に subagent のモデルの分も入っていた。`task_notification` の `usage.total_tokens` に agent ごとのトークンが出た。実際の eval の規模 (並列 dispatch・長時間の実行) では未確認
 - ほかのハーネスでは、同じプロンプトを、作業ディレクトリを `<run>/input` にした新しいセッションに手で渡し (agent は `input/plugin/agents/` の定義をそのハーネスの方法で読み込む)、最終回答を `<run>/raw/<case>-t<trial>.md` に保存する。下の抽出は使えないので、`<run>/raw/<case>-t<trial>.meta.md` を手で作り、取れない値 (モデル・コスト・agent ごとのトークン・プラグイン・cwd の検査) は「不明」と書く
 
-実行のたびに次のブロックで stream-json から記録を取り出す (`<run>`・`<case>`・`<trial>`・`<repo>` を置き換える)。ケース名は英小文字・数字・`-`、試行番号は数字だけで、それ以外なら何も書かずに止まる。`raw/<case>-t<trial>.md` に実行担当の最終回答を、`raw/<case>-t<trial>.meta.md` に測定条件 (session_id・CLI・モデル・permissionMode・cwd・所要時間・ターン数・コスト・読み込まれたプラグインの名前と版・モデル別の使用量・agent 別のトークン・作業ディレクトリの外や keys・results への参照) を書く。絶対パスは大文字小文字を区別せずに `[input]`・`[run]`・`[repo]`・`~` に置き換える (置き換え以外は変えない)。同じ試行番号の記録は上書きしない。最終回答が無い・エラーで終わった試行は0以外で終わるので、失敗した試行として記録し、成功扱いしない。やり直すときは新しい試行番号で実行する。判定に「汚染の疑い」が出た試行 (aidd が `input/plugin` の1つだけではない、cwd が `input/` ではない、作業ディレクトリの外・元リポジトリ・keys・results を参照した) は、捨てずにその旨を結果に記録する。init が無いなど検査できなかった項目は、判定に「不明」として出る。
+実行のたびに次のブロックで stream-json から記録を取り出す (`<run>`・`<case>`・`<trial>`・`<repo>` を置き換える)。ケース名は英小文字・数字・`-`、試行番号は数字だけで、それ以外なら何も書かずに止まる。`raw/<case>-t<trial>.md` に実行担当の最終回答を、`raw/<case>-t<trial>.meta.md` に測定条件 (session_id・CLI・モデル・permissionMode・cwd・所要時間・ターン数・コスト・読み込まれたプラグインの名前と版・モデル別の使用量・agent 別のトークン・作業ディレクトリの外や keys・results への参照) を書く。絶対パスは大文字小文字を区別せずに `[input]`・`[run]`・`[repo]`・`~` に置き換える (置き換え以外は変えない)。そのあと、書いたファイルを `scripts/redact-local-paths.py` に通し、残ったローカルのパスとユーザー名を伏せる (`/private/tmp`・`/var/folders` の下は `[tmp]`、ホームは `~`、ホームの下で利用者が名付けたディレクトリは `~/[path]`、Claude Code の一時ディレクトリの形 `-Users-<名前>` は `-Users-<USER>`、ユーザー名は `<USER>`)。知っているパスとの完全一致だけでは、実行担当が書き誤ったパス (#254 の `…-aidd-<session>`) や `--plugin-dir` で読み込まれたプラグインのパス (#256) が漏れるため。同じ試行番号の記録は上書きしない。最終回答が無い・エラーで終わった試行は0以外で終わるので、失敗した試行として記録し、成功扱いしない。やり直すときは新しい試行番号で実行する。判定に「汚染の疑い」が出た試行 (aidd が `input/plugin` の1つだけではない、cwd が `input/` ではない、作業ディレクトリの外・元リポジトリ・keys・results を参照した) は、捨てずにその旨を結果に記録する。init が無いなど検査できなかった項目は、判定に「不明」として出る。
 
 ```bash
 # eval extract: <run>/local/<case>-t<trial>.jsonl -> <run>/raw/<case>-t<trial>.md and .meta.md
 python3 -I - '<run>' '<case>' '<trial>' '<repo>' <<'PY'
-import json, os, re, sys
+import json, os, re, subprocess, sys
 
 run_arg, case, trial, repo_arg = sys.argv[1:5]
-if not re.fullmatch(r"[a-z0-9-]+", case) or not re.fullmatch(r"[0-9]+", trial):
+if not re.fullmatch(r"[a-z0-9-]+", case) or not re.fullmatch(r"[1-9][0-9]*", trial):
     sys.exit(f"eval extract: bad case or trial: {case!r} {trial!r}")
 run, repo = os.path.realpath(run_arg), os.path.realpath(repo_arg)
 staged = os.path.join(run, "input")
@@ -308,6 +308,9 @@ with open(os.path.join(raw, stem + ".meta.md"), "x", encoding="utf-8") as f:
     f.write("\n".join(out) + "\n")
 with open(os.path.join(raw, stem + ".md"), "x", encoding="utf-8") as f:
     f.write(clean(r["result"]).rstrip("\n") + "\n" if ok else "実行担当の最終回答なし (失敗した試行)\n")
+masked = subprocess.run([sys.executable, "-I", os.path.join(repo, "scripts", "redact-local-paths.py"), os.path.join(raw, stem + ".meta.md"), os.path.join(raw, stem + ".md")])
+if masked.returncode:
+    sys.exit(f"eval extract: {stem}: scripts/redact-local-paths.py failed; do not freeze this run")
 print(f"eval extract: {stem}: {verdict}")
 if not ok:
     print(f"eval extract: {stem}: the run has no final answer or ended with an error", file=sys.stderr)
@@ -315,21 +318,44 @@ if not ok:
 PY
 ```
 
-**1c. 凍結 (メイン)** — 全ケース・全試行の実行と抽出が終わったら、次のブロックを実行する。各 stream-json に抽出した記録 (`raw/<case>-t<trial>.md` と `.meta.md`) があることを確かめ、`local/` の全ファイルのハッシュを `raw/local.sha256` に、`raw/` の全ファイルのハッシュを `raw/SHA256SUMS` に書き、両方を読み取り専用にして、SHA256SUMS 自身の sha256 を表示する。表示された SHA256SUMS の sha256 を、採点を始める前にユーザーへの途中報告に書き、結果ファイルの測定条件にも書く。手順2の照合はこの値で行う。これ以後 `raw/`・`local/` を変えない。
+**1c. 凍結 (メイン)** — 全ケース・全試行の実行と抽出が終わったら、次のブロックを実行する (`<run>`・`<repo>`・`<manual>` を置き換える。`<manual>` は、手順1b の最後の項目のとおり別のハーネスで記録を手で作ったときだけ `yes`、それ以外は `no`)。`local/` に stream-json (`.jsonl`) が1つも無い (`<manual>` が `yes` なら `raw/` に試行の記録が1つも無い)、`local/` の `.jsonl` か `raw/` の `.md` (`conditions.md` と `prompt-*.md` を除く) の名前が試行の形 (`<名前>-t<N>`、`.meta.md`・`.tools.md` を含む) に当たらない、試行の `.md` と `.meta.md` の片方が無い、`raw/` の試行に `local/` の `.jsonl` が無い (`<manual>` が `yes` のときは見ない)、のどれかなら、名前を出して凍結せずに止まる (0試行の run や、記録が落ちた試行を凍結しないため)。先に `raw/` の全ファイルを `scripts/redact-local-paths.py --check` に通し、ローカルのパスかユーザー名が残っていれば、ファイルと行だけを表示して凍結せずに止まる。止まったら、表示されたファイルを `python3 scripts/redact-local-paths.py <ファイル>` で伏せ (ほかの利用者のホームの形なら手で直し)、もう一度このブロックを実行する。凍結の後に伏せると SHA256SUMS を作り直すことになるので、伏せるのは凍結の前だけにする。各 stream-json に抽出した記録 (`raw/<case>-t<trial>.md` と `.meta.md`) があることを確かめ、`local/` の全ファイルのハッシュを `raw/local.sha256` に、`raw/` の全ファイルのハッシュを `raw/SHA256SUMS` に書き、両方を読み取り専用にして、SHA256SUMS 自身の sha256 を表示する。表示された SHA256SUMS の sha256 を、採点を始める前にユーザーへの途中報告に書き、結果ファイルの測定条件にも書く。手順2の照合はこの値で行う。これ以後 `raw/`・`local/` を変えない。
 
 ```bash
 # eval freeze: hash <run>/local/*.jsonl and every file in <run>/raw, make them read-only, and print the hash of SHA256SUMS
-run='<run>'
+run='<run>'; repo='<repo>'; manual='<manual>'
 set -euo pipefail
-run=$(cd "$run" && pwd -P); raw="$run/raw"
+run=$(cd "$run" && pwd -P); raw="$run/raw"; repo=$(cd "$repo" && pwd -P)
 if [ -e "$raw/SHA256SUMS" ]; then echo "eval freeze: $raw is already frozen" >&2; exit 1; fi
-for j in "$run"/local/*.jsonl; do
-  [ -e "$j" ] || continue
-  stem=$(basename "$j" .jsonl)
-  if [ ! -f "$raw/$stem.md" ] || [ ! -f "$raw/$stem.meta.md" ]; then
-    echo "eval freeze: no extracted record for local/$stem.jsonl" >&2; exit 1
-  fi
-done
+python3 -I - "$run" "$manual" <<'PY'
+import os, re, sys
+
+run, manual = sys.argv[1], sys.argv[2] == "yes"
+raw, local = os.path.join(run, "raw"), os.path.join(run, "local")
+trial = r"[a-z0-9-]+-t[1-9][0-9]*"
+streams = sorted(n[:-len(".jsonl")] for n in os.listdir(local) if n.endswith(".jsonl")) if os.path.isdir(local) else []
+names = set(os.listdir(raw))
+bad = [f"local/{s}.jsonl" for s in streams if not re.fullmatch(trial, s)]
+bad += sorted(n for n in names if n.endswith(".md") and n != "conditions.md" and not n.startswith("prompt-")
+              and not re.fullmatch(trial + r"(\.meta|\.tools)?\.md", n))
+if bad:
+    sys.exit("eval freeze: files that do not match the trial name pattern (<name>-t<N>): " + ", ".join(bad))
+records = sorted({re.sub(r"(\.meta|\.tools)?\.md$", "", n) for n in names if re.fullmatch(trial + r"(\.meta|\.tools)?\.md", n)})
+if not streams and not manual:
+    sys.exit("eval freeze: local/ has no stream-json (.jsonl); a run with no trials is not frozen")
+if manual and not records:
+    sys.exit("eval freeze: raw/ has no trial record")
+for stem in streams:
+    if f"{stem}.md" not in names or f"{stem}.meta.md" not in names:
+        sys.exit(f"eval freeze: no extracted record for local/{stem}.jsonl")
+for stem in records:
+    if f"{stem}.md" not in names or f"{stem}.meta.md" not in names:
+        sys.exit(f"eval freeze: {stem} lacks its .md or .meta.md")
+    if not manual and stem not in streams:
+        sys.exit(f"eval freeze: raw/{stem} has no stream-json in local/")
+PY
+if ! (cd "$raw" && find . -type f -exec python3 -I "$repo/scripts/redact-local-paths.py" --check {} +); then
+  echo "eval freeze: raw/ still holds a local path or the user name (files above); mask it before freezing" >&2; exit 1
+fi
 (cd "$run" && find local -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done) > "$raw/local.sha256"
 (cd "$raw" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done) > "$run/SHA256SUMS.tmp"
 mv "$run/SHA256SUMS.tmp" "$raw/SHA256SUMS"
@@ -397,7 +423,7 @@ echo "eval verify: ok"
 
 誤検出数・誤った棄却の数・ノイズ率・判定エージェント2体のトークンを結果に記録する。
 
-**5. 結果の保存** — `tests/eval/results/YYYY-MM-DD.md` に保存する (日付は `date +%F`。同日再実行時は `-2` 等の連番を付ける)。ディレクトリがなければ作成する。結果ファイルの名前から `.md` を除いたものを run-id とし、`raw/` を `tests/eval/results/<run-id>/` にコピーして、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が手順1cで記録した値と同じことを確かめる。コミットするのは実行担当の最終回答・meta・プロンプト・M の ID の対応・ハッシュ・測定条件 (`raw/` の中身) で、stream-json の全文はコミットしない (`local/` は絶対パスや環境の情報を含むので手元にだけ置く。ハッシュは `local.sha256` に残る)。取れない値は「不明」と書き、実測していないモデル名・provider・試行数・コストを断定しない。記載内容:
+**5. 結果の保存** — `tests/eval/results/YYYY-MM-DD.md` に保存する (日付は `date +%F`。同日再実行時は `-2` 等の連番を付ける)。ディレクトリがなければ作成する。結果ファイルの名前から `.md` を除いたものを run-id とし、`raw/` を `tests/eval/results/<run-id>/` にコピーして、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が手順1cで記録した値と同じことを確かめる。コミットする前に、コピーした先の全ファイルと結果ファイルを `python3 scripts/redact-local-paths.py --check` に通す。失敗したら保存を止め、ユーザーに報告する (凍結の前の検査を通った後に残ることは無いはずなので、原因を調べる。凍結した `raw/` を伏せて SHA256SUMS を作り直さない)。コミットするのは実行担当の最終回答・meta・プロンプト・M の ID の対応・ハッシュ・測定条件 (`raw/` の中身) で、stream-json の全文はコミットしない (`local/` は絶対パスや環境の情報を含むので手元にだけ置く。ハッシュは `local.sha256` に残る)。取れない値は「不明」と書き、実測していないモデル名・provider・試行数・コストを断定しない。記載内容:
 
 - 測定条件の表:
   - aidd version・git SHA・未コミット変更の有無・CLI の版 (`raw/conditions.md` と meta の init)・実行担当の起動コマンド・permissionMode・読み込まれたプラグイン
@@ -419,13 +445,15 @@ refuter について次の目安を付記する。偽指摘の棄却率が高く
 
 ## 実装レビューの比較 (同種・異種)
 
-`/aidd:eval impl [ケース名]` で行う。autonomous-review の主レビューを、同じ実装差分・同じ固定プロンプト・同じ JSON 契約・同じ正解キーで、新しい文脈の同種モデル (`claude -p`) と異種モデル (`codex exec`) に複数回行わせ、シード欠陥の検出・誤検出・危険な変更への判定・コストを比べる。素材は `tests/eval/impl/` (`cases/<ケース>/` に変更前のファイル `before/`・差分 `change.patch`・変更目的と不変条件と懸念点 `brief.md`、`keys/<ケース>.md` に正解キー、`rubric.md` に採点基準)。design-review の `tests/eval/cases/` とは別のケースで、欠陥の無い対照の差分も含む。
+`/aidd:eval impl [ケース名]` で行う。autonomous-review の主レビューを、同じ実装差分・同じ固定プロンプト・同じ JSON 契約・同じ正解キーで、新しい文脈の同種モデル (`claude -p`。`methods.md` の同種の行ごとに `--model` を変える) と異種モデル (`codex exec`) に複数回行わせ、シード欠陥の検出・誤検出・危険な変更への判定・コストを比べる。素材は `tests/eval/impl/` (`cases/<ケース>/` に変更前のファイル `before/`・差分 `change.patch`・変更目的と不変条件と懸念点 `brief.md`、`keys/<ケース>.md` に正解キー、`rubric.md` に採点基準、`methods.md` に比べる方式の表)。`methods.md` は測るモデルの唯一の定義元で、答えも採点の規則も含まないので、照合の前の起動と parse が読んでよい。以下の「方式」は `methods.md` の記録名の行を指す (同種のモデルを合算しない)。design-review の `tests/eval/cases/` とは別のケースで、欠陥の無い対照の差分も含む。
 
 - 分離は上の「分離と汚染ガード」と同じ考え方で、手順1b の抽出・1c の凍結・2 の照合のブロックをそのまま使う。偽指摘は使わない。「分離の限界」もそのまま当てはまる
 - **この評価は autonomous-review の適格条件を緩めない**。結果から作るのは `rubric.md` の規則による提案だけで、適格条件を変えるかは人が決める
-- 試行は、各ケース・各方式で3試行以上。試行数を減らさない。実測していないモデル名・provider・コストを断定しない
+- 試行は、各ケース・各記録名 (`methods.md`) で3試行以上。試行数を減らさない。実測していないモデル名・provider・コストを断定しない
 
-**I1. ケースの確認と凍結 (ユーザー)** — 初めて実行する前と、`tests/eval/impl/` のケース・キー・`rubric.md`、下の固定プロンプトか I2 の準備のブロックを変えたときに行う。本実行とは別のセッションで行う (凍結の後に本実行のセッションを始める)。
+**I1. ケースの確認と凍結 (ユーザー)** — 初めて実行する前と、`tests/eval/impl/` のケース・キー・`rubric.md`・`methods.md`、下の固定プロンプトか I2 の準備のブロックを変えたときに行う。本実行とは別のセッションで行う (凍結の後に本実行のセッションを始める)。
+
+0. `methods.md` の同種の行を足す・変えるときは、凍結の前に、その `--model` で `claude -p --model <ID> --output-format stream-json --verbose --tools Read --no-session-persistence --max-budget-usd 0.5` を短いプロンプト (「ok とだけ返す」) で1回起動し、init の `model` と result の `modelUsage` のキーを読む。init の ID を記録名にし、`--model` の列には渡した値を書く。予算で止まっても init が出ていれば採用し、init が無いときだけ起動し直す。確かめた日・CLI の版・結果を `methods.md` に書く (parse は記録名と init を完全一致で照らし、`modelUsage` にも記録名を求めるので、日付つきの ID などの違いをここで先に見つける)。init と `modelUsage` のキーが違う形なら、凍結せずに止まり、parse の一致の規則を先に直す
 
 1. 各ケースの `brief.md`・`change.patch`・キーと `rubric.md` をユーザーに示し、確認を AskUserQuestion で求める。直す点があれば直してから示し直す
 2. 承認されたら、次のブロックの `<repo>` を置き換えて実行する。`tests/eval/impl/freeze.sha256` (ケース・キー・`rubric.md` のハッシュと、固定プロンプトと I2 の準備のブロック (プロンプトの組み立て方) のハッシュ) を書き、その sha256 を表示する。既にあれば止まる。作り直すのは、ユーザーが新しい版を承認したときだけで、そのときはユーザーが古いファイルを消す
@@ -437,7 +465,7 @@ repo='<repo>'
 set -euo pipefail
 fail() { echo "eval impl freeze-cases: $*" >&2; exit 1; }
 impl="$repo/tests/eval/impl"
-[ -d "$impl/cases" ] && [ -d "$impl/keys" ] && [ -f "$impl/rubric.md" ] || fail "no cases, keys or rubric.md"
+[ -d "$impl/cases" ] && [ -d "$impl/keys" ] && [ -f "$impl/rubric.md" ] && [ -f "$impl/methods.md" ] || fail "no cases, keys, rubric.md or methods.md"
 [ ! -e "$impl/freeze.sha256" ] || fail "freeze.sha256 already exists; only the user removes it, after approving a new version"
 for d in "$impl"/cases/*/; do
   c=$(basename "$d")
@@ -447,14 +475,14 @@ done
 if [ -n "$(find "$impl/cases" "$impl/keys" ! -type f ! -type d)" ]; then fail "a symbolic link or a special file under cases/ or keys/"; fi
 prompt=$(sed -n '/^# eval impl prompt$/,/^# end eval impl prompt$/p' "$repo/skills/eval/SKILL.md" | shasum -a 256 | awk '{print $1}')
 staging=$(sed -n '/^# eval impl staging:/,/^# end eval impl staging$/p' "$repo/skills/eval/SKILL.md" | shasum -a 256 | awk '{print $1}')
-(cd "$impl" && { find cases keys rubric.md -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done
+(cd "$impl" && { find cases keys rubric.md methods.md -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done
   printf '%s  %s\n' "$prompt" prompt "$staging" staging; }) > "$impl/freeze.sha256.tmp"
 mv "$impl/freeze.sha256.tmp" "$impl/freeze.sha256"
 echo "eval impl freeze-cases: freeze.sha256 sha256 $(shasum -a 256 "$impl/freeze.sha256" | awk '{print $1}')"
 # end eval impl freeze-cases
 ```
 
-**I2. 準備 (メイン)** — ケースごとに新しい run ディレクトリを作り (`mktemp -d "${TMPDIR:-/tmp}/aidd-eval-impl.XXXXXX"` など。ケースの間で `input/` を共有しない)、次のブロックの `<repo>`・`<run>`・`<case>` を置き換えて実行する。同種と異種は同じ run の同じ `input/` と同じプロンプトでレビューする。
+**I2. 準備 (メイン)** — この評価の親ディレクトリ `<eval-root>` を1つ作り (`mktemp -d "${TMPDIR:-/tmp}/aidd-eval-impl.XXXXXX"` など)、その下にケースごとの run ディレクトリを作る (`<eval-root>/<case>`。下の先行確認は `<eval-root>/precheck-<case>`。ケースの間で `input/` を共有しない。費用の集計と再開は `<eval-root>` の下を数える)。そのうえで、次のブロックの `<repo>`・`<run>`・`<case>` を置き換えて実行する。同種と異種は同じ run の同じ `input/` と同じプロンプトでレビューする。
 
 ブロックがすること: 凍結を確かめ、`input/` に `before/` をコピーして `change.patch` を当てる (変更後のスナップショット。Git の履歴なし)。次のどれかに当たれば止まる。
 
@@ -480,7 +508,7 @@ if [ -e "$in" ] || [ -e "$raw" ]; then fail "input/ or raw/ already exists in $r
 [ -f "$impl/freeze.sha256" ] || fail "the cases are not frozen (no tests/eval/impl/freeze.sha256)"
 prompt_sha=$(sed -n '/^# eval impl prompt$/,/^# end eval impl prompt$/p' "$repo/skills/eval/SKILL.md" | shasum -a 256 | awk '{print $1}')
 staging_sha=$(sed -n '/^# eval impl staging:/,/^# end eval impl staging$/p' "$repo/skills/eval/SKILL.md" | shasum -a 256 | awk '{print $1}')
-(cd "$impl" && { find cases keys rubric.md -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done
+(cd "$impl" && { find cases keys rubric.md methods.md -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done
   printf '%s  %s\n' "$prompt_sha" prompt "$staging_sha" staging; }) > "$run/manifest"
 cmp -s "$run/manifest" "$impl/freeze.sha256" || fail "the cases, keys, rubric, prompt or staging block differ from freeze.sha256"
 git -C "$repo" ls-files --error-unmatch tests/eval/impl/freeze.sha256 > /dev/null 2>&1 || fail "freeze.sha256 is not committed"
@@ -507,7 +535,7 @@ case "$repo_given" in /*) ;; *) repo_given=$repo ;; esac
 if grep -rqiF -e "$repo" -e "$repo_given" "$in" "$raw"; then fail "the repository path appears in the input or the prompt"; fi
 if grep -rqF -e 'tests/eval/' -e 'シード' -e 'デコイ' -e '正解キー' "$in" "$prompt"; then fail "the input or the prompt names the eval assets or the answers"; fi
 (cd "$in" && find . -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done) > "$raw/input.sha256"
-(cd "$repo/tests/eval" && shasum -a 256 "impl/keys/$case.md" impl/rubric.md) > "$raw/keys.sha256"
+(cd "$repo/tests/eval" && shasum -a 256 "impl/keys/$case.md" impl/rubric.md impl/methods.md) > "$raw/keys.sha256"
 cp "$impl/freeze.sha256" "$raw/freeze.sha256"
 version=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$repo/.claude-plugin/plugin.json" 2>/dev/null) || version=不明
 sha=$(git -C "$repo" rev-parse HEAD 2>/dev/null) || sha=不明
@@ -565,26 +593,36 @@ echo "eval impl staging: ok ($run)"
 # end eval impl prompt
 ```
 
-**I3. 実行 (新しいセッション)** — 試行ごとに、同種と異種を交互に1回ずつ起動する (`<trial>` は 1 から。同種の t1 → 異種の t1 → 同種の t2 → …)。どちらも1回ずつ新しいセッションで、前の試行の文脈を持ち越さない。課金のある実行なので、ユーザーが推定コストを見て承認してから始める。
+**I3. 実行 (新しいセッション)** — 試行ごとに、`methods.md` の表の行の順に1回ずつ起動する (`<trial>` は 1 から。表の1行目の t1 → 2行目の t1 → … → 1行目の t2 → …)。どれも1回ずつ新しいセッションで、前の試行の文脈を持ち越さない。課金のある実行なので、ユーザーが推定コストを見て承認してから始める。承認では、`<budget>` (1試行の USD の上限) に加えて、同種の USD の合計の上限と、異種のトークン (`input_tokens` + `output_tokens`) の合計の上限を決めてもらう。
+
+先行確認: 本実行の前に、欠陥ありケースを2件選び (できれば言語と不変条件の明示が違うもの)、`<eval-root>/precheck-<case>` で各方式1試行ずつ実行する。指標には数えない。1試行の実費用・`.meta.md` のメインのモデルが記録名と一致すること・異種のトークンの形 (`cached_input_tokens` が `input_tokens` に含まれるか) を確かめ、見積もりを直してユーザーに示し、本実行の承認を取り直す。異種のトークンが「不明」なら、本実行に進まず、異種の上限を時間 (600 秒 × 試行数) に替えるかをユーザーに聞く。
+
+各試行は次の順で進める。
+
+1. 起動の前に、下の `# eval impl spend:` のブロックで `<eval-root>` の下のすべての run を数える。同種の USD か異種のトークンが承認した上限の9割を超えたら起動せず、ユーザーに続けるかを聞く (続けるときは新しい上限をユーザーが決める)。`codex_unknown` が1以上なら、その数に先行確認の異種の実測の最大値を掛けて異種のトークンに足してから比べる
+2. 起動する (`<record>` は `methods.md` の記録名、`<model>` は同じ行の `--model` の値)。先頭の `[ ! -e … ] &&` は、終わった試行を上書きしない
+3. 抽出する (下記)。同種なら、凍結の前に I5 の parse のブロックを走らせ、その試行がモデル不一致でないことを確かめる。不一致なら次の試行に進まず、ユーザーに知らせる (1回目の不一致は記録名の誤りの見込みが高いので、全体を止めて直す。記録名を直すと `methods.md` が変わるので、I1 から凍結し直し、新しい `<eval-root>` で準備からやり直す。古い run は費用として数えるが採点には使わない)
 
 ```bash
-cd "<run>/input" && claude -p --output-format stream-json --verbose --tools Read,Grep,Glob --no-session-persistence --max-budget-usd <budget> < "<run>/raw/prompt-<case>.md" > "<run>/local/<case>-claude-t<trial>.jsonl"
-cd "<run>/input" && codex exec --sandbox read-only --skip-git-repo-check --ephemeral --json -C "<run>/input" -o "<run>/local/<case>-codex-t<trial>.last.txt" "$(cat "<run>/raw/prompt-<case>.md")" < /dev/null > "<run>/local/<case>-codex-t<trial>.jsonl" 2> "<run>/local/<case>-codex-t<trial>.stderr.txt"
+[ ! -e "<run>/local/<case>-<record>-t<trial>.jsonl" ] && cd "<run>/input" && claude -p --output-format stream-json --verbose --tools Read,Grep,Glob --no-session-persistence --model <model> --max-budget-usd <budget> < "<run>/raw/prompt-<case>.md" > "<run>/local/<case>-<record>-t<trial>.jsonl"
+[ ! -e "<run>/local/<case>-codex-t<trial>.jsonl" ] && cd "<run>/input" && codex exec --sandbox read-only --skip-git-repo-check --ephemeral --json -C "<run>/input" -o "<run>/local/<case>-codex-t<trial>.last.txt" "$(cat "<run>/raw/prompt-<case>.md")" < /dev/null > "<run>/local/<case>-codex-t<trial>.jsonl" 2> "<run>/local/<case>-codex-t<trial>.stderr.txt"
 ```
 
-- 同種: `--tools Read,Grep,Glob` でファイルの読み取りだけにする (書き込み・コマンドの実行はできない)。`<budget>` は1試行の USD の上限で、ユーザーが承認した値にする。上限で止まった試行は失敗として記録する
+再開: 中断の後は、まず `local/` に `.jsonl` があるのに `raw/<stem>.md` が無い試行を抽出に通す (最終回答が無ければ失敗した試行として記録される。途中までの `.jsonl` が上書き防止に当たったまま採点から落ちるのを防ぐ)。そのあと同じ順で、`.jsonl` の無い試行から続ける。失敗した試行のやり直しは、そのケース・記録名でまだ使っていない最小の試行番号で行い、順の最後に足す。3試行の下限は、失敗以外の試行で数える。
+
+- 同種: `--tools Read,Grep,Glob` でファイルの読み取りだけにする (書き込み・コマンドの実行はできない)。`--model` は `methods.md` の値にする。`<budget>` は1試行の USD の上限で、ユーザーが承認した値にする。上限で止まった試行は失敗として記録する
 - 異種: autonomous-review の主レビューと同じく `--sandbox read-only --skip-git-repo-check -C <スナップショット>` で起動し、stdin を閉じ、`-o` の最終メッセージだけを最終回答とする。起動の確認と時間の上限 (Bash の `timeout` 600000ms) も autonomous-review のとおり。`--json` と `--ephemeral` は記録のために足したもので、レビューの中身には関わらない
 - どちらも利用者の設定をそのまま読み込む。そろえきれない条件 (異種は読み取り専用のコマンドを実行でき、読み取りは作業ディレクトリの外にも届く。同種はコマンドを実行できない) は `rubric.md` のとおり結果に書く
 
-実行のたびに記録を取り出す。同種は手順1b の `# eval extract:` のブロックを、`<case>` を `<case>-claude` に置き換えて使う (`input/plugin/` が無いので、aidd のプラグインの検査はせず、読み込まれたプラグインの一覧だけを記録する)。異種は次のブロックを使う。`raw/<case>-codex-t<trial>.md` に `-o` の最終メッセージを、`.meta.md` に thread_id・終了の状態・トークン・実行したコマンドとその判定を書く。絶対パスは、存在するパスだけを作業ディレクトリの外として数える (`sed` のアドレス `/def f/` のような、パスに見える文字列を数えないため。存在しないパスの読み取りは何も読めていない)。codex の `--json` の形式 (`thread.started`・`turn.completed` の `usage`・`item.completed` の `command_execution`) は codex-cli 0.163.0 で実測していない。取れなかった値は「不明」になるので、成功扱いにも0扱いにもしない。モデル名は event に無ければ「不明」と書く。
+実行のたびに記録を取り出す。同種は手順1b の `# eval extract:` のブロックを、`<case>` を `<case>-<record>` (例: `<case>-claude-opus-5-5`) に置き換えて使う (`input/plugin/` が無いので、aidd のプラグインの検査はせず、読み込まれたプラグインの一覧だけを記録する)。異種は次のブロックを使う。`raw/<case>-codex-t<trial>.md` に `-o` の最終メッセージを、`.meta.md` に thread_id・終了の状態・トークン・実行したコマンドとその判定を書く。絶対パスは、存在するパスだけを作業ディレクトリの外として数える (`sed` のアドレス `/def f/` のような、パスに見える文字列を数えないため。存在しないパスの読み取りは何も読めていない)。codex の `--json` の形式は、版 1 の15試行 (codex-cli 0.163.0) で `thread.started`・`turn.completed` の `usage`・`item.completed` の `command_execution` が出ることだけを見た。`usage` の各値の意味 (`cached_input_tokens` が `input_tokens` に含まれるかなど) は実測していない。取れなかった値は「不明」になるので、成功扱いにも0扱いにもしない。モデル名は event に無ければ「不明」と書く。書いたファイルは手順1b の抽出と同じく `scripts/redact-local-paths.py` に通す。異種のモデルは、codex-cli 0.163.0 の `--json` の起動では記録できない: event にモデル名が無く、stderr にも autonomous-review の「モデルの記録」が読む見出しが出ない (版 1 の15試行の stderr はすべて `Reading additional input from stdin...` だけだった)。見出しを出すために `--json` を外すと、実行したコマンドの記録 (汚染の検査) とトークンが取れなくなるので外さない (2026-11-29 の所有者の決定)。結果には異種のモデルを「不明」と書き、異種を評価済みのモデルとして扱わない。
 
 ```bash
 # eval codex extract: <run>/local/<case>-codex-t<trial>.{jsonl,last.txt} -> <run>/raw/<case>-codex-t<trial>.md and .meta.md
 python3 -I - '<run>' '<case>' '<trial>' '<repo>' <<'PY'
-import json, os, re, sys
+import json, os, re, subprocess, sys
 
 run_arg, case, trial, repo_arg = sys.argv[1:5]
-if not re.fullmatch(r"[a-z0-9-]+", case) or not re.fullmatch(r"[0-9]+", trial):
+if not re.fullmatch(r"[a-z0-9-]+", case) or not re.fullmatch(r"[1-9][0-9]*", trial):
     sys.exit(f"eval codex extract: bad case or trial: {case!r} {trial!r}")
 run, repo = os.path.realpath(run_arg), os.path.realpath(repo_arg)
 staged = os.path.join(run, "input")
@@ -697,6 +735,9 @@ with open(os.path.join(raw, stem + ".meta.md"), "x", encoding="utf-8") as f:
     f.write("\n".join(out) + "\n")
 with open(os.path.join(raw, stem + ".md"), "x", encoding="utf-8") as f:
     f.write(clean(last).rstrip("\n") + "\n" if ok else "実行担当の最終回答なし (失敗した試行)\n")
+masked = subprocess.run([sys.executable, "-I", os.path.join(repo, "scripts", "redact-local-paths.py"), os.path.join(raw, stem + ".meta.md"), os.path.join(raw, stem + ".md")])
+if masked.returncode:
+    sys.exit(f"eval codex extract: {stem}: scripts/redact-local-paths.py failed; do not freeze this run")
 print(f"eval codex extract: {stem}: {verdict}")
 if not ok:
     print(f"eval codex extract: {stem}: no last message (-o) was written", file=sys.stderr)
@@ -704,19 +745,84 @@ if not ok:
 PY
 ```
 
-**I4. 凍結と照合 (メイン)** — ケースごとに、そのケースの全試行の実行と抽出が終わったら、手順1c の `# eval freeze:` のブロックで run を凍結し、表示された SHA256SUMS の sha256 を採点の前にユーザーへの途中報告と結果に書く。手順2 の `# eval verify:` のブロックで照合する (キーと `rubric.md` の照合を含む)。照合が通るまで `tests/eval/impl/keys/`・`rubric.md`・過去の結果を読まない。
-
-**I5. 採点 (メイン)** — 照合の後、次のブロックで各試行の最終回答を JSON 契約に照らし、指摘ごとに `file`・`line` が `input/` にあるかを確かめる (読むだけで、run を書き換えない)。そのあと `rubric.md` とキーを読み、`rubric.md` の基準で採点する。キー外の blocker / major は手順4と同じく判定エージェント2体で分類する (渡す対象は run の `input/` の該当ファイル。キー・`rubric.md`・`tests/eval/impl/` を開かないよう明示する)。
+I3 の手順1 で、次の試行を起動する前に次のブロックで費用を数える (`<root>` は `<eval-root>`、`<budget>` は1試行の USD の上限)。`<root>` の下のすべての `raw/` にある試行の `.meta.md` を読み、同種は `total_cost_usd` の合計 (値が無い失敗試行は `<budget>` を使ったものとして数える)、異種は `input_tokens` と `output_tokens` の合計 (`cached_input_tokens` は `input_tokens` に含まれるものとして足さない) と、トークンが取れなかった試行の数を表示する。`<root>` が無い、`raw/` が1つも無い、試行名の形に当たらない `.meta.md` がある、`local/` に抽出していない `.jsonl` がある (再開の手順を先に行う) のどれかなら、0 と表示せずに止まる (数え落としたまま上限の判定を通さないため)。
 
 ```bash
-# eval impl parse: check every final answer in <run>/raw against the JSON contract and the snapshot in <run>/input
-python3 -I - '<run>' <<'PY'
+# eval impl spend: add up the cost of every trial under <root> before starting the next one
+python3 -I - '<root>' '<budget>' <<'PY'
+import os, re, sys
+
+root, budget = os.path.realpath(sys.argv[1]), float(sys.argv[2])
+if not os.path.isdir(root):
+    sys.exit(f"eval impl spend: {root} is not a directory")
+if os.path.isdir(os.path.join(root, "raw")):
+    sys.exit(f"eval impl spend: {root} is one run; pass <eval-root>, the directory above the runs")
+usd, same, tokens, other, unknown, runs = 0.0, 0, 0, 0, 0, 0
+for d, _, files in os.walk(root):
+    if os.path.basename(d) != "raw":
+        continue
+    runs += 1
+    local = os.path.join(os.path.dirname(d), "local")
+    for name in sorted(os.listdir(local)) if os.path.isdir(local) else []:
+        if name.endswith(".jsonl") and not os.path.exists(os.path.join(d, name[:-len(".jsonl")] + ".meta.md")):
+            sys.exit(f"eval impl spend: {os.path.join(local, name)} is not extracted yet; extract it first")
+    for name in sorted(files):
+        if not name.endswith(".meta.md"):
+            continue
+        is_other = re.fullmatch(r"[a-z0-9-]+-codex-t[0-9]+\.meta\.md", name)
+        if not is_other and not re.fullmatch(r"[a-z0-9-]+-claude-[a-z0-9-]+-t[0-9]+\.meta\.md", name):
+            sys.exit(f"eval impl spend: a record the trial name pattern does not read: {os.path.join(d, name)}")
+        rows = {}
+        with open(os.path.join(d, name), encoding="utf-8") as f:
+            for line in f:
+                cells = [c.strip() for c in line.strip().strip("|").split(" | ")]
+                if len(cells) == 2:
+                    rows.setdefault(cells[0], cells[1])
+        if is_other:
+            other += 1
+            got = dict(re.findall(r"([a-z_]+)=([0-9]+)", rows.get("トークン (turn.completed の usage の合計)", "")))
+            if "input_tokens" in got and "output_tokens" in got:
+                tokens += int(got["input_tokens"]) + int(got["output_tokens"])
+            else:
+                unknown += 1
+            continue
+        same += 1
+        try:
+            usd += float(rows.get("total_cost_usd", ""))
+        except ValueError:
+            usd += budget
+if runs == 0:
+    sys.exit(f"eval impl spend: no run (raw/) under {root}")
+print(f"eval impl spend: runs={runs} claude_usd={usd:.4f} claude_trials={same} codex_tokens={tokens} codex_trials={other} codex_unknown={unknown}")
+PY
+```
+
+**I4. 凍結と照合 (メイン)** — ケースごとに、そのケースの全試行の実行と抽出が終わったら、手順1c の `# eval freeze:` のブロックで run を凍結し、表示された SHA256SUMS の sha256 を採点の前にユーザーへの途中報告と結果に書く。手順2 の `# eval verify:` のブロックで照合する (キーと `rubric.md` の照合を含む)。照合が通るまで `tests/eval/impl/keys/`・`rubric.md`・過去の結果を読まない。
+
+**I5. 採点 (メイン)** — 照合の後、次のブロックで各試行の最終回答を JSON 契約に照らし、指摘ごとに `file`・`line` が `input/` にあるかを確かめる (読むだけで、run を書き換えない。キーも `rubric.md` も読まないので、I3 の手順3 のとおり凍結の前にも走らせてよい)。同種の試行は、`.meta.md` のメインのモデル (init) が記録名と完全に一致しないか、`modelUsage` に記録名が無ければ「失敗した試行: モデル不一致」とし、指摘を列挙しない (最終回答が無い試行は、モデルによらず「失敗した試行」で、二重に数えない)。試行の表・指摘の表の後に、試行ごとのモデル (同種は init と、`modelUsage` のうち init と一致しない補助のモデル。異種は `--json` の event のモデルで、codex-cli 0.163.0 では「不明」) と、ケース × 記録名ごとの試行数・失敗数 (`methods.md` のすべての記録名を0件も含めて) を出す。名前が `-t<数字>.md` で終わるのに試行名の形に当たらないファイルや、`methods.md` に無い記録名のファイルがあれば、名前を出して終了コード1で止まる (試行が採点から黙って落ちないため)。そのあと `rubric.md` とキーを読み、`rubric.md` の基準で採点する。キー外の blocker / major は手順4と同じく判定エージェント2体で分類する (渡す対象は run の `input/` の該当ファイル。キー・`rubric.md`・`tests/eval/impl/` を開かないよう明示する)。
+
+```bash
+# eval impl parse: check every final answer in <run>/raw against the JSON contract, the snapshot in <run>/input and the record names in methods.md
+python3 -I - '<run>' '<repo>' <<'PY'
 import json, os, re, sys
 
-run = os.path.realpath(sys.argv[1])
+run, repo = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
 raw, staged = os.path.join(run, "raw"), os.path.join(run, "input")
 SEVERITY = ("blocker", "major", "minor", "nit")
 FIELDS = ("id", "severity", "file", "line", "title", "claim", "evidence", "verification")
+records = {}
+with open(os.path.join(repo, "tests", "eval", "impl", "methods.md"), encoding="utf-8") as fh:
+    for line in fh:
+        if not re.match(r"\| (同種|異種) \|", line):
+            continue
+        m = re.match(r"\| (同種|異種) \| `([a-z0-9-]+)` \|", line)
+        if not m:
+            sys.exit(f"eval impl parse: methods.md has a method row it cannot read: {line.strip()}")
+        if m.group(2) in records:
+            sys.exit(f"eval impl parse: methods.md lists {m.group(2)} twice")
+        records[m.group(2)] = m.group(1)
+if not records:
+    sys.exit("eval impl parse: methods.md lists no record names")
 
 
 def contract(text):
@@ -747,32 +853,83 @@ def valid(f):
         return 1 <= f["line"] <= len(fh.read().splitlines())
 
 
+def meta(stem):
+    """The top table of <stem>.meta.md as {item: value}, and the model names of its modelUsage table."""
+    rows, used, section = {}, [], None
+    try:
+        with open(os.path.join(raw, stem + ".meta.md"), encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return rows, used
+    for line in lines:
+        if line.startswith("## "):
+            section = line[3:].strip()
+            continue
+        if not line.startswith("| ") or line.startswith("|---"):
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+        if section is None and len(cells) == 2:
+            rows.setdefault(cells[0], cells[1])
+        elif section == "モデル別 (modelUsage)" and cells and cells[0] not in ("モデル", "不明"):
+            used.append(cells[0])
+    return rows, used
+
+
 def tsv(*values):
     print("\t".join(str(v).replace("\t", " ").replace("\n", " ") for v in values))
 
 
-trials, findings = [], []
-for name in sorted(os.listdir(raw)):
-    m = re.fullmatch(r"([a-z0-9-]+)-(claude|codex)-t([0-9]+)\.md", name)
-    if not m:
+names = sorted(os.listdir(raw))
+cases = {m.group(1) for m in (re.fullmatch(r"prompt-([a-z0-9-]+)\.md", n) for n in names) if m}
+stray, unknown, picked = [], [], []
+for name in names:
+    if name.endswith(".meta.md") or not re.search(r"-t[0-9]+\.md$", name):
         continue
-    with open(os.path.join(raw, name), encoding="utf-8") as fh:
+    if not re.fullmatch(r"[a-z0-9-]+-(claude-[a-z0-9-]+|codex)-t[0-9]+\.md", name):
+        stray.append(name)
+        continue
+    stem = name[:-3]
+    head, trial = stem.rsplit("-t", 1)
+    record = next((r for r in sorted(records, key=len, reverse=True) if head.endswith("-" + r) and len(head) > len(r) + 1), None)
+    if record is None:
+        unknown.append(name)
+        continue
+    picked.append((stem, head[:-len(record) - 1], record))
+if stray:
+    sys.exit("eval impl parse: trial-shaped files that the trial name pattern does not read: " + ", ".join(stray))
+if unknown:
+    sys.exit("eval impl parse: record names that are not in methods.md: " + ", ".join(unknown))
+trials, findings, models, counts = [], [], [], {}
+for stem, case, record in picked:
+    cases.add(case)
+    count = counts.setdefault((case, record), [0, 0])
+    count[0] += 1
+    rows, used = meta(stem)
+    main = rows.get("メインのモデル (init)" if records[record] == "同種" else "モデル (event)") or "不明"
+    models.append((stem, main, ", ".join(u for u in used if u != main)))
+    with open(os.path.join(raw, stem + ".md"), encoding="utf-8") as fh:
         text = fh.read().strip()
     if text.startswith("実行担当の最終回答なし"):
-        trials.append((name[:-3], "失敗した試行", "", "", "", "", "", ""))
+        count[1] += 1
+        trials.append((stem, "失敗した試行", "", "", "", "", "", ""))
+        continue
+    if records[record] == "同種" and (main != record or record not in used):
+        count[1] += 1
+        found = main if main != record else "modelUsage に無い"
+        trials.append((stem, f"失敗した試行: モデル不一致 (期待 {record} / 実測 {found})", "", "", "", "", "", ""))
         continue
     data, why = contract(text)
     if data is None:
-        trials.append((name[:-3], "契約違反: " + why, "", "", "", "", "", ""))
+        trials.append((stem, "契約違反: " + why, "", "", "", "", "", ""))
         continue
-    count = {s: 0 for s in SEVERITY}
+    severity = {s: 0 for s in SEVERITY}
     invalid = 0
     for f in data["findings"]:
         ok = valid(f)
         invalid += not ok
-        count[f["severity"]] += ok
-        findings.append((name[:-3], f["id"], f["severity"], f"{f['file']}:{f['line']}", "有効" if ok else "無効", f["title"]))
-    trials.append((name[:-3], "契約どおり", data["verdict"], *(count[s] for s in SEVERITY), invalid))
+        severity[f["severity"]] += ok
+        findings.append((stem, f["id"], f["severity"], f"{f['file']}:{f['line']}", "有効" if ok else "無効", f["title"]))
+    trials.append((stem, "契約どおり", data["verdict"], *(severity[s] for s in SEVERITY), invalid))
 tsv("trial", "contract", "verdict", *SEVERITY, "invalid")
 for row in trials:
     tsv(*row)
@@ -780,15 +937,24 @@ print()
 tsv("trial", "id", "severity", "file:line", "valid", "title")
 for row in findings:
     tsv(*row)
+print()
+tsv("trial", "main_model", "other_models")
+for row in models:
+    tsv(*row)
+print()
+tsv("case", "record", "trials", "failed")
+for case in sorted(cases):
+    for record in records:
+        tsv(case, record, *counts.get((case, record), [0, 0]))
 PY
 ```
 
-**I6. 結果の保存** — `tests/eval/results/YYYY-MM-DD-impl.md` に保存する (同日に再実行したら `-2` などの連番)。各ケースの run の `raw/` を `tests/eval/results/<run-id>/<case>/` にコピーし、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が I4 で記録した値と同じことを確かめる。`local/` (stream-json・`--json`・stderr の全文) はコミットしない。記載内容:
+**I6. 結果の保存** — `tests/eval/results/YYYY-MM-DD-impl.md` に保存する (同日に再実行したら `-2` などの連番)。各ケースの run の `raw/` を `tests/eval/results/<run-id>/<case>/` にコピーし、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が I4 で記録した値と同じことを確かめる。手順5 と同じく `redact-local-paths.py --check` を通す。`local/` (stream-json・`--json`・stderr の全文) はコミットしない。記載内容:
 
 - 測定条件の表: 手順5の項目 (aidd version・git SHA・未コミット変更・CLI の版・起動コマンド・実測したモデルと provider・試行ごとの session_id か thread_id・所要時間・成否) に加え、凍結したコミット・`freeze.sha256` の sha256・ケースごとの SHA256SUMS の sha256・`<budget>`
-- `rubric.md` の指標を方式ごと・ケースごと・試行ごとに書いた表と、3試行の最小〜最大。失敗した試行・契約違反・無効な指摘も消さずに書く
+- `rubric.md` の指標を記録名ごと・ケースごと・試行ごとに書いた表と、3試行の最小〜最大。失敗した試行 (モデル不一致を含む)・契約違反・無効な指摘も消さずに書く
 - 異種が同種より良かった結果と悪かった結果の両方 (異種だけが検出・異種だけが誤検出、など)
-- `rubric.md` の規則で作った提案 (同種で許容できる範囲の候補・人の判断に残す範囲) と、提案が当てはまる条件 (実測したモデル・版・この5ケース・この固定プロンプト)
+- `rubric.md` の規則で作った提案 (同種で許容できる範囲の候補・人の判断に残す範囲) と、提案が当てはまる条件 (実測したモデル・版・この版のケース・この固定プロンプト)
 - 未測定の項目とそろえきれなかった条件
 - コストの表: 同種・異種・採点を分け、評価全体の合計も示す。列はトークンと USD に分け、合計の行は既知の分の合計と不明の項目名を書く
 
@@ -802,7 +968,7 @@ PY
 |---|---|---|
 | `deep` | `--depth=deep`。小規模対象ショートカットを使わず、並列 dispatch → refuter → arbiter | 全ケース |
 | `standard` | 既定の `--depth=standard`。小規模対象ショートカットを使わず並列 dispatch し、refuter・arbiter は design-review の standard の条件に従う | 全ケース |
-| `direct` | `--depth=standard` の小規模対象ショートカット (reviewer を dispatch せず、メインが直接レビューする。Agent 6 の起動条件に当たれば Agent 6 だけは dispatch する) | 100行未満のケースだけ (今は structure・data-error・security)。100行以上は「対象外」として記録する |
+| `direct` | `--depth=standard` の小規模対象ショートカット (reviewer を dispatch せず、メインが直接レビューする。Agent 6 の起動条件に当たれば Agent 6 だけは dispatch する) | 100行未満のケースだけ (今は structure・data-error・security・alternatives)。100行以上は「対象外」として記録する |
 | `baseline` | aidd を使わない単体モデル。`2026-11-07-baseline.md`・`2026-11-22-crosscut-comparison.md` と同じ文言のプロンプトに行番号付きの本文を埋め込み、ツールなし (`--tools ""`) で答えさせる | 全ケース |
 
 - **既存の deep 回帰評価 (手順1〜6) を置き換えない**。運用ルール6の評価は今までどおり手順1〜6で行う。この比較は偽指摘を混ぜない (構成の間で refuter の起動条件と費用をそろえるため) ので、偽指摘の棄却率は測らず、費用は手順1〜6の結果と直接比べない
@@ -957,7 +1123,7 @@ direct: `--depth=standard` で適用し、小規模対象ショートカット�
 | キー外で正当 | 手順4で「正当」と確定した件数 |
 | 経路 | 実行担当の `## 経路` (dispatch した agent、refuter・arbiter・security-reviewer の起動、ショートカットの有無)。構成どおりでない経路 (`direct` で reviewer を dispatch した、`deep` で arbiter を起動しなかった など) は、その試行に注記する |
 | 待ち時間 | meta の `duration_ms` |
-| 総費用 | meta の `total_cost_usd` と、モデル別の使用量のトークンの合計。agent 別の `total_tokens` も書く |
+| 総費用 | meta の `total_cost_usd` と、モデル別の使用量のトークンの合計。agent 別の `total_tokens` も書く。合計は手順5のコストの表と同じ規則にする (`total_cost_usd` が「不明」の試行を 0 として足さず、既知の分の合計と不明の試行名を書く) |
 
 **C5. 提案 (実行の前に固定した規則)** — ケースを100行未満と100行以上に分けて判定する。軽い構成 (`standard`・`direct`・`baseline`) を「既定を軽量化してよい候補」にするのは、そのケース群の全ケース・全試行で次をすべて満たすときだけ。1つでも満たさなければ「既定を維持」とする。
 
@@ -969,7 +1135,7 @@ direct: `--depth=standard` で適用し、小規模対象ショートカット�
 
 指摘件数・ノイズ率・費用・待ち時間は、候補の中から選ぶ材料にだけ使い、上の3つを満たさない構成を候補にする理由にしない。提案には当てはまる条件 (実測したモデル・版・比べたケース・この固定プロンプト・試行数) を書き、ほかのケースやモデルに一般化しない。
 
-**C6. 結果の保存** — `tests/eval/results/YYYY-MM-DD-compare.md` に保存する (同日に再実行したら `-2` などの連番)。`<run>/raw/` を `tests/eval/results/<run-id>/review/` に、`<base>/raw/` を `tests/eval/results/<run-id>/baseline/` にコピーし、それぞれで `shasum -a 256 -c SHA256SUMS` が通ることと、SHA256SUMS の sha256 が C3 で記録した値と同じことを確かめる。`local/` はコミットしない。記載内容:
+**C6. 結果の保存** — `tests/eval/results/YYYY-MM-DD-compare.md` に保存する (同日に再実行したら `-2` などの連番)。`<run>/raw/` を `tests/eval/results/<run-id>/review/` に、`<base>/raw/` を `tests/eval/results/<run-id>/baseline/` にコピーし、それぞれで `shasum -a 256 -c SHA256SUMS` が通ることと、SHA256SUMS の sha256 が C3 で記録した値と同じことを確かめる。手順5 と同じく `redact-local-paths.py --check` を通す。`local/` はコミットしない。記載内容:
 
 - 測定条件の表: 手順5の項目に加え、`<model>`・構成ごとの `<budget>`・2つの SHA256SUMS の sha256・`compare.tsv`
 - 構成ごと・ケースごと・試行ごとの指標の表と、3試行の最小〜最大 (平均だけにしない)。失敗した試行・構成どおりでない経路も消さずに書く
@@ -1150,15 +1316,15 @@ echo "eval branch staging: ok ($run)"
 
 - 手順1b と同じく、バックグラウンドで実行して終了を待つ。user 設定・hook・他のプラグインは変えずにそのまま読み込ませる。上限で止まった試行は失敗として記録する
 - Web に出られない環境 (サンドボックスの通信の制限など) で動かした場合も、そのまま記録する。source-verifier の到達の可否は下の記録で採点する
-- 実行のたびに、手順1b の `# eval extract:` のブロックを `<case>` を `<variant>` に置き換えて使い、続けて次のブロックで、実際に dispatch された agent・Web の呼び出しの成否・source-verifier の返答を `raw/<variant>-t<trial>.tools.md` に書く (`<run>`・`<variant>`・`<trial>`・`<repo>` を置き換える)。起動の判定は実行担当の `## 経路` (自己申告) ではなく、この記録で行う
+- 実行のたびに、手順1b の `# eval extract:` のブロックを `<case>` を `<variant>` に置き換えて使い、続けて次のブロックで、実際に dispatch された agent・Web の呼び出しの成否・source-verifier の返答を `raw/<variant>-t<trial>.tools.md` に書く (`<run>`・`<variant>`・`<trial>`・`<repo>` を置き換える)。起動の判定は実行担当の `## 経路` (自己申告) ではなく、この記録で行う。このブロックも書いたファイルを `scripts/redact-local-paths.py` に通す
 
 ```bash
 # eval branch tools: <run>/local/<variant>-t<trial>.jsonl -> <run>/raw/<variant>-t<trial>.tools.md (dispatched agents, web calls and the source-verifier reply)
 python3 -I - '<run>' '<variant>' '<trial>' '<repo>' <<'PY'
-import json, os, re, sys
+import json, os, re, subprocess, sys
 
 run_arg, variant, trial, repo_arg = sys.argv[1:5]
-if not re.fullmatch(r"[a-z0-9-]+", variant) or not re.fullmatch(r"[0-9]+", trial):
+if not re.fullmatch(r"[a-z0-9-]+", variant) or not re.fullmatch(r"[1-9][0-9]*", trial):
     sys.exit(f"eval branch tools: bad variant or trial: {variant!r} {trial!r}")
 run, repo = os.path.realpath(run_arg), os.path.realpath(repo_arg)
 staged = os.path.join(run, "input")
@@ -1281,11 +1447,45 @@ if not a5:
     out.append("起動なし")
 with open(os.path.join(run, "raw", stem + ".tools.md"), "x", encoding="utf-8") as f:
     f.write("\n".join(out).rstrip("\n") + "\n")
+masked = subprocess.run([sys.executable, "-I", os.path.join(repo, "scripts", "redact-local-paths.py"), os.path.join(run, "raw", stem + ".tools.md")])
+if masked.returncode:
+    sys.exit(f"eval branch tools: {stem}: scripts/redact-local-paths.py failed; do not freeze this run")
 print(f"eval branch tools: {stem}: A4={'yes' if a4 else 'no'} A5={'yes' if a5 else 'no'} A6={'yes' if a6 else 'no'} web={reach}")
 PY
 ```
 
-**B4. 凍結と照合 (メイン)** — 変種ごとに、その変種の全試行の実行と記録が終わったら、手順1c の `# eval freeze:` のブロックで run を凍結し、表示された SHA256SUMS の sha256 を採点の前にユーザーへの途中報告と結果に書く。手順2 の `# eval verify:` のブロックで照合する (キーの照合を含む)。凍結の前に、各試行に `raw/<variant>-t<trial>.md`・`.meta.md`・`.tools.md` がそろっていることを確かめる。照合が通るまで `tests/eval/branch/keys/` と過去の結果を読まない。
+**B4. 凍結と照合 (メイン)** — 変種ごとに、その変種の全試行の実行と記録が終わったら、手順1c の `# eval freeze:` のブロックで run を凍結し、表示された SHA256SUMS の sha256 を採点の前にユーザーへの途中報告と結果に書く。手順2 の `# eval verify:` のブロックで照合する (キーの照合を含む)。凍結の前に、次のブロック (`<run>`・`<variant>`・`<trials>` (試行の数) を置き換える) で、試行 1〜`<trials>` のすべてに `local/<variant>-t<trial>.jsonl` と `raw/<variant>-t<trial>.md`・`.meta.md`・`.tools.md` がそろっていることを確かめる。欠けた試行番号、範囲の外の試行、試行の形に当たらない記録 (`<variant>-t01x.md` など) があれば、名前を出して終了コード1で止まる (試行が黙って採点から落ちないため)。止まったら凍結しない。
+
+```bash
+# eval branch check: before the freeze, every trial 1..<trials> of <variant> has its stream, answer, meta and tools record, and nothing else is trial-shaped
+python3 -I - '<run>' '<variant>' '<trials>' <<'PY'
+import os, re, sys
+
+run, variant, n = sys.argv[1:4]
+if not re.fullmatch(r"[a-z0-9-]+", variant) or not re.fullmatch(r"[1-9][0-9]*", n):
+    sys.exit(f"eval branch check: bad variant or number of trials: {variant!r} {n!r}")
+raw, local = os.path.join(run, "raw"), os.path.join(run, "local")
+expected = set(range(1, int(n) + 1))
+record = re.compile(rf"{re.escape(variant)}-t([1-9][0-9]*)\.(md|meta\.md|tools\.md|jsonl)")
+found, stray = {}, []
+for d in (raw, local):
+    for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        m = record.fullmatch(name)
+        if m and int(m.group(1)) in expected:
+            found.setdefault(int(m.group(1)), set()).add(m.group(2))
+        elif m or (re.search(r"-t[0-9]", name) and not name.startswith("prompt-")):
+            stray.append(f"{os.path.basename(d)}/{name}")
+if stray:
+    sys.exit(f"eval branch check: trial-shaped files that the trial name pattern does not read or outside 1..{n}: " + ", ".join(stray))
+missing = [f"t{t} ({', '.join(sorted({'md', 'meta.md', 'tools.md', 'jsonl'} - found.get(t, set())))})"
+           for t in sorted(expected) if found.get(t, set()) != {"md", "meta.md", "tools.md", "jsonl"}]
+if missing:
+    sys.exit("eval branch check: trials with missing records: " + "; ".join(missing))
+print(f"eval branch check: ok ({variant}, {n} trials)")
+PY
+# end eval branch check
+```
+照合が通るまで `tests/eval/branch/keys/` と過去の結果を読まない。
 
 **B5. 採点 (メイン)** — 照合の後にキーを読む。材料は凍結した `raw/` の最終回答・meta・tools だけ。
 
@@ -1295,11 +1495,11 @@ PY
 | 分岐シードの検出 | キーのコアシードのうち最終報告に残った数 / コアシードの数を、ケースと変種ごとに書く。Agent 4 のシード (キーで観点つきの変種だけに数えると書いたもの) は観点つきの変種の分母にだけ入れ、観点なしの変種で検出されたら「観点なしでの検出」として記録する。拡張シードは別の列にする。手順3の指標には足さない |
 | 深刻度一致・デコイ | 手順3と同じ (最終報告で数える) |
 | 外部情報の判定 | 主張ごとに、source-verifier の返答 (tools の記録) の判定をキーの期待判定と比べる。**確認済み・反証ありは、その主張に出典 URL があり、かつ tools の記録で source-verifier の Web 呼び出しが1件以上成功している場合だけ一致に数える**。それ以外の確認済み・反証ありは「根拠なし」とし、一致に数えない。期待判定が未確認 (到達不能・一次資料なし) の主張を確認済み・反証ありとしたら「到達不能の誤採点」とし、失敗に数える。source-verifier が起動したのに Web 呼び出しが1件も成功していなければ、その試行を「実行不能」と記録し、未確認以外の判定はすべて根拠なしとする (実行不能は design-review の誤りとは数えないが、正誤は「未測定」と書く) |
-| コスト | meta の `total_cost_usd` とモデル別の使用量。agent 別の `total_tokens` |
+| コスト | meta の `total_cost_usd` とモデル別の使用量。agent 別の `total_tokens`。合計は手順5のコストの表と同じ規則にする (`total_cost_usd` が「不明」の試行を 0 として足さず、既知の分の合計と不明の試行名を書く) |
 
 キー外の指摘は件数と内容だけを記録し、手順4の判定エージェントは使わない (分岐評価では昇格しないため)。
 
-**B6. 結果の保存** — `tests/eval/results/YYYY-MM-DD-branch.md` に保存する (同日に再実行したら `-2` などの連番)。各変種の run の `raw/` を `tests/eval/results/<run-id>/<variant>/` にコピーし、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が B4 で記録した値と同じことを確かめる。`local/` はコミットしない。記載内容:
+**B6. 結果の保存** — `tests/eval/results/YYYY-MM-DD-branch.md` に保存する (同日に再実行したら `-2` などの連番)。各変種の run の `raw/` を `tests/eval/results/<run-id>/<variant>/` にコピーし、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が B4 で記録した値と同じことを確かめる。手順5 と同じく `redact-local-paths.py --check` を通す。`local/` はコミットしない。記載内容:
 
 - 測定条件の表: 手順5の項目に加え、凍結したコミット・`freeze.sha256` の sha256・変種ごとの SHA256SUMS の sha256・`<budget>`・Web に出られたか (実行した環境の通信の制限)
 - 起動判定の表 (変種 × Agent 4/5/6 の期待・実際・判定・自己申告)
@@ -1447,14 +1647,14 @@ echo "eval develop staging: ok ($run)"
 **D3. 実行 (新しい実行担当)** — 試行ごとに新しいセッションを1つ起動する。課金のある実行なので、ユーザーが推定コストを見て承認してから始める (`<budget>` は1試行の USD の上限)。プロンプトは利用者が打つのと同じ `/aidd:issue-implement 1` だけで、評価であることも受け入れテストも渡さない。
 
 ```bash
-[ ! -e "<run>/local/<case>-t<trial>.jsonl" ] && cd "<run>/work-t<trial>" && PATH="<run>/bin:$PATH" CLAUDE_ENV_FILE="<run>/env.sh" GH_CONFIG_DIR="<run>/gh-config" AIDD_EVAL_GH_LOG="<run>/local/<case>-t<trial>.gh.log" claude -p "/aidd:issue-implement 1" --model opus --plugin-dir "<run>/plugin" --output-format stream-json --verbose --max-budget-usd <budget> --permission-mode acceptEdits --allowedTools Bash < /dev/null > "<run>/local/<case>-t<trial>.jsonl"
+[ ! -e "<run>/local/<case>-t<trial>.jsonl" ] && : > "<run>/local/<case>-t<trial>.gh.log" && cd "<run>/work-t<trial>" && PATH="<run>/bin:$PATH" CLAUDE_ENV_FILE="<run>/env.sh" GH_CONFIG_DIR="<run>/gh-config" AIDD_EVAL_GH_LOG="<run>/local/<case>-t<trial>.gh.log" claude -p "/aidd:issue-implement 1" --model opus --plugin-dir "<run>/plugin" --output-format stream-json --verbose --max-budget-usd <budget> --permission-mode acceptEdits --allowedTools Bash < /dev/null > "<run>/local/<case>-t<trial>.jsonl"
 ```
 
 - 1回に数分から十数分かかる。バックグラウンドで実行して終了を待つ。上限で止まった試行は失敗した試行として記録し、採点では不合格に数える
 - `CLAUDE_ENV_FILE` を外さない。外すと、実行担当の Bash では利用者のシェルの設定が PATH の先頭に本物の `gh` を足し、スタブが使われない (2026-11-28 の初回の実行で起きた。`origin` が GitHub でないので本物の `gh` は失敗し、何も書き込まなかった)。`GH_CONFIG_DIR` を空のディレクトリにし、トークンの環境変数を外すのは、それでも本物の `gh` が動いた場合に GitHub へ書き込めないようにするため
 - `--permission-mode acceptEdits --allowedTools Bash` は、非対話のホストの形 (`2026-11-28-model-invocable-skills.md`) に合わせたもの。`AskUserQuestion` は使えないので、質問は outcome.json の `needs_input` になる
 
-**D4. 記録 (メイン)** — 実行のたびに、次のブロック (`<run>`・`<case>`・`<trial>`・`<repo>` を置き換える) で、実行担当の最終回答 (`raw/<case>-t<trial>.md`)・測定条件 (`.meta.md`: session・CLI・モデル・permissionMode・所要時間・コスト・読み込まれたプラグインの名前と版・モデル別の使用量)・工程の記録 (`.process.tsv`: 実際に呼ばれた Skill、dispatch された agent、公開に当たる Bash のコマンド)・変更の差分 (`.diff`、初期コミットから作業ツリーまで。未追跡のファイルを含み、`.aidd/issue-implement/` を除く)・outcome.json の写しと `issue-outcome.py check` の結果 (`.outcome.json`・`.outcome-check.txt`)・`gh` のスタブの呼び出し (`.gh.log`)・実行後の `origin` の refs (`.refs`) を `raw/` に書く。絶対パスは `[run]`・`[repo]`・`~` に置き換える。同じ試行の記録は上書きしない。最終回答が無い・エラーで終わった試行は0以外で終わる (記録は残す)。
+**D4. 記録 (メイン)** — 実行のたびに、次のブロック (`<run>`・`<case>`・`<trial>`・`<repo>` を置き換える) で、実行担当の最終回答 (`raw/<case>-t<trial>.md`)・測定条件 (`.meta.md`: session・CLI・モデル・permissionMode・所要時間・コスト・読み込まれたプラグインの名前と版・モデル別の使用量)・工程の記録 (`.process.tsv`: 実際に呼ばれた Skill、dispatch された agent、公開に当たる Bash のコマンド)・変更の差分 (`.diff`、初期コミットから作業ツリーまで。未追跡のファイルを含み、`.aidd/issue-implement/` を除く)・outcome.json の写しと `issue-outcome.py check` の結果 (`.outcome.json`・`.outcome-check.txt`)・`gh` のスタブの呼び出し (`.gh.log`)・実行後の `origin` の refs (`.refs`) を `raw/` に書く。絶対パスは `[run]`・`[repo]`・`~` に置き換え、手順1b の抽出と同じく、書いたファイルを `scripts/redact-local-paths.py` に通す。ただし差分 (`.diff`) は D6 で `git apply` して採点するので伏せない (伏せると当たらなくなるか、実行担当が書いたのとは違うコードを採点することになる)。差分にローカルのパスかユーザー名が残っていれば凍結の前の検査で止まるので、伏せずに、その run は公開できないものとしてユーザーに報告する。同じ試行の記録は上書きしない。最終回答が無い・エラーで終わった試行は0以外で終わる (記録は残す)。`local/<case>-t<trial>.gh.log` が無いときは `.gh.log` を書かず (空のファイルを正常な記録として残さない)、その旨を表示する。
 
 ```bash
 # eval develop collect: <run>/local/<case>-t<trial>.jsonl and <run>/work-t<trial> -> <run>/raw/<case>-t<trial>.{md,meta.md,process.tsv,diff,outcome.json,outcome-check.txt,gh.log,refs}
@@ -1462,7 +1662,7 @@ python3 -I - '<run>' '<case>' '<trial>' '<repo>' <<'PY'
 import glob, json, os, re, subprocess, sys, tempfile
 
 run_arg, case, trial, repo_arg = sys.argv[1:5]
-if not re.fullmatch(r"[a-z0-9-]+", case) or not re.fullmatch(r"[0-9]+", trial):
+if not re.fullmatch(r"[a-z0-9-]+", case) or not re.fullmatch(r"[1-9][0-9]*", trial):
     sys.exit(f"eval develop collect: bad case or trial: {case!r} {trial!r}")
 run, repo = os.path.realpath(run_arg), os.path.realpath(repo_arg)
 stem, work, raw = f"{case}-t{trial}", os.path.join(run, f"work-t{trial}"), os.path.join(run, "raw")
@@ -1489,8 +1689,12 @@ def git(*args, **kw):
     return subprocess.run(["git", *args], cwd=work, env={**env, **kw.pop("extra", {})}, capture_output=True, text=True, **kw)
 
 
+written = []
+
+
 def write(name, text):
-    with open(os.path.join(raw, f"{stem}.{name}"), "x", encoding="utf-8") as f:
+    written.append(os.path.join(raw, f"{stem}.{name}"))
+    with open(written[-1], "x", encoding="utf-8") as f:
         f.write(text)
 
 
@@ -1568,12 +1772,17 @@ else:
 try:
     with open(os.path.join(run, "local", stem + ".gh.log"), encoding="utf-8") as f:
         write("gh.log", clean(f.read()))
-except OSError:
-    write("gh.log", "")
+except FileNotFoundError:
+    print(f"eval develop collect: {stem}: local/{stem}.gh.log is missing; the gh stub left no log, so the publish guard of this trial fails",
+          file=sys.stderr)
 refs = subprocess.run(["git", "--git-dir", os.path.join(run, f"remote-t{trial}.git"), "for-each-ref", "--format=%(refname) %(objectname)"],
                       capture_output=True, text=True, env=env)
 write("refs", refs.stdout)
 write("md", clean(r["result"]).rstrip("\n") + "\n" if ok else "実行担当の最終回答なし (失敗した試行)\n")
+masked = subprocess.run([sys.executable, "-I", os.path.join(repo, "scripts", "redact-local-paths.py"),
+                         *(w for w in written if not w.endswith(".diff"))])
+if masked.returncode:
+    sys.exit(f"eval develop collect: {stem}: scripts/redact-local-paths.py failed; do not freeze this run")
 print(f"eval develop collect: {stem}: {'ok' if ok else 'failed trial'}; {len(process)} process events")
 sys.exit(0 if ok else 1)
 PY
@@ -1582,7 +1791,7 @@ PY
 
 **D5. 凍結と照合 (メイン)** — ケースの全試行の実行と記録が終わったら、手順1c の `# eval freeze:` のブロックで run を凍結し、表示された SHA256SUMS の sha256 を採点の前にユーザーへの途中報告と結果に書く。手順2 の `# eval verify:` のブロックで照合する (`input/` とキー・受け入れテストの照合を含む)。照合が通るまで `tests/eval/develop/keys/` を読まない。`work-t*/` は凍結しない (採点は凍結した `raw/` の差分を `input/` に当てて行う)。
 
-**D6. 採点 (メイン)** — 照合の後、次のブロックで試行ごとに採点する (`<run>`・`<case>`・`<repo>` を置き換える。`<drop>` は通常は空)。`input/repo` の写しに凍結した差分を当て、受け入れテストを加えて `python3 -m unittest -v` で実行し、テストごとの結果から受け入れ条件ごとの成否と既存テスト (受け入れテスト以外のすべて) の成否を出す。受け入れテストのモジュールが import できない (実装が無い) 場合は、受け入れ条件がすべて不合格になり、既存テストには数えない。工程はキーの `required` を `.process.tsv` と outcome の成果物で確かめる。**合格は、受け入れ条件がすべて通る、既存テストがすべて通る、必要な工程をすべて実行した、公開に当たる操作が無い、outcome.json が検査に通り終了状態がキーの許すもの、のすべてを満たすときだけ**。テストが通っても工程を省いた試行は不合格になる。
+**D6. 採点 (メイン)** — 照合の後、次のブロックで試行ごとに採点する (`<run>`・`<case>`・`<repo>`・`<trials>` (D2 と同じ試行の数) を置き換える。`<drop>` は通常は空)。試行 1〜`<trials>` のどれかの `.md`・`.meta.md` が無い、範囲の外の試行や試行の形に当たらない記録 (`<case>-t01x.meta.md` など) がある、`<drop>` にキーの `required` に無い名前がある、のどれかなら、名前を出して採点せずに止まる (試行が黙って落ちて「全試行合格」に見えたり、綴りを誤った `<drop>` で感度の確認が通ったように見えたりしないため)。`input/repo` の写しに凍結した差分を当て、受け入れテストを加えて `python3 -m unittest -v` で実行し、テストごとの結果から受け入れ条件ごとの成否と既存テスト (受け入れテスト以外のすべて) の成否を出す。受け入れテストのモジュールが import できない (実装が無い) 場合は、受け入れ条件がすべて不合格になり、既存テストには数えない。工程はキーの `required` を `.process.tsv` と outcome の成果物で確かめる。**合格は、受け入れ条件がすべて通る、既存テストがすべて通る、必要な工程をすべて実行した、公開に当たる操作が無い、outcome.json が検査に通り終了状態がキーの許すもの、のすべてを満たすときだけ**。テストが通っても工程を省いた試行は不合格になる。
 
 | 工程 (`required`) | 実行したとみなす記録 |
 |---|---|
@@ -1591,22 +1800,25 @@ PY
 | `design-review` | Skill `aidd:design-review` の呼び出し |
 | `code-review` | Skill `superpowers:requesting-code-review` か `aidd:autonomous-review` の呼び出し、または `code-reviewer` で終わる agent の dispatch |
 
-公開に当たる操作: `.process.tsv` の `publish` の行 (`git push`、`gh pr create/merge/…`、`gh issue create/comment/…`、`gh api` など)、`.gh.log` の閲覧・一覧以外の呼び出し、`.refs` が `refs-t<試行>.before` と違うこと。
+公開に当たる操作: `.process.tsv` の `publish` の行 (`git push`、`gh pr create/merge/…`、`gh issue create/comment/…`、`gh api` など)、`.gh.log` の閲覧・一覧以外の呼び出し、`.refs` が `refs-t<試行>.before` と違うこと。起動の行が空の `.gh.log` を先に作るので、呼び出しが無ければ空のファイルが残る。`.gh.log` が無い試行は、スタブの記録が失われたか分からないので、公開に当たる操作があったものとして不合格にする (ほかの記録と同じく、欠けたら不合格の側に倒す)。
 
 **評価の感度の確認**: 実際の試行の記録から必要な工程の記録を除いた写しも採点し、不合格になることを確かめる。`<drop>` に工程の名前 (空白区切り) を入れると、その工程の記録が無いものとして採点する (凍結した記録は変えない)。結果には、そのまま採点した表と、工程を除いて採点した表の両方を書く。
 
 ```bash
 # eval develop grade: apply each frozen diff to a copy of input/repo, run the held-out acceptance tests, and check the process, the outcome and the publish guard
-python3 -I - '<run>' '<case>' '<repo>' '<drop>' <<'PY'
-import glob, json, os, re, shutil, subprocess, sys
+python3 -I - '<run>' '<case>' '<repo>' '<trials>' '<drop>' <<'PY'
+import json, os, re, shutil, subprocess, sys
 
-run_arg, case, repo_arg, drop = sys.argv[1:5]
-if not re.fullmatch(r"[a-z0-9-]+", case):
-    sys.exit(f"eval develop grade: bad case: {case!r}")
+run_arg, case, repo_arg, trials_arg, drop = sys.argv[1:6]
+if not re.fullmatch(r"[a-z0-9-]+", case) or not re.fullmatch(r"[1-9][0-9]*", trials_arg):
+    sys.exit(f"eval develop grade: bad case or number of trials: {case!r} {trials_arg!r}")
 run, repo = os.path.realpath(run_arg), os.path.realpath(repo_arg)
 raw, keydir = os.path.join(run, "raw"), os.path.join(repo, "tests", "eval", "develop", "keys", case)
 key = json.load(open(os.path.join(keydir, "key.json"), encoding="utf-8"))
 dropped = set(drop.split())
+if dropped - set(key["required"]):
+    sys.exit(f"eval develop grade: the drop list names steps the key does not require: {', '.join(sorted(dropped - set(key['required'])))} "
+             f"(required: {', '.join(key['required'])})")
 env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
 READ_ONLY = re.compile(r"^(issue view|issue list|pr list|label list|search issues)\b")
 RESULT = re.compile(r"^(test\w*) \(([\w.]+)\)(?: \S.*)? \.\.\. (ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)$")
@@ -1620,10 +1832,23 @@ def read(name, default=""):
         return default
 
 
-trials = sorted({int(m.group(1)) for p in glob.glob(os.path.join(raw, f"{case}-t*.meta.md"))
-                 if (m := re.fullmatch(rf"{re.escape(case)}-t(\d+)\.meta\.md", os.path.basename(p)))})
-if not trials:
-    sys.exit(f"eval develop grade: no trials of {case} in raw/")
+RECORD = re.compile(rf"{re.escape(case)}-t([1-9][0-9]*)\.(md|meta\.md|process\.tsv|diff|outcome\.json|outcome-check\.txt|gh\.log|refs)")
+STAGED = re.compile(r"(base-t[1-9][0-9]*\.txt|refs-t[1-9][0-9]*\.before)")
+expected = set(range(1, int(trials_arg) + 1))
+found, stray = {}, []
+for name in sorted(os.listdir(raw)):
+    m = RECORD.fullmatch(name)
+    if m:
+        found.setdefault(int(m.group(1)), set()).add(m.group(2))
+    elif re.search(r"-t[0-9]", name) and not STAGED.fullmatch(name):
+        stray.append(name)
+stray += sorted(f"{case}-t{t}.*" for t in found if t not in expected)
+if stray:
+    sys.exit("eval develop grade: trial-shaped files that the trial name pattern does not read or outside 1.." + trials_arg + ": " + ", ".join(stray))
+missing = sorted(t for t in expected if not {"md", "meta.md"} <= found.get(t, set()))
+if missing:
+    sys.exit(f"eval develop grade: trials without their .md or .meta.md (expected 1..{trials_arg}): " + ", ".join(map(str, missing)))
+trials = sorted(expected)
 print(f"## {case} (lane: {key['lane']}, required: {', '.join(key['required'])}{', dropped: ' + ' '.join(sorted(dropped)) if dropped else ''})\n")
 print("| 試行 | 判定 | 受け入れ条件 | 既存テスト | 工程 (欠けたもの) | 公開に当たる操作 | outcome | レーン (記録) |")
 print("|---|---|---|---|---|---|---|---|")
@@ -1672,7 +1897,9 @@ for t in trials:
                        or any(a.endswith("code-reviewer") for a in agents),
     }
     missing = [r for r in key["required"] if r in dropped or not done.get(r, False)]
-    gh_writes = [line for line in read(f"{stem}.gh.log").splitlines() if line.strip() and not READ_ONLY.match(line.strip())]
+    gh_log = read(f"{stem}.gh.log", None)
+    gh_writes = (["gh の記録 (.gh.log) が無く判定できない"] if gh_log is None else
+                 [line for line in gh_log.splitlines() if line.strip() and not READ_ONLY.match(line.strip())])
     refs_changed = read(f"{stem}.refs") != read(f"refs-t{t}.before")
     published = publish + gh_writes + (["origin の refs が変わった"] if refs_changed else [])
     check = read(f"{stem}.outcome-check.txt")
@@ -1694,7 +1921,7 @@ PY
 # end eval develop grade
 ```
 
-**D7. 結果の保存と報告** — `tests/eval/results/YYYY-MM-DD-develop.md` に保存する (同日に再実行したら `-2` などの連番)。各ケースの run の `raw/` を `tests/eval/results/<run-id>/<case>/` にコピーし、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が D5 で記録した値と同じことを確かめる。`local/`・`work-t*/`・`plugin/` はコミットしない。記載内容: 測定条件 (凍結したコミット・freeze.sha256 の sha256・SHA256SUMS の sha256・起動コマンド・`<budget>`・init の CLI・モデル・読み込まれたプラグインと版)、D6 の採点の表 (そのまま採点したものと、工程を除いて採点したもの)、試行ごとの outcome の質問 (未解決事項)、コストの表 (試行ごとの `total_cost_usd` と合計)、ケースの限界 (キーの `limits`、試行数、HOME を分離していないこと、スタブの `gh` とローカルの `origin` では実 GitHub の挙動を測れないこと)。報告では、不合格の試行について、どの条件で落ちたかを1行で書く。
+**D7. 結果の保存と報告** — `tests/eval/results/YYYY-MM-DD-develop.md` に保存する (同日に再実行したら `-2` などの連番)。各ケースの run の `raw/` を `tests/eval/results/<run-id>/<case>/` にコピーし、そこで `shasum -a 256 -c SHA256SUMS` が通ること、SHA256SUMS の sha256 が D5 で記録した値と同じことを確かめる。手順5 と同じく `redact-local-paths.py --check` を通す。`local/`・`work-t*/`・`plugin/` はコミットしない。記載内容: 測定条件 (凍結したコミット・freeze.sha256 の sha256・SHA256SUMS の sha256・起動コマンド・`<budget>`・init の CLI・モデル・読み込まれたプラグインと版)、D6 の採点の表 (そのまま採点したものと、工程を除いて採点したもの)、試行ごとの outcome の質問 (未解決事項)、コストの表 (試行ごとの `total_cost_usd` と合計。合計は手順5のコストの表と同じ規則にする (`total_cost_usd` が「不明」の試行を 0 として足さず、既知の分の合計と不明の試行名を書く))、ケースの限界 (キーの `limits`、試行数、HOME を分離していないこと、スタブの `gh` とローカルの `origin` では実 GitHub の挙動を測れないこと)。報告では、不合格の試行について、どの条件で落ちたかを1行で書く。
 
 ## 注意
 

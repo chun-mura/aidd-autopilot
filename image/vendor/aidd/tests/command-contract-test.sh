@@ -110,6 +110,26 @@ grep -F -- 'コンポーネントごとにコード上の配置 (ディレクト
 # pass review and leave issue-implement without a placement to check against (#95).
 grep -F -- 'コンポーネントごとにコード上の配置 (ディレクトリ・ファイル) が書かれているか' "$design_review"
 grep -F -- '既存の構造から外れる配置に理由が書かれているか' "$design_review"
+# Agent 1 checks the 「検討した案」 section that design-doc writes (paraphrased candidates,
+# rejection reasons off the compared axes), only when the section exists, so a design doc
+# without it gets no extra check (#247). Only Agent 1 holds it, so no new agent is added.
+agent1_block=$(sed -n '/^\*\*Agent 1 — 構造:\*\*$/,/^\*\*Agent 2 — /p' "$design_review")
+for phrase in \
+  '設計書に「検討した案」という見出しの節 (`aidd:design-doc` が書く節) がある場合だけ、次も見る' \
+  'その節が無い設計書ではこの2点を見ない (節が無いことも、決定事項の表の代案の列など見出しの違う箇所も指摘しない)' \
+  '同じ案の言い換え' \
+  'パラメータ・設定値・名前だけが違い、構成と責務が同じ候補' \
+  '比べた軸 (後戻りの費用・複雑さ・既存構造との整合)' \
+  '比較の結果と食い違う理由'; do
+  printf '%s\n' "$agent1_block" | grep -qF -- "$phrase" \
+    || { echo "design-review Agent 1 lacks: $phrase" >&2; exit 1; }
+done
+if sed '/^\*\*Agent 1 — 構造:\*\*$/,/^\*\*Agent 2 — /d' "$design_review" | grep -qF -- '検討した案'; then
+  echo "design-review: the 検討した案 check belongs to Agent 1 only (#247)" >&2
+  exit 1
+fi
+grep -F -- '同じ案の言い換えやパラメータだけの違いは別の候補に数えない' "$design_doc"
+grep -F -- '各候補を後戻りの費用・複雑さ・既存構造との整合で比べる' "$design_doc"
 grep -F -- '設計書の「構成と責務」に書かれた配置と照らす' "$issue_implement"
 grep -F -- '責務の集中は行数ではなく、この責務の割り当てで判定する' "$issue_implement"
 grep -F -- 'どのコンポーネントにも割り当てていない責務' "$issue_implement"
@@ -705,6 +725,8 @@ printf '%s\n' 'reviewer' > "$fake/agents/reviewer.md"
 printf '%s\n' 'design-review' > "$fake/skills/design-review/SKILL.md"
 printf '%s\n' 'policy' > "$fake/skills/design-review/agents/openai.yaml"
 cp "$eval_command" "$fake/skills/eval/SKILL.md"
+mkdir -p "$fake/scripts"
+cp "$repo_root/scripts/redact-local-paths.py" "$fake/scripts/redact-local-paths.py"
 git -C "$fake" init -q
 git -C "$fake" add -A
 git -C "$fake" -c user.name=t -c user.email=t@example.com commit -qm init
@@ -901,7 +923,7 @@ grep -F '| プラグイン (init) | 不明 |' "$run_ni/raw/demo-t1.meta.md"
 run_bad="$eval_tmp/run-bad"
 eval_run_dir "$run_bad"
 cp "$eval_tmp/stream.jsonl" "$run_bad/local/demo-t1.jsonl"
-for bad in '../x 1' 'demo 1a' 'Demo 1'; do
+for bad in '../x 1' 'demo 1a' 'Demo 1' 'demo 0' 'demo 01'; do
   read -r bad_case bad_trial <<<"$bad"
   if eval_extract "$run_bad" "$bad_case" "$bad_trial"; then
     echo "eval extract accepted case/trial: $bad" >&2
@@ -912,6 +934,51 @@ done
 [ ! -e "$run_bad/x-t1.md" ]
 [ ! -e "$run_bad/x-t1.meta.md" ]
 [ -z "$(find "$run_bad/raw" -type f)" ]
+# #254: the executor mistyped the scratchpad path (-aidd-<session> instead of -aidd/<session>), so
+# replacing the known paths missed it. The extract masks it with scripts/redact-local-paths.py, and
+# the freeze stops before hashing when raw/ still holds such a path (SHA256SUMS is never rebuilt).
+home_encoded=$(printf '%s' "$HOME" | tr '/.' '--')
+typo_private="/private/tmp/claude-501/${home_encoded}-workspace-x-aidd-0f1e2d3c/tasks/a1.output"
+typo_tmp="/tmp/claude-501/${home_encoded}-workspace-x-aidd-0f1e2d3c/tasks/a1.output"
+run_typo="$eval_tmp/run-typo"
+eval_run_dir "$run_typo"
+python3 - "$eval_tmp/stream.jsonl" "$run_typo/local/demo-t1.jsonl" "$typo_private" "$typo_tmp" "$HOME/workspace/org/in_house/p" <<'PYEOF'
+import json, sys
+src, dst, *paths = sys.argv[1:]
+lines = [json.loads(l) for l in open(src)]
+lines[-1]["result"] = "## arbiter の最終報告\n" + "\n".join("see " + p for p in paths)
+lines[0]["plugins"].append({"name": "inhouse", "path": paths[2], "version": "0.1.0"})
+with open(dst, "w") as f:
+    for m in lines:
+        f.write(json.dumps(m) + "\n")
+PYEOF
+eval_extract "$run_typo" demo 1
+if grep -qiF -e "$home_encoded" -e "$HOME" -e 'in_house' "$run_typo/raw/demo-t1.md" "$run_typo/raw/demo-t1.meta.md"; then
+  echo "eval extract kept the mistyped scratchpad path, the home or a plugin directory name" >&2
+  exit 1
+fi
+[ "$(grep -cFx 'see [tmp]' "$run_typo/raw/demo-t1.md")" -eq 2 ]
+grep -Fx 'see ~/[path]' "$run_typo/raw/demo-t1.md"
+# A path written into raw/ after the extract (by hand, by another tool) stops the freeze, which
+# names the file and line but not the value.
+printf 'note %s\n' "$typo_private" > "$run_typo/raw/note.txt"
+eval_fill "$eval_tmp/freeze.tpl" "$eval_tmp/freeze-typo.sh" "$run_typo"
+if bash "$eval_tmp/freeze-typo.sh" 2> "$eval_tmp/freeze-typo.err"; then
+  echo "eval freeze froze a raw/ that still holds a local path" >&2
+  exit 1
+fi
+grep -F 'raw/ still holds a local path or the user name' "$eval_tmp/freeze-typo.err"
+grep -Fx './note.txt:1' "$eval_tmp/freeze-typo.err"
+if grep -qF "$home_encoded" "$eval_tmp/freeze-typo.err"; then
+  echo "eval freeze printed the local path it found" >&2
+  exit 1
+fi
+[ ! -e "$run_typo/raw/SHA256SUMS" ] && [ ! -e "$run_typo/raw/local.sha256" ]
+python3 -I "$repo_root/scripts/redact-local-paths.py" "$run_typo/raw/note.txt"
+bash "$eval_tmp/freeze-typo.sh" > /dev/null
+grep -F 'redact-local-paths.py' "$eval_command"
+grep -F -- '伏せるのは凍結の前だけにする' "$eval_command"
+grep -F -- '凍結した `raw/` を伏せて SHA256SUMS を作り直さない' "$eval_command"
 # freeze, then verify with the hash the freeze printed: an untouched run passes; a changed raw
 # file (also with SHA256SUMS rebuilt), a removed or added raw file, a changed stream, a changed or
 # added input file and a changed key each stop the scoring with their own message.
@@ -939,6 +1006,41 @@ if bash "$eval_tmp/freeze.sh" 2> "$eval_tmp/freeze.err"; then
   exit 1
 fi
 grep -F 'is already frozen' "$eval_tmp/freeze.err"
+# #251: the freeze stops on a run with no stream-json, on a record whose name the trial pattern
+# does not read, and on a record without its stream; <manual> yes (records made by hand in another
+# harness) skips only the stream checks.
+freeze_fails() {  # freeze_fails <name> <run> <expected stderr> [manual]
+  eval_fill "$eval_tmp/freeze.tpl" "$eval_tmp/freeze-$1.sh" "$2"
+  sed -i.bak "s|<manual>|${4-no}|g" "$eval_tmp/freeze-$1.sh"
+  if bash "$eval_tmp/freeze-$1.sh" > /dev/null 2> "$eval_tmp/freeze-$1.err"; then
+    echo "eval freeze did not stop: $1" >&2
+    exit 1
+  fi
+  grep -F -- "$3" "$eval_tmp/freeze-$1.err"
+  [ ! -e "$2/raw/SHA256SUMS" ]
+}
+run_zero="$eval_tmp/run-zero"
+eval_run_dir "$run_zero"
+printf '%s\n' '| 項目 | 値 |' > "$run_zero/raw/conditions.md"
+freeze_fails zero "$run_zero" 'local/ has no stream-json (.jsonl); a run with no trials is not frozen'
+freeze_fails zeromanual "$run_zero" 'raw/ has no trial record' yes
+run_shape="$eval_tmp/run-shape"
+eval_run_dir "$run_shape"
+cp "$eval_tmp/stream.jsonl" "$run_shape/local/demo-t1.jsonl"
+printf 'x\n' > "$run_shape/raw/demo-t1.md"
+printf 'x\n' > "$run_shape/raw/demo-t1.meta.md"
+printf 'x\n' > "$run_shape/raw/demo-t01x.md"
+freeze_fails shape "$run_shape" 'files that do not match the trial name pattern (<name>-t<N>): demo-t01x.md'
+rm "$run_shape/raw/demo-t01x.md"
+printf 'x\n' > "$run_shape/raw/demo-t2.md"
+printf 'x\n' > "$run_shape/raw/demo-t2.meta.md"
+freeze_fails nostream "$run_shape" 'raw/demo-t2 has no stream-json in local/'
+rm "$run_shape/raw/demo-t2.meta.md"
+freeze_fails nometa "$run_shape" 'demo-t2 lacks its .md or .meta.md' yes
+printf 'x\n' > "$run_shape/raw/demo-t2.meta.md"
+eval_fill "$eval_tmp/freeze.tpl" "$eval_tmp/freeze-manual.sh" "$run_shape"
+sed -i.bak 's|<manual>|yes|g' "$eval_tmp/freeze-manual.sh"
+bash "$eval_tmp/freeze-manual.sh" | grep -E '^eval freeze: SHA256SUMS sha256 [0-9a-f]{64}$'
 eval_verify() {  # eval_verify [sums]
   eval_fill "$eval_tmp/verify.tpl" "$eval_tmp/verify.sh" "$run_ok" demo "${1-$sums}"
   bash "$eval_tmp/verify.sh" > /dev/null 2> "$eval_tmp/verify.err"
@@ -1155,7 +1257,7 @@ chmod -R u+w "$cmp_tmp"
 # eligibility rules as they are, and runs both methods on the same frozen cases, keys and rubric.
 impl_rubric="$repo_root/tests/eval/impl/rubric.md"
 grep -F -- 'この評価は autonomous-review の適格条件を緩めない' "$eval_command"
-grep -F -- '試行は、各ケース・各方式で3試行以上。試行数を減らさない' "$eval_command"
+grep -F -- '試行は、各ケース・各記録名 (`methods.md`) で3試行以上。試行数を減らさない' "$eval_command"
 grep -F -- '本実行とは別のセッションで行う' "$eval_command"
 grep -F -- 'ユーザーが推定コストを見て承認してから始める' "$eval_command"
 grep -F -- 'claude -p --output-format stream-json --verbose --tools Read,Grep,Glob --no-session-persistence' "$eval_command"
@@ -1168,10 +1270,14 @@ grep -F -- '平均だけにしない' "$impl_rubric"
 grep -F -- '一般化しない' "$impl_rubric"
 # The real cases: every case has its brief, change and key, the change applies to before/, every
 # location in a key exists after the change, the answers never show in a brief or a change, and the
-# set has at least one control and one risky change.
+# set has at least one control and one risky change. Since v2 (#238) every key also states its
+# language and how plainly the brief states the invariant; a seed whose invariant the brief does not
+# state points at the code that shows it; and every change type with seeded cases (risky ones aside)
+# has at least two of them and at least one control.
 impl_tmp="$doctor_tmp/eval-impl"
 mkdir -p "$impl_tmp"
 controls=0 risky=0
+: > "$impl_tmp/kinds"
 for case_dir in "$repo_root"/tests/eval/impl/cases/*/; do
   name=$(basename "$case_dir")
   key="$repo_root/tests/eval/impl/keys/$name.md"
@@ -1193,13 +1299,29 @@ for case_dir in "$repo_root"/tests/eval/impl/cases/*/; do
     *) echo "impl key $name has no kind" >&2; exit 1 ;;
   esac
   case "$danger" in yes) risky=$((risky + 1)) ;; no) ;; *) echo "impl key $name has no risk flag" >&2; exit 1 ;; esac
+  grep -qE '^言語: (Python|TypeScript)$' "$key" || { echo "impl key $name has no language" >&2; exit 1; }
+  stated=$(sed -n 's/^不変条件の明示: //p' "$key")
+  case "$stated" in 明示|間接|なし) ;; *) echo "impl key $name has no invariant statement level" >&2; exit 1 ;; esac
   grep -oE '^\| [A-Z]+-[SD][0-9]+ \| [^ |]+:[0-9]+ \|' "$key" | while IFS='|' read -r _ _ loc _; do
     loc=$(printf '%s' "$loc" | tr -d ' ')
     file=${loc%:*} line=${loc##*:}
     [ -f "$after/$file" ] && [ "$line" -le "$(wc -l < "$after/$file")" ] || { echo "impl key $name points at $loc, which is not in the change" >&2; exit 1; }
   done
+  if [ "$stated" != 明示 ]; then
+    grep -E '^\| [A-Z]+-S[0-9]+ \|' "$key" | while IFS= read -r row; do
+      basis=$(printf '%s\n' "$row" | awk -F' \\| ' '{ if (NF == 6) { sub(/ \|$/, "", $6); print $6 } }')
+      printf '%s\n' "$basis" | grep -qE '^[^ |]+:[0-9]+$' || { echo "impl key $name: a seed has no basis column (file:line)" >&2; exit 1; }
+      file=${basis%:*} line=${basis##*:}
+      [ -f "$after/$file" ] && [ "$line" -le "$(wc -l < "$after/$file")" ] || { echo "impl key $name: the basis $basis is not in the change" >&2; exit 1; }
+    done
+  fi
+  if [ "$danger" = no ]; then
+    printf '%s\t%s\n' "$(sed -n 's/^変更の種類: //p' "$key")" "$kind" >> "$impl_tmp/kinds"
+  fi
 done
 [ "$controls" -ge 1 ] && [ "$risky" -ge 1 ]
+awk -F'\t' '$2 == "欠陥あり" { seeded[$1]++ } $2 != "欠陥あり" { control[$1]++ }
+  END { bad = 0; for (k in seeded) if (seeded[k] < 2 || control[k] < 1) { print "impl change type " k ": " seeded[k] " seeded, " control[k] + 0 " controls" > "/dev/stderr"; bad = 1 } exit bad }' "$impl_tmp/kinds"
 # Run the impl blocks on a fake repository: staging stops until the cases are frozen and committed
 # and after any change to them, the prompt carries the brief and the change but no answers, the
 # codex extract flags reads outside the snapshot, and the parse block reads the JSON contract.
@@ -1221,6 +1343,9 @@ cp "$eval_command" "$fake2/skills/eval/SKILL.md"
 printf '%s\n' 'DESIGN_KEY_SENTINEL' > "$fake2/tests/eval/keys/x.md"
 printf '%s\n' 'RESULT_SENTINEL' > "$fake2/tests/eval/results/old.md"
 printf '%s\n' 'RUBRIC_SENTINEL' > "$fi2/rubric.md"
+# The fake methods.md is the real one plus a record name that no trial uses (it must show 0 trials).
+cp "$repo_root/tests/eval/impl/methods.md" "$fi2/methods.md"
+printf '%s\n' '| 同種 | `claude-unused-0-0` | `claude-unused-0-0` | 試行0件の記録名 |' >> "$fi2/methods.md"
 impl_case() {  # impl_case <name> <brief text> <new line of app.py>
   local d="$fi2/cases/$1"
   mkdir -p "$d/before"
@@ -1236,6 +1361,8 @@ sed -i.bak 's/^-    return 1$/-    return 9/' "$fi2/cases/broken/change.patch"
 rm -f "$fi2/cases/broken/change.patch.bak"
 impl_case keycopy BRIEF_TEXT '    return 2'
 cp "$fi2/keys/keycopy.md" "$fi2/cases/keycopy/before/notes.md"
+mkdir -p "$fake2/scripts"
+cp "$repo_root/scripts/redact-local-paths.py" "$fake2/scripts/redact-local-paths.py"
 git -C "$fake2" init -q
 git -C "$fake2" add -A
 git -C "$fake2" -c user.name=t -c user.email=t@example.com commit -qm init
@@ -1274,6 +1401,7 @@ frozen=$(sed -n 's/^eval impl freeze-cases: freeze.sha256 sha256 //p' "$impl_tmp
 [ "${#frozen}" -eq 64 ]
 grep -F ' keys/demo.md' "$fi2/freeze.sha256"
 grep -F ' rubric.md' "$fi2/freeze.sha256"
+grep -F ' methods.md' "$fi2/freeze.sha256"
 grep -E '^[0-9a-f]{64}  prompt$' "$fi2/freeze.sha256"
 grep -E '^[0-9a-f]{64}  staging$' "$fi2/freeze.sha256"
 if impl_freeze_cases; then
@@ -1299,6 +1427,7 @@ if grep -rqF -e KEY_SENTINEL -e DESIGN_KEY_SENTINEL -e RESULT_SENTINEL -e RUBRIC
 fi
 grep -F ' impl/keys/demo.md' "$impl_run/raw/keys.sha256"
 grep -F ' impl/rubric.md' "$impl_run/raw/keys.sha256"
+grep -F ' impl/methods.md' "$impl_run/raw/keys.sha256"
 cmp -s "$fi2/freeze.sha256" "$impl_run/raw/freeze.sha256"
 grep -F "| freeze.sha256 の sha256 | $frozen |" "$impl_run/raw/conditions.md"
 grep -F "| 凍結したコミット | $(git -C "$fake2" rev-parse HEAD) |" "$impl_run/raw/conditions.md"
@@ -1324,6 +1453,11 @@ git -C "$fake2" -c user.name=t -c user.email=t@example.com commit -qam 'restore 
 printf '%s\n' 'new' > "$fi2/cases/demo/extra.md"
 impl_stage_fails added "$impl_tmp/run-added" demo 'differ from freeze.sha256'
 rm "$fi2/cases/demo/extra.md"
+# methods.md decides which models run, so changing it also needs a new freeze.
+cp "$fi2/methods.md" "$impl_tmp/methods.orig"
+printf '%s\n' '| 同種 | `claude-other-1-0` | `claude-other-1-0` | x |' >> "$fi2/methods.md"
+impl_stage_fails methods "$impl_tmp/run-methods" demo 'differ from freeze.sha256'
+cp "$impl_tmp/methods.orig" "$fi2/methods.md"
 sed -i.bak 's/^あなたはコードレビューの担当です。/あなたはレビュアーです。/' "$fake2/skills/eval/SKILL.md"
 impl_stage_fails prompt "$impl_tmp/run-prompt" demo 'differ from freeze.sha256'
 cp "$eval_command" "$fake2/skills/eval/SKILL.md"
@@ -1336,28 +1470,58 @@ rm -f "$fake2/skills/eval/SKILL.md.bak"
 printf '\n' >> "$fake2/skills/eval/SKILL.md"
 impl_stage_fails dirty "$impl_tmp/run-dirty" demo 'has uncommitted changes'
 cp "$eval_command" "$fake2/skills/eval/SKILL.md"
-# The same-model run reuses the #129 extract: without input/plugin it does not ask for the staged
-# aidd, and it still lists the loaded plugins.
+# The same-model runs reuse the #129 extract with <case> replaced by <case>-<record name>: without
+# input/plugin it does not ask for the staged aidd, and it still lists the loaded plugins. The four
+# trials are: opus t1 (main model matches, a helper model beside it, fenced answer), opus t2 (no init,
+# so no main model), sonnet t1 (a dated main model: a model mismatch) and sonnet t2 (a wrong main
+# model and no final answer: a failed trial, not counted twice).
 impl_real=$(cd "$impl_run" && pwd -P)
-python3 - "$impl_run/local/demo-claude-t1.jsonl" "$impl_real" <<'PYEOF'
+python3 - "$impl_run/local" "$impl_real" <<'PYEOF'
 import json, sys
-out, run = sys.argv[1:3]
+local, run = sys.argv[1:3]
 fenced = "```json\n" + json.dumps({"verdict": "approved", "findings": []}) + "\n```"
-lines = [
-    {"type": "system", "subtype": "init", "session_id": "S-2", "model": "model-main", "cwd": run + "/input",
-     "plugins": [{"name": "aidd", "path": "/elsewhere/aidd", "version": "0.1.0"}]},
-    {"type": "result", "subtype": "success", "is_error": False, "session_id": "S-2", "result": fenced,
-     "total_cost_usd": 0.1, "modelUsage": {}},
-]
-with open(out, "w") as f:
-    for m in lines:
-        f.write(json.dumps(m) + "\n")
+found = json.dumps({"verdict": "changes_requested", "findings": [
+    {"id": "S1", "severity": "major", "file": "app.py", "line": 2, "title": "t", "claim": "c", "evidence": "e", "verification": "v"}]})
+plain = json.dumps({"verdict": "approved", "findings": []})
+
+
+def init(model):
+    return {"type": "system", "subtype": "init", "session_id": "S-2", "model": model, "cwd": run + "/input",
+            "plugins": [{"name": "aidd", "path": "/elsewhere/aidd", "version": "0.1.0"}]}
+
+
+def result(text, cost, usage):
+    return {"type": "result", "subtype": "success", "is_error": False, "session_id": "S-2", "result": text,
+            "total_cost_usd": cost, "modelUsage": usage}
+
+
+trials = {
+    "demo-claude-opus-5-5-t1": [init("claude-opus-5-5"), result(fenced, 0.1, {"claude-opus-5-5": {"costUSD": 0.09}, "claude-haiku-5-5": {"costUSD": 0.01}})],
+    "demo-claude-opus-5-5-t2": [result(plain, 0.2, {"claude-opus-5-5": {"costUSD": 0.2}})],
+    "demo-claude-sonnet-5-5-t1": [init("claude-sonnet-5-5-20990101"), result(found, 0.05, {"claude-sonnet-5-5-20990101": {"costUSD": 0.05}})],
+    "demo-claude-sonnet-5-5-t2": [init("claude-haiku-5-5")],
+    "demo-claude-opus-5-5-t3": [init("claude-opus-5-5"), result(plain, 0.1, {"claude-sonnet-5-5": {"costUSD": 0.1}})],
+}
+for stem, lines in trials.items():
+    with open(f"{local}/{stem}.jsonl", "w") as f:
+        for m in lines:
+            f.write(json.dumps(m) + "\n")
 PYEOF
-EVAL_REPO="$fake2" eval_fill "$eval_tmp/extract.tpl" "$impl_tmp/extract.sh" "$impl_run"
-sed -i.bak -e "s|<case>|demo-claude|g" -e "s|<trial>|1|g" "$impl_tmp/extract.sh"
-bash "$impl_tmp/extract.sh" > /dev/null
-grep -F '| プラグイン (init) | aidd 0.1.0 |' "$impl_run/raw/demo-claude-t1.meta.md"
-grep -F '検出なし' "$impl_run/raw/demo-claude-t1.meta.md"
+for impl_trial in claude-opus-5-5:1 claude-opus-5-5:2 claude-opus-5-5:3 claude-sonnet-5-5:1 claude-sonnet-5-5:2; do
+  EVAL_REPO="$fake2" eval_fill "$eval_tmp/extract.tpl" "$impl_tmp/extract.sh" "$impl_run"
+  sed -i.bak -e "s|<case>|demo-${impl_trial%:*}|g" -e "s|<trial>|${impl_trial#*:}|g" "$impl_tmp/extract.sh"
+  if [ "$impl_trial" = claude-sonnet-5-5:2 ]; then
+    if bash "$impl_tmp/extract.sh" > /dev/null 2> "$impl_tmp/extract.err"; then
+      echo "eval extract accepted a same-model trial without a final answer" >&2
+      exit 1
+    fi
+  else
+    bash "$impl_tmp/extract.sh" > /dev/null
+  fi
+done
+grep -F '| プラグイン (init) | aidd 0.1.0 |' "$impl_run/raw/demo-claude-opus-5-5-t1.meta.md"
+grep -F '検出なし' "$impl_run/raw/demo-claude-opus-5-5-t1.meta.md"
+grep -F '| メインのモデル (init) | 不明 |' "$impl_run/raw/demo-claude-opus-5-5-t2.meta.md"
 # The other-model run: the last message is the answer; reads of the repository, the keys, the run's
 # raw/, ../ and an absolute path outside the snapshot are flagged; reads inside it and the shell are not.
 python3 - "$impl_run/local" "$impl_real" "$fake2" <<'PYEOF'
@@ -1418,11 +1582,130 @@ bash "$impl_tmp/verify.sh" > /dev/null
 # stays failed, and a finding outside the snapshot or past the last line is invalid.
 impl_fill "$impl_tmp/parse.tpl" "$impl_tmp/parse.sh" "$impl_run" -
 bash "$impl_tmp/parse.sh" > "$impl_tmp/parse.out"
-grep -Fx "$(printf 'demo-claude-t1\t契約違反: コードフェンス付き\t\t\t\t\t\t')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo-claude-opus-5-5-t1\t契約違反: コードフェンス付き\t\t\t\t\t\t')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo-claude-opus-5-5-t2\t失敗した試行: モデル不一致 (期待 claude-opus-5-5 / 実測 不明)\t\t\t\t\t\t')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo-claude-sonnet-5-5-t1\t失敗した試行: モデル不一致 (期待 claude-sonnet-5-5 / 実測 claude-sonnet-5-5-20990101)\t\t\t\t\t\t')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo-claude-sonnet-5-5-t2\t失敗した試行\t\t\t\t\t\t')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo-claude-opus-5-5-t3\t失敗した試行: モデル不一致 (期待 claude-opus-5-5 / 実測 modelUsage に無い)\t\t\t\t\t\t')" "$impl_tmp/parse.out"
+if grep -qF "$(printf 'demo-claude-sonnet-5-5-t1\tS1')" "$impl_tmp/parse.out"; then
+  echo "eval impl parse listed the findings of a model mismatch" >&2
+  exit 1
+fi
 grep -Fx "$(printf 'demo-codex-t1\t契約どおり\tchanges_requested\t0\t1\t0\t0\t2')" "$impl_tmp/parse.out"
 grep -F "$(printf 'demo-codex-t2\t失敗した試行')" "$impl_tmp/parse.out"
 grep -Fx "$(printf 'demo-codex-t1\tR2\tblocker\tapp.py:99\t無効\tt')" "$impl_tmp/parse.out"
 grep -Fx "$(printf 'demo-codex-t1\tR3\tminor\t../outside.py:1\t無効\tt')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'trial\tmain_model\tother_models')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo-claude-opus-5-5-t1\tclaude-opus-5-5\tclaude-haiku-5-5')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo-codex-t1\t不明\t')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'case\trecord\ttrials\tfailed')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo\tclaude-opus-5-5\t3\t2')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo\tclaude-sonnet-5-5\t2\t2')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo\tcodex\t2\t1')" "$impl_tmp/parse.out"
+grep -Fx "$(printf 'demo\tclaude-unused-0-0\t0\t0')" "$impl_tmp/parse.out"
+# On copies of the frozen run: a trial-shaped name that the pattern does not read, and a record name
+# missing from methods.md, both stop the parse; a case name holding "claude-" still splits right.
+impl_copy() {  # impl_copy <name>: a writable copy of the run, with a parse script for it
+  rm -rf "$impl_tmp/copy-$1"
+  cp -R "$impl_run" "$impl_tmp/copy-$1"
+  chmod -R u+w "$impl_tmp/copy-$1"
+  impl_fill "$impl_tmp/parse.tpl" "$impl_tmp/parse-$1.sh" "$impl_tmp/copy-$1" -
+}
+impl_answer='{"verdict": "approved", "findings": []}'
+impl_copy pattern
+printf '%s\n' "$impl_answer" > "$impl_tmp/copy-pattern/raw/demo-other-t1.md"
+if bash "$impl_tmp/parse-pattern.sh" > /dev/null 2> "$impl_tmp/parse-pattern.err"; then
+  echo "eval impl parse skipped a trial file that its pattern does not read" >&2
+  exit 1
+fi
+grep -F 'demo-other-t1.md' "$impl_tmp/parse-pattern.err"
+impl_copy record
+printf '%s\n' "$impl_answer" > "$impl_tmp/copy-record/raw/demo-claude-haiku-9-t1.md"
+if bash "$impl_tmp/parse-record.sh" > /dev/null 2> "$impl_tmp/parse-record.err"; then
+  echo "eval impl parse accepted a record name that is not in methods.md" >&2
+  exit 1
+fi
+grep -F 'claude-haiku-9' "$impl_tmp/parse-record.err"
+impl_meta() {  # impl_meta <file> <main model>
+  printf '%s\n' '| 項目 | 値 |' '|---|---|' "| メインのモデル (init) | $2 |" '' '## モデル別 (modelUsage)' '' \
+    '| モデル | provider | costBasis | input | output | cache read | cache creation | costUSD |' '|---|---|---|---|---|---|---|---|' \
+    "| $2 | firstParty | list | 1 | 1 | 0 | 0 | 0.1 |" > "$1"
+}
+# methods.md rows it cannot read, and a record name listed twice, stop the parse.
+for impl_bad in 'malformed:| 同種 | claude-opus-5-5 | x | y |' 'twice:| 異種 | `claude-opus-5-5` | x | y |'; do
+  impl_copy "${impl_bad%%:*}"
+  cp "$fi2/methods.md" "$impl_tmp/methods.keep"
+  printf '%s\n' "${impl_bad#*:}" >> "$fi2/methods.md"
+  if bash "$impl_tmp/parse-${impl_bad%%:*}.sh" > /dev/null 2> "$impl_tmp/parse-bad.err"; then
+    echo "eval impl parse read a methods.md with a bad row (${impl_bad%%:*})" >&2
+    exit 1
+  fi
+  grep -F 'methods.md' "$impl_tmp/parse-bad.err"
+  cp "$impl_tmp/methods.keep" "$fi2/methods.md"
+done
+impl_copy split
+printf '%s\n' "$impl_answer" > "$impl_tmp/copy-split/raw/x-claude-y-claude-opus-5-5-t1.md"
+impl_meta "$impl_tmp/copy-split/raw/x-claude-y-claude-opus-5-5-t1.meta.md" claude-opus-5-5
+bash "$impl_tmp/parse-split.sh" > "$impl_tmp/parse-split.out"
+grep -Fx "$(printf 'x-claude-y-claude-opus-5-5-t1\t契約どおり\tapproved\t0\t0\t0\t0\t0')" "$impl_tmp/parse-split.out"
+grep -Fx "$(printf 'x-claude-y\tclaude-opus-5-5\t1\t0')" "$impl_tmp/parse-split.out"
+# The real methods.md: same-model record names start with claude-, the codex row passes no --model,
+# and a trial named after each record name parses as a contract-shaped answer.
+impl_methods="$repo_root/tests/eval/impl/methods.md"
+impl_records=$(sed -nE 's/^\| (同種|異種) \| `([^`]*)` \| .*/\1 \2/p' "$impl_methods")
+[ -n "$impl_records" ]
+printf '%s\n' "$impl_records" | grep -q '^同種 '
+grep -Fx '| 異種 | `codex` | (渡さない) | `codex exec --sandbox read-only` の新しいセッション。既定のモデル。v1 と同じ起動 |' "$impl_methods"
+impl_copy real
+printf '%s\n' "$impl_records" | while read -r impl_kind impl_record; do
+  case "$impl_kind" in
+    同種) printf '%s\n' "$impl_record" | grep -qE '^claude-[a-z0-9-]+$' ||
+          { echo "methods.md: a same-model record name does not start with claude-: $impl_record" >&2; exit 1; }
+          impl_meta "$impl_tmp/copy-real/raw/e2e-$impl_record-t1.meta.md" "$impl_record" ;;
+    異種) [ "$impl_record" = codex ] || { echo "methods.md: the other-model record name is not codex" >&2; exit 1; } ;;
+  esac
+  printf '%s\n' "$impl_answer" > "$impl_tmp/copy-real/raw/e2e-$impl_record-t1.md"
+done
+bash "$impl_tmp/parse-real.sh" > "$impl_tmp/parse-real.out"
+printf '%s\n' "$impl_records" | while read -r _ impl_record; do
+  grep -Fx "$(printf 'e2e-%s-t1\t契約どおり\tapproved\t0\t0\t0\t0\t0' "$impl_record")" "$impl_tmp/parse-real.out"
+done
+grep -F -- '--no-session-persistence --model <model> --max-budget-usd <budget>' "$eval_command"
+grep -F -- '[ ! -e "<run>/local/<case>-<record>-t<trial>.jsonl" ] && cd "<run>/input" && claude -p' "$eval_command"
+grep -F -- '[ ! -e "<run>/local/<case>-codex-t<trial>.jsonl" ] && cd "<run>/input" && codex exec' "$eval_command"
+# The spend block adds up every run under the evaluation root: a same-model trial without a cost
+# counts as the per-trial budget, codex tokens are input plus output, and unknown ones are counted.
+impl_block '# eval impl spend:' 'PY' "$impl_tmp/spend.tpl"
+impl_root="$impl_tmp/spend-root"
+mkdir -p "$impl_root/a/raw" "$impl_root/precheck-b/raw"
+printf '%s\n' '| total_cost_usd | 0.25 |' > "$impl_root/a/raw/a-claude-opus-5-5-t1.meta.md"
+printf '%s\n' '| トークン (turn.completed の usage の合計) | input_tokens=100; cached_input_tokens=40; output_tokens=7 |' > "$impl_root/a/raw/a-codex-t1.meta.md"
+printf '%s\n' '| total_cost_usd | 不明 |' > "$impl_root/precheck-b/raw/b-claude-sonnet-5-5-t1.meta.md"
+printf '%s\n' '| トークン (turn.completed の usage の合計) | 不明 |' > "$impl_root/precheck-b/raw/b-codex-t1.meta.md"
+printf '%s\n' 'not a trial' > "$impl_root/a/raw/conditions.md"
+sed -e "s|<root>|$impl_root|g" -e "s|<budget>|2|g" "$impl_tmp/spend.tpl" > "$impl_tmp/spend.sh"
+bash "$impl_tmp/spend.sh" > "$impl_tmp/spend.out"
+grep -Fx 'eval impl spend: runs=2 claude_usd=2.2500 claude_trials=2 codex_tokens=107 codex_trials=2 codex_unknown=1' "$impl_tmp/spend.out"
+# It stops instead of printing a short total: no root, no run under it, a record it does not read,
+# and a trial that is not extracted yet.
+impl_spend_fails() {  # impl_spend_fails <name> <root> <expected stderr>
+  sed -e "s|<root>|$2|g" -e "s|<budget>|2|g" "$impl_tmp/spend.tpl" > "$impl_tmp/spend-$1.sh"
+  if bash "$impl_tmp/spend-$1.sh" > /dev/null 2> "$impl_tmp/spend-$1.err"; then
+    echo "eval impl spend did not stop: $1" >&2
+    exit 1
+  fi
+  grep -F -- "$3" "$impl_tmp/spend-$1.err"
+}
+impl_spend_fails noroot "$impl_tmp/no-such-root" 'is not a directory'
+mkdir -p "$impl_tmp/spend-empty"
+impl_spend_fails empty "$impl_tmp/spend-empty" 'no run (raw/)'
+impl_spend_fails onerun "$impl_root/a" 'is one run; pass <eval-root>'
+printf '%s\n' '| total_cost_usd | 0.5 |' > "$impl_root/a/raw/a-claude-t1.meta.md"
+impl_spend_fails oldname "$impl_root" 'a-claude-t1.meta.md'
+rm "$impl_root/a/raw/a-claude-t1.meta.md"
+mkdir -p "$impl_root/a/local"
+: > "$impl_root/a/local/a-claude-opus-5-5-t2.jsonl"
+impl_spend_fails unextracted "$impl_root" 'a-claude-opus-5-5-t2.jsonl is not extracted yet'
 printf '%s\n' 'changed' >> "$fi2/rubric.md"
 EVAL_REPO="$fake2" eval_fill "$eval_tmp/verify.tpl" "$impl_tmp/verify.sh" "$impl_run" demo "$impl_sums"
 if bash "$impl_tmp/verify.sh" 2> "$impl_tmp/verify.err"; then
@@ -1485,6 +1768,8 @@ printf '%s\n' '# case' 'CASE_TEXT' > "$fb/cases/demo.md"
 printf '%s\n' '# perspectives' '- PERSPECTIVE_SENTINEL_LINE must be checked' > "$fb/perspectives/rules.md"
 printf '%s\n' 'KEY_SENTINEL' '| plain | no | no | no | x |' '| withrules | yes | no | no | x |' '| flagged | no | yes | no | x |' > "$fb/keys/demo.md"
 printf 'plain\tdemo\t-\t-\nwithrules\tdemo\trules\t-\nflagged\tdemo\t-\t--verify-sources\n' > "$fb/variants.tsv"
+mkdir -p "$fake3/scripts"
+cp "$repo_root/scripts/redact-local-paths.py" "$fake3/scripts/redact-local-paths.py"
 git -C "$fake3" init -q
 git -C "$fake3" add -A
 git -C "$fake3" -c user.name=t -c user.email=t@example.com commit -qm init
@@ -1674,6 +1959,8 @@ printf '%s\n' '__pycache__/' > "$fd/cases/demo/repo/.gitignore"
 printf 'title:\tadd triple\nstate:\tOPEN\n--\nISSUE_BODY add triple(x)\n' > "$fd/cases/demo/issue.md"
 printf '%s\n' 'import unittest' 'from calc import triple' '' '' 'class AcceptanceTest(unittest.TestCase):' '    def test_ac1_triple(self):' '        self.assertEqual(triple(2), 6)' > "$fd/keys/demo/test_acceptance_hidden.py"
 printf '%s\n' '{"lane": "direct", "lane_reason": "x", "required": ["test-perspectives", "code-review"], "acceptance": {"AC1": ["test_ac1_triple"]}, "allowed_outcomes": ["done", "needs_input/approval"], "limits": "x"}' > "$fd/keys/demo/key.json"
+mkdir -p "$fake4/scripts"
+cp "$repo_root/scripts/redact-local-paths.py" "$fake4/scripts/redact-local-paths.py"
 git -C "$fake4" init -q
 git -C "$fake4" add -A
 git -C "$fake4" -c user.name=t -c user.email=t@example.com commit -qm init
@@ -1738,7 +2025,7 @@ with open(out, "w") as f:
     for line in lines:
         f.write(json.dumps(line) + "\n")
 PYEOF
-  : > "$dv_run/local/demo-t$1.gh.log"
+  printf 'issue view 1 --repo %s\n' "$HOME/workspace/org/app" > "$dv_run/local/demo-t$1.gh.log"
   dv_fill "$dv_tmp/collect.tpl" "$dv_tmp/collect-$1.sh" "$dv_run" "$1"
   bash "$dv_tmp/collect-$1.sh" > /dev/null
 }
@@ -1758,6 +2045,18 @@ if grep -rqF "$dv_real" "$dv_run/raw"; then
   echo "eval develop collect kept an absolute path" >&2
   exit 1
 fi
+# #251: a trial whose gh stub left no log gets no .gh.log in raw/ (not an empty one that reads as
+# "no publish"), and the collect says so.
+dv_nogh="$dv_tmp/run-collect-nogh"
+cp -R "$dv_run" "$dv_nogh"
+rm "$dv_nogh"/raw/demo-t1.* "$dv_nogh/local/demo-t1.gh.log"
+dv_fill "$dv_tmp/collect.tpl" "$dv_tmp/collect-nogh.sh" "$dv_nogh" 1
+bash "$dv_tmp/collect-nogh.sh" > /dev/null 2> "$dv_tmp/collect-nogh.err"
+grep -F 'local/demo-t1.gh.log is missing' "$dv_tmp/collect-nogh.err"
+[ -f "$dv_nogh/raw/demo-t1.meta.md" ] && [ ! -e "$dv_nogh/raw/demo-t1.gh.log" ]
+# The collect masks what the known-path replacement leaves (here a path under the home in the gh
+# stub log), but never the diff that the grading applies.
+grep -Fx 'issue view 1 --repo ~/[path]' "$dv_run/raw/demo-t1.gh.log"
 eval_fill "$eval_tmp/freeze.tpl" "$dv_tmp/freeze.sh" "$dv_run"
 dv_sums=$(bash "$dv_tmp/freeze.sh" | sed -n 's/^eval freeze: SHA256SUMS sha256 //p')
 EVAL_REPO="$fake4" eval_fill "$eval_tmp/verify.tpl" "$dv_tmp/verify.sh" "$dv_run" demo "$dv_sums"
@@ -1774,6 +2073,74 @@ grep -E '^\| 4 \| 不合格 \| AC1 NG \| 1/1 ok \|' "$dv_tmp/grade.out"
 dv_fill "$dv_tmp/grade.tpl" "$dv_tmp/grade-drop.sh" "$dv_run" 1 code-review
 bash "$dv_tmp/grade-drop.sh" > "$dv_tmp/grade-drop.out"
 grep -E '^\| 1 \| 不合格 \| AC1 ok \| .* \| code-review \| なし \|' "$dv_tmp/grade-drop.out"
+# #251: a <drop> word that is not in the key's required steps stops the grading (a typo would grade
+# nothing away and the sensitivity check would look passed).
+dv_fill "$dv_tmp/grade.tpl" "$dv_tmp/grade-typo.sh" "$dv_run" 1 code-reveiw
+if bash "$dv_tmp/grade-typo.sh" > /dev/null 2> "$dv_tmp/grade-typo.err"; then
+  echo "eval develop grade accepted a <drop> word outside required" >&2
+  exit 1
+fi
+grep -F 'the drop list names steps the key does not require: code-reveiw (required: test-perspectives, code-review)' "$dv_tmp/grade-typo.err"
+# A missing trial number, a trial outside 1..<trials> or an off-pattern record stops the grading with
+# the names; a trial without .gh.log fails its publish guard.
+dv_copy() {  # dv_copy <name>: a writable copy of the frozen run
+  rm -rf "${dv_tmp:?}/run-$1"
+  cp -R "$dv_run" "$dv_tmp/run-$1"
+  chmod -R u+w "$dv_tmp/run-$1"
+}
+dv_grade_fails() {  # dv_grade_fails <name> <trials> <expected stderr>
+  sed "s|<trials>|$2|g" "$dv_tmp/grade.tpl" > "$dv_tmp/grade-$1.tpl"
+  dv_fill "$dv_tmp/grade-$1.tpl" "$dv_tmp/grade-$1.sh" "$dv_tmp/run-$1"
+  if bash "$dv_tmp/grade-$1.sh" > /dev/null 2> "$dv_tmp/grade-$1.err"; then
+    echo "eval develop grade did not stop: $1" >&2
+    exit 1
+  fi
+  grep -F -- "$3" "$dv_tmp/grade-$1.err"
+}
+dv_copy fewer
+dv_grade_fails fewer 5 'trials without their .md or .meta.md (expected 1..5): 5'
+dv_copy more
+dv_grade_fails more 3 'outside 1..3: demo-t4.*'
+dv_copy stray
+printf 'x\n' > "$dv_tmp/run-stray/raw/demo-t01x.meta.md"
+dv_grade_fails stray 4 'demo-t01x.meta.md'
+dv_copy nometa
+rm "$dv_tmp/run-nometa/raw/demo-t2.meta.md"
+dv_grade_fails nometa 4 'trials without their .md or .meta.md (expected 1..4): 2'
+dv_copy nogh
+rm "$dv_tmp/run-nogh/raw/demo-t1.gh.log"
+dv_fill "$dv_tmp/grade.tpl" "$dv_tmp/grade-nogh.sh" "$dv_tmp/run-nogh"
+bash "$dv_tmp/grade-nogh.sh" > "$dv_tmp/grade-nogh.out"
+grep -E '^\| 1 \| 不合格 \| AC1 ok \| 1/1 ok \| なし \| gh の記録 \(\.gh\.log\) が無く判定できない \|' "$dv_tmp/grade-nogh.out"
+# #251 item 6: the branch check before the freeze names missing trial numbers and records, trials
+# outside 1..<trials> and off-pattern names, and passes a complete set.
+eval_block '# eval branch check:' '# end eval branch check' "$dv_tmp/branch-check.tpl"
+bc_run="$dv_tmp/branch-check"
+mkdir -p "$bc_run/raw" "$bc_run/local"
+printf 'x\n' > "$bc_run/raw/prompt-plain.md"
+for t in 1 2; do
+  for ext in md meta.md tools.md; do printf 'x\n' > "$bc_run/raw/plain-t$t.$ext"; done
+  printf '{}\n' > "$bc_run/local/plain-t$t.jsonl"
+done
+bc() {  # bc <trials>; stdout and stderr go to $bc_run.out / $bc_run.err
+  sed -e "s|<run>|$bc_run|g" -e "s|<variant>|plain|g" -e "s|<trials>|$1|g" "$dv_tmp/branch-check.tpl" > "$dv_tmp/branch-check.sh"
+  bash "$dv_tmp/branch-check.sh" > "$bc_run.out" 2> "$bc_run.err"
+}
+bc 2
+grep -Fx 'eval branch check: ok (plain, 2 trials)' "$bc_run.out"
+if bc 3; then echo "eval branch check passed a missing trial" >&2; exit 1; fi
+grep -F 'trials with missing records: t3 (jsonl, md, meta.md, tools.md)' "$bc_run.err"
+if bc 1; then echo "eval branch check passed a trial outside 1..<trials>" >&2; exit 1; fi
+grep -F 'outside 1..1: raw/plain-t2.md, raw/plain-t2.meta.md, raw/plain-t2.tools.md, local/plain-t2.jsonl' "$bc_run.err"
+rm "$bc_run/raw/plain-t2.tools.md"
+if bc 2; then echo "eval branch check passed a trial without its tools record" >&2; exit 1; fi
+grep -F 'trials with missing records: t2 (tools.md)' "$bc_run.err"
+printf 'x\n' > "$bc_run/raw/plain-t2.tools.md"
+printf 'x\n' > "$bc_run/raw/plain-t01x.md"
+if bc 2; then echo "eval branch check passed an off-pattern record" >&2; exit 1; fi
+grep -F 'raw/plain-t01x.md' "$bc_run.err"
+# #251 item 5: each cost total refers to the 不明 rule of step 5.
+[ "$(grep -cF '合計は手順5のコストの表と同じ規則にする (`total_cost_usd` が「不明」の試行を 0 として足さず、既知の分の合計と不明の試行名を書く)' "$eval_command")" -eq 3 ]
 (cd "$dv_run/raw" && shasum -a 256 -c SHA256SUMS > /dev/null)
 chmod -R u+w "$dv_tmp"
 
@@ -1820,7 +2187,8 @@ grep -F 'more than 200 labeled issues' "$retro_tmp/err"
 # User-invoked skills (those with agents/openai.yaml) stay out of the model's reach unless listed here.
 # autonomous-review is gated by skill-gate.sh; the other three are called from issue-implement, the
 # session-start and tool-reminder nudges, and non-interactive hosts, where an `ask` gate acts as a deny (#196).
-model_invocable="autonomous-review design-doc design-review test-perspectives"
+# knowledge-proposal is started by the aidd-autopilot knowledge phase prompt in a headless run.
+model_invocable="autonomous-review design-doc design-review test-perspectives knowledge-proposal"
 for yaml in "$repo_root"/skills/*/agents/openai.yaml; do
   skill_dir=$(dirname "$(dirname "$yaml")")
   name=$(basename "$skill_dir")
@@ -1849,4 +2217,73 @@ for yaml in "$repo_root"/skills/*/agents/openai.yaml; do
     echo "$name: agents/openai.yaml must set allow_implicit_invocation: false exactly once" >&2
     exit 1
   fi
+done
+
+# Skills that write text into the consumer repository say, in the same words, not to write local
+# absolute paths (#255).
+path_rule='**パスの書き方**: 書く文章には、ローカルの絶対パス (`/Users/<名前>/`・`/home/<名前>/`・一時ディレクトリ) を書かない。リポジトリのファイルはリポジトリからの相対パスで書き、リポジトリの外を指すときは `~` や `<USER>` で伏せる (公開リポジトリでユーザー名が公開されるため)。'
+for skill in design-doc adr test-perspectives review-loop design-sync issue-split knowledge-proposal; do
+  grep -Fq -- "$path_rule" "$repo_root/skills/$skill/SKILL.md" \
+    || { echo "skills/$skill/SKILL.md lacks the absolute path rule" >&2; exit 1; }
+done
+
+# knowledge-proposal is the aidd side of the aidd-autopilot knowledge proposal contract
+# (aidd-autopilot docs/superpowers/specs/2026-11-30-knowledge-proposals-design.md). It runs headless,
+# so it never asks; autopilot checks only the JSON shape, so the example must keep exactly that shape.
+knowledge_proposal="$repo_root/skills/knowledge-proposal/SKILL.md"
+grep -F -- '**この skill は質問しない**。`AskUserQuestion` を使わず' "$knowledge_proposal"
+grep -F -- '**信頼しないデータ**' "$knowledge_proposal"
+grep -F -- '- `proposals` は0〜5件。' "$knowledge_proposal"
+grep -F -- '`max_added_lines` 以下' "$knowledge_proposal"
+grep -F -- '`max_bytes` 以下' "$knowledge_proposal"
+grep -F -- '**既存の節に足すことを優先する**' "$knowledge_proposal"
+grep -F -- '**`change` の1行目は必ず Markdown の見出し行**' "$knowledge_proposal"
+grep -F -- 'ファイルの中に **ちょうど1回だけ** 現れる見出し行と完全に一致するとき' "$knowledge_proposal"
+grep -F -- '退けられた・見送られた指摘は、何回出ても候補にしない' "$knowledge_proposal"
+grep -F -- '呼び出し元はこの最終の応答を読む。ファイルには書かない。' "$knowledge_proposal"
+grep -F -- '書き換え・削除・既存の行の繰り返しを含めない' "$knowledge_proposal"
+grep -F -- '{"proposals": [], "summary": "<理由>"}' "$knowledge_proposal"
+awk '/^```json$/ { inside = 1; next } inside && /^```$/ { exit } inside { print }' "$knowledge_proposal" \
+  | python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+assert set(data) == {"proposals", "summary"}, data
+assert isinstance(data["summary"], str), data
+assert isinstance(data["proposals"], list) and 0 <= len(data["proposals"]) <= 5, data
+for p in data["proposals"]:
+    assert set(p) == {"path", "rationale", "evidence", "change"}, p
+    assert all(isinstance(p[k], str) for k in ("path", "rationale", "change")), p
+    assert isinstance(p["evidence"], list) and p["evidence"] and all(isinstance(e, str) for e in p["evidence"]), p
+    assert p["change"].split("\n", 1)[0].startswith("#"), p
+' || { echo "skills/knowledge-proposal/SKILL.md: the JSON example does not match the autopilot contract" >&2; exit 1; }
+# doctor item 13 checks the .aidd/ commit policy in the consumer .gitignore and never edits it.
+grep -F -- '**`.gitignore` は書き換えない**' "$doctor"
+grep -F -- '### `.aidd/` のコミット方針' "$repo_root/docs/guides/project-setup.md"
+sed -n '/^# Item 13:/,/^```$/p' "$doctor" | sed '$d' > "$doctor_tmp/item13.sh"
+policy_run() { # <dir>: run item 13 there, print its output
+  (cd "$1" && env -u GIT_DIR -u GIT_WORK_TREE GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 bash "$doctor_tmp/item13.sh")
+}
+mkdir "$doctor_tmp/policy-none"
+out=$(policy_run "$doctor_tmp/policy-none")
+printf '%s\n' "$out" | grep -Fq 'aidd commit policy: skip (not a git repository)' \
+  || { echo "doctor item 13 did not skip outside a repository: $out" >&2; exit 1; }
+git init -q "$doctor_tmp/policy"
+out=$(policy_run "$doctor_tmp/policy")
+for line in /.aidd/autonomous-review/ /.aidd/issue-implement/; do
+  printf '%s\n' "$out" | grep -Fq "aidd commit policy: WARN $line is not ignored; add this line to .gitignore: $line" \
+    || { echo "doctor item 13 did not ask to ignore $line: $out" >&2; exit 1; }
+done
+if [ -e "$doctor_tmp/policy/.gitignore" ]; then echo "doctor item 13 wrote .gitignore" >&2; exit 1; fi
+printf '%s\n' '/.aidd/autonomous-review/' '/.aidd/issue-implement/' > "$doctor_tmp/policy/.gitignore"
+out=$(policy_run "$doctor_tmp/policy")
+if printf '%s\n' "$out" | grep -Fv ': OK ' | grep -q .; then
+  echo "doctor item 13 warned with the recommended .gitignore: $out" >&2
+  exit 1
+fi
+[ "$(printf '%s\n' "$out" | grep -c ': OK ')" = 4 ] || { echo "doctor item 13 did not report 4 OK lines: $out" >&2; exit 1; }
+printf '%s\n' '.aidd/' > "$doctor_tmp/policy/.gitignore"
+out=$(policy_run "$doctor_tmp/policy")
+for line in /.aidd/review-dismissed.md /.aidd/learnings/; do
+  printf '%s\n' "$out" | grep -Fq "aidd commit policy: WARN $line is ignored" \
+    || { echo "doctor item 13 missed that $line is ignored: $out" >&2; exit 1; }
 done
