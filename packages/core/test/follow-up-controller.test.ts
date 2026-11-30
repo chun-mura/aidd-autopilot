@@ -13,6 +13,7 @@ import {
   Controller,
   defaultFollowUpPolicy,
   PullRequestHeadMovedError,
+  type FollowUpLedger,
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
@@ -117,6 +118,12 @@ function withReview(pullRequests: FakePullRequestSource): void {
 const dispatchAll = (controller: Controller, records: RunRecord[] = [], maxConcurrentRuns = 1) =>
   controller.dispatch({ records, owned: new Set(), maxConcurrentRuns });
 
+/** The ledger as if its pull request had never been polled, so the next dispatch polls it at once. */
+function withoutPoll(ledger: FollowUpLedger): FollowUpLedger {
+  const { last_polled_at: _polled, ...rest } = ledger;
+  return rest;
+}
+
 describe("follow-up ledger", () => {
   it("is created for the pull request an Issue run opened, before the Issue is marked done", async () => {
     const ledgers = new MemoryLedgerStore();
@@ -185,7 +192,7 @@ describe("follow-up dispatch", () => {
 
     await ledgers.save(autopilotLedger());
     const [runId] = await dispatchAll(controller);
-    await ledgers.save({ ...ledgers.get("owner/repo", 12)!, last_polled_at: undefined });
+    await ledgers.save(withoutPoll(ledgers.get("owner/repo", 12)!));
     pullRequests.reviews.set(12, [...pullRequests.reviews.get(12)!, { id: 102, author: "maintainer", body: "more", comments: [] }]);
     expect(await dispatchAll(controller, store.all())).toEqual([]);
     expect(runId).toBe("run-2");
@@ -250,7 +257,7 @@ describe("follow-up dispatch", () => {
     await ledgers.save(autopilotLedger());
 
     expect(await dispatchAll(controller)).toEqual([]);
-    await ledgers.save({ ...ledgers.get("owner/repo", 12)!, last_polled_at: undefined });
+    await ledgers.save(withoutPoll(ledgers.get("owner/repo", 12)!));
     expect(await dispatchAll(controller)).toEqual([]);
 
     expect(store.all()).toEqual([]);
@@ -338,7 +345,7 @@ describe("follow-up worker", () => {
     expect(f.runner.launches).toBe(0);
     expect(f.store.records.get(f.runId)).toMatchObject({ state: "blocked", follow_up: { superseded: true } });
     expect(f.pullRequests.comments).toEqual([]);
-    await f.ledgers.save({ ...f.ledgers.get("owner/repo", 12)!, last_polled_at: undefined });
+    await f.ledgers.save(withoutPoll(f.ledgers.get("owner/repo", 12)!));
     expect(await dispatchAll(f.controller, f.store.all())).toEqual(["run-3"]);
     expect(f.store.records.get("run-3")?.follow_up?.head_sha).toBe("e".repeat(40));
   });
@@ -378,7 +385,7 @@ describe("follow-up worker", () => {
       result: (runId) => ({ schema_version: 1, run_id: runId, status: "failed", finished_at: NOW.toISOString(), artifacts: { message: "x" } }),
     });
     await f.controller.advance(f.runId);
-    f.ledgers.ledgers.set("owner/repo#12", { ...f.ledgers.get("owner/repo", 12)!, last_polled_at: undefined, consecutive_failures: { run: 1 } });
+    f.ledgers.ledgers.set("owner/repo#12", { ...withoutPoll(f.ledgers.get("owner/repo", 12)!), consecutive_failures: { run: 1 } });
     f.pullRequests.reviews.set(12, [...f.pullRequests.reviews.get(12)!, { id: 102, author: "maintainer", body: "again", comments: [] }]);
 
     expect(await dispatchAll(f.controller, f.store.all())).toEqual([]);
@@ -395,7 +402,8 @@ describe("follow-up worker", () => {
     await f.controller.advance(f.runId);
     const waiting = f.store.records.get(f.runId)!;
     expect(waiting.state).toBe("retry_wait");
-    f.store.records.set(f.runId, { ...waiting, next_attempt_at: undefined });
+    const { next_attempt_at: _due, ...due } = waiting;
+    f.store.records.set(f.runId, due);
 
     await f.controller.advance(f.runId);
 
