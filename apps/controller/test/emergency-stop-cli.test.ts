@@ -197,21 +197,38 @@ describe("controller stop", () => {
   it("returns as soon as the worker that owned a run has finished it", async () => {
     const f = await fixture([{ run_id: "owned", state: "running", runner_cleanup_completed: false }]);
     const worker = await holdRunLock(f, "owned");
-    // The worker sees its containers removed, blocks its run, and exits.
-    setTimeout(() => {
-      void (async () => {
-        const path = join(f.stateDirectory, "owned.json");
-        const record = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
-        await writeFile(path, JSON.stringify({ ...record, state: "blocked", runner_cleanup_completed: true }));
-        await worker.release();
-      })();
-    }, 50);
+    // A held tick lock makes stop call onWaitIteration before each pass, so the worker finishes at a fixed point:
+    // after the first pass found the run owned, before the second. A timer cannot fix that point: under load it
+    // fired between a pass's scan and its run-lock attempt, and stop then finalized the run itself.
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    let locked: (() => void) | undefined;
+    const tickLocked = new Promise<void>((resolve) => { locked = resolve; });
+    const held = withTickLock(f.directory, async () => { locked?.(); await blocked; });
+    await tickLocked;
+    let iterations = 0;
+    const onWaitIteration = async () => {
+      iterations += 1;
+      if (iterations !== 2) return;
+      // The worker sees its containers removed, blocks its run, and exits.
+      const path = join(f.stateDirectory, "owned.json");
+      const record = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+      await writeFile(path, JSON.stringify({ ...record, state: "blocked", runner_cleanup_completed: true }));
+      await worker.release();
+    };
 
-    const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 5_000, lockPollMs: 10 });
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], f, { lockWaitMs: 5_000, lockPollMs: 10, stopHooks: { onWaitIteration } });
 
-    expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({ pending_runs: [], runs: [{ run_id: "owned", state: "blocked" }] });
-    expect(f.calls).toEqual([]);
+      expect(result.exitCode).toBe(0);
+      expect(iterations).toBe(2);
+      expect(JSON.parse(result.stdout)).toMatchObject({ pending_runs: [], runs: [{ run_id: "owned", state: "blocked" }] });
+      expect(f.calls).toEqual([]);
+    } finally {
+      await worker.release();
+      unblock?.();
+      await held;
+    }
   });
 
   it("a tick started after the stop marker dispatches nothing", async () => {
