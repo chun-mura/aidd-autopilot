@@ -210,4 +210,27 @@ describe.skipIf(!DOCKER_ENABLED)("ingest inside its own container (AC-PRIV-004)"
     });
     expectRejected(await ingest(produced), "auto-exec-path:.github/workflows/ci.yml");
   });
+
+  it("accepts a split proposal whose branch only adds the named design document", async () => {
+    const produced = await produceRun({
+      roots: ROOTS,
+      status: "split_proposed",
+      resultArtifacts: { doc_path: "docs/design/large.md" },
+      branchFiles: { "docs/design/large.md": "design\n" },
+    });
+    const run = await ingest(produced);
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.verdict).toBe("accept");
+  });
+
+  it("rejects a split proposal whose code commits a replacement ref disguises as the design document", async () => {
+    const produced = await produceRun({
+      roots: ROOTS,
+      status: "split_proposed",
+      resultArtifacts: { doc_path: "docs/design/large.md" },
+      branchFiles: { "src/feature.ts": "code\n", "docs/design/large.md": "design\n" },
+      replaceTipWithOnly: "docs/design/large.md",
+    });
+    expectRejected(await ingest(produced), "split-not-design-only");
+  });
 });

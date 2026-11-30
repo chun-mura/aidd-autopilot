@@ -24,6 +24,7 @@ const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
 const RUNNER_IMAGE = "aidd-autopilot-runner:latest";
 const PROXY_IMAGE = "aidd-autopilot-proxy:latest";
 const FAKE_IMAGE = "aidd-autopilot-runner:fake-claude-test";
+const SPLIT_IMAGE = "aidd-autopilot-runner:fake-claude-split-test";
 const MODEL_SECRET = `AIDD_FAKE_SECRET_${randomBytes(8).toString("hex")}`;
 const GITHUB_SECRET = `AIDD_FAKE_SECRET_${randomBytes(8).toString("hex")}`;
 const REPOSITORY = "owner/repo";
@@ -31,6 +32,7 @@ const RUNTIME = execFileSync("sh", ["-c", "command -v docker"], { encoding: "utf
 
 describe.skipIf(!enabled)("staged run on real Docker", () => {
   const runId = randomUUID();
+  const splitRunId = randomUUID();
   const scratch: string[] = [];
   let root = "";
   let remote = "";
@@ -47,6 +49,12 @@ describe.skipIf(!enabled)("staged run on real Docker", () => {
       join(repositoryRoot, "tests/docker/fixtures/fake-claude"),
     ]);
     expect(built.exitCode, built.stderr).toBe(0);
+    const splitBuilt = await runDocker({}, [
+      "build", "-q", "-t", SPLIT_IMAGE,
+      "--build-arg", `BASE_IMAGE=${RUNNER_IMAGE}`,
+      join(repositoryRoot, "tests/docker/fixtures/fake-claude-split"),
+    ]);
+    expect(splitBuilt.exitCode, splitBuilt.stderr).toBe(0);
 
     remote = join(root, "remote.git");
     source = join(root, "source");
@@ -61,6 +69,7 @@ describe.skipIf(!enabled)("staged run on real Docker", () => {
 
   afterAll(async () => {
     await teardownRun(resourceNameFor(runId), { runtime: RUNTIME }).catch(() => undefined);
+    await teardownRun(resourceNameFor(splitRunId), { runtime: RUNTIME }).catch(() => undefined);
     await Promise.all(scratch.splice(0).map((path) => rm(path, { recursive: true, force: true })));
   }, 300_000);
 
@@ -114,6 +123,36 @@ describe.skipIf(!enabled)("staged run on real Docker", () => {
       expect(await readFile(join(artifactDirectory, name), "utf8")).not.toContain(MODEL_SECRET);
       expect(await readFile(join(artifactDirectory, name), "utf8")).not.toContain(GITHUB_SECRET);
     }
+  }, 900_000);
+
+  it("publishes the design-only branch of a split proposal through ingest and the publish stage", async () => {
+    const branch = `aidd/owner-repo-2-${splitRunId}`;
+    const prepared = await prepareBaseBundle({ repositoryDirectory: source, remote, repository: REPOSITORY, target: join(root, "prepared", splitRunId) });
+    const artifactDirectory = join(artifactRoot, splitRunId);
+    await mkdir(artifactDirectory, { recursive: true });
+    const request: RunRequest = {
+      schema_version: 1,
+      run_id: splitRunId,
+      task: { provider: "github", repository: REPOSITORY, issue_number: 2 },
+      issue_context: { title: "Large", body: "Large change", comments: [] },
+      workflow: { id: "aidd", version: "1" },
+      limits: { max_usd: 5, max_wall_clock_seconds: 300, max_attempts: 1 },
+      workspace: { branch, artifact_dir: artifactDirectory, working_dir: prepared.directory },
+    };
+    const requestPath = join(artifactDirectory, "request.json");
+    await writeFile(requestPath, `${JSON.stringify(request)}\n`);
+    const launcher = new StagedDockerRunner(smokeOptions(SPLIT_IMAGE, artifactRoot, remote));
+
+    const launched = await launcher.launch(requestPath);
+    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
+    await launcher.cleanup(launched);
+
+    expect(collected, JSON.stringify(collected)).toMatchObject({
+      status: "split_proposed",
+      artifacts: { branch, doc_path: "docs/design/split.md", split_trigger: "review" },
+    });
+    const tip = git(remote, ["rev-parse", `refs/heads/${branch}`]);
+    expect(git(remote, ["diff", "--name-status", baseSha, tip])).toBe("A\tdocs/design/split.md");
   }, 900_000);
 });
 
