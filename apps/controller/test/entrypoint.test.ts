@@ -28,6 +28,24 @@ it("routes the production controller command to the built Node entrypoint", asyn
   expect(await readFile(log, "utf8")).toMatch(/apps\/controller\/dist\/main\.js tick/);
 });
 
+it.each([["init", "--force"], ["doctor", "--offline"]])("routes %s to the same built Node entrypoint", async (command, flag) => {
+  const directory = await mkdtemp(join(tmpdir(), "aidd-controller-bin-"));
+  temporaryDirectories.push(directory);
+  const log = join(directory, "node.log");
+  const node = join(directory, "node");
+  await writeFile(node, `#!/bin/sh\nprintf '%s\\n' "$*" > "$AIDD_NODE_LOG"\n`);
+  await chmod(node, 0o755);
+
+  const result = await execute(resolve("bin/aidd-autopilot"), [command!, flag!], {
+    ...process.env,
+    PATH: `${directory}:${process.env.PATH ?? ""}`,
+    AIDD_NODE_LOG: log,
+  });
+
+  expect(result.code).toBe(0);
+  expect(await readFile(log, "utf8")).toMatch(new RegExp(`apps/controller/dist/main\\.js ${command} ${flag}\n$`));
+});
+
 it("ships only the modular production execution path", async () => {
   const result = await execute(resolve("bin/aidd-autopilot"), ["legacy", "status"], process.env);
 

@@ -27,6 +27,8 @@ run record are in `docs/verification/2026-11-28-assurance-boundary-docker.md`.
 ## Common commands
 
 ```bash
+bin/aidd-autopilot init [flags]          # owner-only config skeleton; the model token is read from stdin, never an argument
+bin/aidd-autopilot doctor [--offline]    # every prerequisite and dispatch gate as OK / NG / SKIP / WARN with a fix; exit 1 on any NG
 npm test
 npm run typecheck
 npm run test:e2e
@@ -70,6 +72,12 @@ owner). Controller, runner, and model credentials must be separate. GitHub branc
 resolved base branch (from `.aidd/autopilot.json`, the default branch when the file is absent) and the
 pinned base branch of every `retry_wait` run (`main` for runs recorded before `base_branch` existed) must
 require a pull request. No configuration flag substitutes for checking the active GitHub rule.
+
+Every gate lives in `apps/controller/src/dispatch-gates.ts`. `tick` and `dry-run` call
+`assertDispatchGates` (stops at the first refusal); `doctor` calls `evaluateDispatchGates`, which walks the
+same list without stopping, and `status` runs the local part (`localDispatchGates`). Add or change a gate
+there, never in one caller, and keep `apps/controller/test/doctor.test.ts` (doctor OK if and only if tick
+dispatches, for the same inputs) passing.
 
 The migration-only dual-pipeline commands and rollback implementation have been removed. Do not
 reintroduce another production launcher. If an operational rollback is needed, revert the
@@ -153,7 +161,7 @@ Use distinct least-privilege credentials:
 
 - GitHub App: one App, whose private key file is owner-only (mode 0600 or 0400, owned by the
   controller user, not a symbolic link). Config load checks only the path; the key is read and
-  validated into a `KeyObject` by the `release_config` dispatch gate and on the first token mint, so a
+  validated into a `KeyObject` by the `github_app_key` dispatch gate and on the first token mint, so a
   bad key blocks dispatch while stop, status, resume, prune, reconciliation, and container cleanup keep
   working (cleanup that writes to GitHub fails until the key is fixed). The controller signs an RS256 JWT with it and mints installation access tokens itself
   (`packages/adapter-github/src/github-app.ts`). No PAT path exists;

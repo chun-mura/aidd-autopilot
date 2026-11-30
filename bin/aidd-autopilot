@@ -9,8 +9,11 @@ case "$command" in
   controller)
     exec node "$AP_ROOT/apps/controller/dist/main.js" "$@"
     ;;
+  init|doctor)
+    exec node "$AP_ROOT/apps/controller/dist/main.js" "$command" "$@"
+    ;;
   *)
-    echo "Usage: aidd-autopilot controller <command>" >&2
+    echo "Usage: aidd-autopilot init [options] | aidd-autopilot doctor [--offline] | aidd-autopilot controller <command>" >&2
     exit 2
     ;;
 esac
