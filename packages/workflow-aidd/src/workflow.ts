@@ -69,7 +69,9 @@ const splitDesignDocumentPattern = /^docs\/design\/[a-z0-9][a-z0-9._-]{0,99}\.md
 /** Wall-clock time kept back from harness commands so the workflow can still report before the runner kills it. */
 const resultMarginMs = 30_000;
 /** Below this much wall-clock time before the deadline the advisory risk phase is skipped and the PR is treated as high risk. */
-const riskMinimumRemainingMs = 15_000;
+const riskMinimumRemainingMs = 60_000;
+/** Kept back from the risk phase's own limit for the workspace check and the changed-path listing after it. */
+const riskAfterPhaseMarginMs = 15_000;
 /**
  * Below this much wall-clock time before the deadline the optional knowledge phase is skipped as time_insufficient.
  * The phase has up to 60 turns; overrunning the deadline would kill the agent stage and lose the work result.
@@ -153,7 +155,7 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     // the published commit must be the reviewed and verified one, so any change it makes blocks the run.
     const risk = deadline - now().getTime() < riskMinimumRemainingMs
       ? { ok: false as const, failure_code: "risk_skipped_time" }
-      : await assessRisk(execute, request, emitEvent, now);
+      : await assessRisk(request, emitEvent, now, deadline, artifacts, cost, budget);
     const afterRisk = await inspectLocalWorkspace(request);
     if (afterRisk.branch !== request.workspace.branch || !afterRisk.clean || afterRisk.head !== localWorkspace.head) {
       throw new WorkspaceError("risk_phase_modified_workspace");
@@ -223,15 +225,27 @@ type RiskOutcome = { ok: true; assessment: RiskAssessment } | { ok: false; failu
 
 /**
  * Runs the risk phase: the model applies aidd autonomous-review's high-risk areas to the branch. The
- * classification only routes human review, so a failure here (criteria, model, invalid artifact, budget) never
+ * classification only routes human review, so a failure here (criteria, model, invalid artifact, budget, time) never
  * blocks a run whose change passed. It is recorded as `review_risk_error`, and the controller treats it as high risk.
+ * The model is stopped riskAfterPhaseMarginMs before the deadline, so the phase cannot push the agent stage past its
+ * wall-clock limit.
  */
-async function assessRisk(execute: ExecutePhase, request: WorkflowRequest, emitEvent: EmitEvent, now: () => Date): Promise<RiskOutcome> {
+async function assessRisk(
+  request: WorkflowRequest,
+  emitEvent: EmitEvent,
+  now: () => Date,
+  deadline: number,
+  artifacts: Record<string, string>,
+  cost: { usd: number },
+  budget: { maxUsd: number },
+): Promise<RiskOutcome> {
+  const phaseDeadline = deadline - riskAfterPhaseMarginMs;
   try {
     const criteria = await loadRiskCriteria(RISK_CRITERIA_PATH);
+    const execute = phaseExecutor(request, emitEvent, now, artifacts, cost, budget, phaseDeadline - now().getTime());
     return { ok: true, assessment: await execute("risk", 40, isRiskAssessmentArtifact, diagnoseRiskArtifact, criteria) };
   } catch (error: unknown) {
-    const failureCode = failureCodeOf(error);
+    const failureCode = error instanceof ModelFailureError && now().getTime() >= phaseDeadline ? "risk_time_exhausted" : failureCodeOf(error);
     if (!(error instanceof BudgetExceededError)) {
       const diagnostics = error instanceof WorkflowArtifactError || error instanceof ModelFailureError ? error.diagnostics : undefined;
       await emitEvent(event(request.run_id, "external_failure", now, "risk", {

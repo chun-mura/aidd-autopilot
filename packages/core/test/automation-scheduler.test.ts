@@ -248,16 +248,25 @@ describe("AutomationScheduler.evaluate", () => {
       f.issues.pending = [{ issue_number: 7, automation_id: "nightly", fire_id: "fire-0" }];
       expect((await f.evaluate(5, false, capped())).decisions[0]!.outcome).toBe("budget_exhausted");
 
-      // With the Issue's run already recorded (and counted by the ledger from its RunRecord), the pending Issue reserves nothing more.
+      // With the Issue's unfinished run already recorded (and counted by the ledger from its RunRecord), the pending Issue reserves nothing more.
+      expect(await outcomeWithRecord("running")).toBe("fired");
+    });
+
+    it("reserves a pending automation Issue whose recorded runs are all finished, since its next run is not counted yet", async () => {
+      // A finished run charges only what it spent; an Issue labeled for another run will spend again.
+      expect(await outcomeWithRecord("succeeded")).toBe("budget_exhausted");
+    });
+
+    async function outcomeWithRecord(state: RunRecord["state"]): Promise<string> {
       const g = fixture({ automations: [{ ...weekly, limits: { ...weekly.limits, max_concurrent: 5 } }] });
       await due(g);
       g.issues.pending = [{ issue_number: 7, automation_id: "nightly", fire_id: "fire-0" }];
-      const run = { run_id: "r", state: "succeeded", state_changed_at: "2026-11-29T00:00:00Z", request: { task: { provider: "github", repository, issue_number: 7 } } } as unknown as RunRecord;
+      const run = { run_id: "r", state, state_changed_at: "2026-11-29T00:00:00Z", request: { task: { provider: "github", repository, issue_number: 7 } } } as unknown as RunRecord;
       const evaluation = await g.scheduler.evaluate({
         ledger: capped(), records: [run], slots: { free: 5, activeByRepository: new Map(), repositoryBound: () => Number.POSITIVE_INFINITY },
       });
-      expect(evaluation.decisions[0]!.outcome).toBe("fired");
-    });
+      return evaluation.decisions[0]!.outcome;
+    }
   });
 
   it("forgets the state of an automation that is no longer declared", async () => {
