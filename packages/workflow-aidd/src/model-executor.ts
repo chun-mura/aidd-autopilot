@@ -22,6 +22,11 @@ export interface ModelExecutionInput {
   readOnly?: boolean;
   /** The knowledge phase's read-only tool set: read tools and Skill (to run aidd:knowledge-proposal), no Bash. */
   knowledgeTools?: boolean;
+  /**
+   * Wall-clock limit for the phase in milliseconds. An executor that can stop the model does so when it passes
+   * and reports an execution failure. Only the optional knowledge phase sets it.
+   */
+  timeoutMs?: number;
 }
 
 export interface ModelExecutor {

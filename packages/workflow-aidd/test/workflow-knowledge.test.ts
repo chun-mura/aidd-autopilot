@@ -63,7 +63,8 @@ function request(executor: ModelExecutor, overrides: Partial<WorkflowRequest> = 
     task: { provider: "github", repository: "owner/repository", issue_number: 7 },
     issue_context: { title: "Task", body: "Body", comments: [] },
     workflow: { id: "aidd", version: "1" },
-    limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
+    // 600 s less the 30 s result margin leaves 570 s, above the knowledge phase's 180 s minimum.
+    limits: { max_usd: 10, max_wall_clock_seconds: 600, max_attempts: 1 },
     workspace: { branch: "aidd/issue-7", working_dir: "/work/repository" },
     executor,
     workspaceVerifier: new Workspace(),
@@ -143,6 +144,44 @@ describe("knowledge phase", () => {
       async () => undefined,
     );
     expect(failing).toMatchObject({ status: "succeeded", artifacts: { knowledge_skipped: "write_failed" } });
+  });
+
+  it("bounds the knowledge phase by the deadline less its margin, and only that phase", async () => {
+    const executor = new Executor(responses(json({ proposals: [], summary: "候補なし" })));
+    await aiddWorkflow(request(executor), async () => undefined);
+    // Fixed clock: deadline 570 s away, phase stopped 30 s before it.
+    expect(executor.inputs.at(-1)).toMatchObject({ phase: "knowledge", timeoutMs: 540_000 });
+    expect(executor.inputs.filter((input) => input.timeoutMs !== undefined)).toHaveLength(1);
+  });
+
+  it("skips without calling the model when less than 180 s is left before the deadline", async () => {
+    let clock = Date.parse("2026-08-01T00:00:00.000Z");
+    const inner = new Executor(responses(json({ proposals: [proposal], summary: "s" })));
+    const slowReview: ModelExecutor = {
+      async execute(input) {
+        if (input.phase === "review") clock += 391_000; // 570 s to the deadline, 179 s left after review
+        return inner.execute(input);
+      },
+    };
+    const writer = new Writer();
+    const result = await aiddWorkflow(request(slowReview, { knowledgeWriter: writer, now: () => new Date(clock) }), async () => undefined);
+    expect(result).toMatchObject({ status: "succeeded", artifacts: { knowledge_skipped: "time_insufficient", pr_body: "PR本文" } });
+    expect(inner.inputs.map((input) => input.phase)).not.toContain("knowledge");
+    expect(writer.written).toEqual([]);
+  });
+
+  it("records time_exhausted when the model is stopped at the phase limit", async () => {
+    let clock = Date.parse("2026-08-01T00:00:00.000Z");
+    const inner = new Executor(responses({ kind: "failure", failure: { kind: "execution", message: "stopped" } }));
+    const stoppedAtLimit: ModelExecutor = {
+      async execute(input) {
+        if (input.phase === "knowledge") clock += input.timeoutMs!;
+        return inner.execute(input);
+      },
+    };
+    const result = await aiddWorkflow(request(stoppedAtLimit, { now: () => new Date(clock) }), async () => undefined);
+    expect(result).toMatchObject({ status: "succeeded", artifacts: { knowledge_skipped: "time_exhausted" } });
+    expect(result.artifacts).not.toHaveProperty("knowledge_branch");
   });
 
   it("blocks the run when the work branch moved during the knowledge phase", async () => {

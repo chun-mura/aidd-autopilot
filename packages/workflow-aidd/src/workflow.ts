@@ -70,6 +70,13 @@ const splitDesignDocumentPattern = /^docs\/design\/[a-z0-9][a-z0-9._-]{0,99}\.md
 const resultMarginMs = 30_000;
 /** Below this much wall-clock time before the deadline the advisory risk phase is skipped and the PR is treated as high risk. */
 const riskMinimumRemainingMs = 15_000;
+/**
+ * Below this much wall-clock time before the deadline the optional knowledge phase is skipped as time_insufficient.
+ * The phase has up to 60 turns; overrunning the deadline would kill the agent stage and lose the work result.
+ */
+const knowledgeMinimumRemainingMs = 180_000;
+/** Kept back from the knowledge phase's own limit for writing the knowledge branch and the workspace check after it. */
+const knowledgeAfterPhaseMarginMs = 30_000;
 // Fixed path inside the runner image (image/Dockerfile copies image/vendor/ to /opt/aidd-autopilot/vendor/).
 // Not taken from the request: the request is spread into this process from stdin.
 const DESIGN_CRITERIA_PATH = "/opt/aidd-autopilot/vendor/aidd/skills/issue-implement/SKILL.md";
@@ -154,7 +161,7 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     // Last, so the optional knowledge phase never takes budget or time from the phases the run's result needs. A
     // follow-up run (returned above) pushes to an existing work branch and never proposes knowledge.
     if (request.knowledge?.enabled === true) {
-      Object.assign(artifacts, await proposeKnowledge(request, request.knowledge, emitEvent, now, artifacts, cost, budget));
+      Object.assign(artifacts, await proposeKnowledge(request, request.knowledge, emitEvent, now, deadline, artifacts, cost, budget));
       // The phase has read-only tools; this keeps the reviewed commit the one that is published even if that ever fails.
       const after = await inspectLocalWorkspace(request);
       if (after.branch !== request.workspace.branch || !after.clean || after.head !== localWorkspace.head) {
@@ -324,6 +331,7 @@ function phaseExecutor(
   artifacts: Record<string, string>,
   cost: { usd: number },
   budget: { maxUsd: number },
+  timeoutMs?: number,
 ): ExecutePhase {
   return async <T>(
     phase: string,
@@ -355,6 +363,7 @@ function phaseExecutor(
       // The knowledge phase only reads: the workflow code, not the model, writes the knowledge branch.
       ...(phase === KNOWLEDGE_PHASE ? { readOnly: true, knowledgeTools: true } : {}),
       ...(promptName(phase) === "risk" ? { readOnly: true } : {}),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
     });
     if (execution.kind === "failure") {
       if (execution.costUsd !== undefined) {
@@ -394,13 +403,16 @@ function phaseExecutor(
 /**
  * Runs the knowledge phase and writes the knowledge branch from its proposals. It never throws: whatever goes wrong
  * (budget, model, invalid output, a failed check, git) is reported as `knowledge_skipped` and the run's own result
- * stands. Its budget is the smaller of what the run has left and the repository's `knowledge.max_usd`.
+ * stands. Its budget is the smaller of what the run has left and the repository's `knowledge.max_usd`. It starts
+ * only with at least knowledgeMinimumRemainingMs left, and the model is stopped knowledgeAfterPhaseMarginMs before
+ * the deadline, so the phase cannot push the agent stage past its wall-clock limit.
  */
 async function proposeKnowledge(
   request: WorkflowRequest,
   settings: KnowledgeSettings,
   emitEvent: EmitEvent,
   now: () => Date,
+  deadline: number,
   artifacts: Record<string, string>,
   cost: { usd: number },
   budget: { maxUsd: number },
@@ -411,15 +423,19 @@ async function proposeKnowledge(
   if (base === undefined) return { knowledge_skipped: "no_base" };
   const phaseBudget = Math.min(budget.maxUsd - cost.usd, settings.max_usd);
   if (!(phaseBudget > 0)) return { knowledge_skipped: "budget_insufficient" };
+  const remainingMs = deadline - now().getTime();
+  if (remainingMs < knowledgeMinimumRemainingMs) return { knowledge_skipped: "time_insufficient" };
+  const phaseDeadline = deadline - knowledgeAfterPhaseMarginMs;
   const materialIds = new Set(Object.keys(knowledgeMaterials(artifacts)));
-  const execute = phaseExecutor(request, emitEvent, now, artifacts, cost, { maxUsd: cost.usd + phaseBudget });
+  const execute = phaseExecutor(request, emitEvent, now, artifacts, cost, { maxUsd: cost.usd + phaseBudget }, phaseDeadline - now().getTime());
   let proposal: KnowledgeArtifact;
   try {
     proposal = await execute(KNOWLEDGE_PHASE, 60, isKnowledgeArtifact, () => []);
   } catch (error: unknown) {
     return {
       knowledge_skipped: error instanceof BudgetExceededError ? "budget_exceeded"
-        : error instanceof WorkflowArtifactError ? "invalid_artifact" : "model_failed",
+        : error instanceof WorkflowArtifactError ? "invalid_artifact"
+          : now().getTime() >= phaseDeadline ? "time_exhausted" : "model_failed",
     };
   }
   const cwd = workspaceInput(request).cwd;

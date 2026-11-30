@@ -649,7 +649,9 @@ run は毎回まっさらな状態で始まる。前の run で分かったこ�
   shadow mode では動かない
 - 抽出: workflow は aidd の `aidd:knowledge-proposal` を1回起動させ、その JSON (`proposals` と `summary`) を検査する。
   何を知見とするかは aidd が持つ。この phase のモデルは読むツール (Read・Glob・Grep・Skill) しか使えず、ファイルの編集も
-  commit もできない。予算は run の残りと `knowledge.max_usd` の小さい方
+  commit もできない。予算は run の残りと `knowledge.max_usd` の小さい方。時間は、run の締め切り (`max_wall_clock_seconds` から
+  結果の余白 30 秒を引いた時刻) まで 180 秒未満なら起動せず `time_insufficient`、起動したらモデルを締め切りの 30 秒前に止める
+  (`time_exhausted`)。知見の phase が agent stage を時間切れにして作業の結果を失わせないため
 - 書き込み: 提案の置き場・根拠の id・量の上限を検査し、aidd の見出しの規則で base commit の知識ファイルに追記して、
   `aidd/<作業の branch>-knowledge` に commit する。作業の branch とは別の、base commit から作る branch で、作業の branch と HEAD は変えない。
   提案0件・検査に通らない・予算不足・モデルの失敗はどれも、成果物 `knowledge_skipped` に理由を残すだけで、作業の結果は変えない
