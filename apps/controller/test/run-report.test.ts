@@ -116,6 +116,19 @@ describe("buildRunReport", () => {
     });
   });
 
+  it("counts harness verification runs as verify attempts, so verification_failed never exceeds the verified runs", () => {
+    const run = (attempt: number, exitCode: number) => ({ attempt, commands: [{ command: "npm test", exit_code: exitCode, timed_out: false, duration_ms: 1 }] });
+    const report = build([
+      { record: record({ run_id: "a", state: "succeeded", result: result("a", "succeeded", { harness_verification: JSON.stringify({ runs: [run(1, 1), run(2, 0)] }) }) }) },
+      { record: record({ run_id: "b", state: "blocked", result: result("b", "blocked", {
+        harness_verification: JSON.stringify({ runs: [run(1, 1), run(2, 1), run(3, 1)] }),
+        failure_code: "verification_failed",
+      }) }) },
+      { record: record({ run_id: "c", state: "succeeded", result: result("c", "succeeded", { harness_verification: "not json" }) }) },
+    ]);
+    expect(report.verification).toEqual({ runs: 2, attempts: { "2": 1, "3": 1 }, failed: 1 });
+  });
+
   it("counts verify attempts, needs-info rounds, and review dispositions from the verified result", () => {
     const review = JSON.stringify([
       { finding_id: "F1", status: "fixed", evidence: ["e"] },

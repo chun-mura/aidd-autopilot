@@ -17,6 +17,7 @@ export type {
   TaskRef,
 } from "./ports.js";
 export {
+  HOST_VERIFY_TIMEOUT_SECONDS,
   isValidBranchName,
   REPOSITORY_CONFIG_PATH,
   RepositoryConfigTable,
@@ -26,6 +27,7 @@ export {
   type RepositoryConfigResolution,
   type RepositoryConfigSnapshot,
   type RepositoryConfigSource,
+  type RepositoryVerify,
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";
 export {

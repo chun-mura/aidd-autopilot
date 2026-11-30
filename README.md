@@ -463,6 +463,8 @@ config.json の値で動く。
 | setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
+| verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
+| verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
   runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
@@ -480,16 +482,39 @@ config.json の値で動く。
   書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
   pip の sdist の build は止まらない
 - `setup` を書かないリポジトリは、今と同じく lockfile があれば `npm ci --ignore-scripts` を実行する
-- 未知のキー、config.json の値を超える limits と budgets、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
+- 未知のキー、config.json の値を超える limits と budgets、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds`・`verify.timeout_seconds` の host 上限超え、
   64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
   default branch で直してから `aidd:run` を付け直す
-- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` は run request
+- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` と `verify` は run request
   (RunRecord の `request`) に残る。retry は読み直さない
 - 解決した `max_usd_by_size` は run request の `limits.max_usd_by_size` と RunRecord の `task_limits` に固定される。
   request の契約が増えたので、これを使う controller に更新するときも runner image を作り直す
 - この機能から run request に `workspace.base_branch` が加わった。runner も request を検証するため、
   **controller を更新するときは `scripts/build-image.sh` で runner image を作り直し、config.json の digest も更新する**
-  `setup` を足したあとも同じ。
+  `setup` と `verify` を足したあとも同じ。
+
+### ハーネス検証 (verify.commands)
+
+`verify.commands` を書いたリポジトリでは、実装のあとの検証をモデルに任せず、workflow 自身が実行する。
+
+- 実行場所は agent stage。workflow (uid 10001) が `sh -c <command>` を子プロセスとして、リポジトリの中で宣言順に動かす。
+  環境は agent stage が workflow に渡すもの (`setup` のキャッシュ変数を含む) と `CI=true` で、コマンドの環境変数に model token は入らない。
+  ただしコマンドは workflow と同じ uid で動くため、`/proc/<workflow の pid>/environ` (起動時の環境の写し) から token を読める。
+  これはモデルの Bash がもともとできることと同じである。stdin は空、network は agent stage と同じ (モデル API だけ)。
+  モデルはもともと同じ stage で任意のリポジトリのコードを動かせるため、新しい露出は増えない
+- 最初に 0 以外で終わったコマンド (時間切れを含む) で止める。そのコマンドの出力の末尾 8 KiB (ANSI エスケープと制御文字を除き、
+  ツール呼び出しの記法を無害化したもの) を、信頼しないデータとして修正フェーズ (implement のプロンプト) に渡し、全コマンドを最初から
+  実行し直す。実行は最大3回 (今の verify の上限と同じ)
+- 全コマンドが 0 で終わらない限り PR を作らない (`verification_failed` で `aidd:blocked`)。モデルの判定より優先する。
+  宣言したリポジトリでは、モデルによる verify フェーズは動かない
+- レビューのフェーズがコミットした場合は、そのコミットでもう一度だけ実行し、失敗すれば PR を作らない
+- 実行時間はモデルの費用に数えないが、タスクの `max_wall_clock_seconds` は消費する。残りが無いとき、または残り時間で短くした timeout でコマンドが打ち切られたときは、修正フェーズに入らず `verification_wall_clock_exhausted` で止める。
+  出力の末尾が 2 秒たっても閉じない (setsid した孫プロセスが握っている) 場合は、待たずに結果を返す
+- 結果は成果物 `harness_verification` に残る (試行ごとに、コマンド・終了コード・時間切れか・所要時間)。出力は成果物にも PR にも残さない
+- controller は PR 本文の末尾に固定書式の「## 検証」節を書く。宣言したコマンドと結果を、run request と `harness_verification` から組み立てる。
+  `harness_verification` が宣言と合わない、または最後の実行が全コマンド成功でなければ、run の結果が succeeded でも PR を作らずに止める
+- `verify` を書かないリポジトリは、今までどおりモデルが検証を判定する。PR 本文の「## 検証」節には、ハーネス検証が宣言されていないことを書く
+- コマンドは作業ツリーを書き換えないこと。未追跡の生成物が残ると、レビュー後の clean 検査で `workspace_not_ready` になる
 
 ## 実行の境界 (staged runner)
 
@@ -501,7 +526,7 @@ run の label が付いたものを全部削除し、残数が 0 であること
 |---|---|---|---|
 | seed | なし | なし | 準備済みの base bundle (read-only) を workspace に展開する |
 | deps | 依存レジストリだけ (proxy 経由) | なし | `.aidd/autopilot.json` の `setup.commands` があればそれを順に実行する。無ければ lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
-| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
+| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く。`verify.commands` があれば workflow がここで実行する |
 | ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
 | publish | GitHub だけ (proxy 経由) | その run の repository だけに効く Contents write の installation token (直前に発行し、stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
 
@@ -519,7 +544,16 @@ run の label が付いたものを全部削除し、残数が 0 であること
 成果物の検査:
 
 - ingest は network なしで動き、symlink・special file・上限超過・圧縮爆弾・不正な JSON・digest 不一致・
-  自動実行されるパス (`.github/workflows/**` など)・0 commit を拒否する。host は成果物を展開も実行もしない
+  自動実行されるパス・0 commit を拒否する。host は成果物を展開も実行もしない
+- 自動実行されるパスの既定は `packages/runner/src/ingest.ts` の `DEFAULT_AUTO_EXEC_PATHS`。CI・エディタ・git hook・
+  Claude Code が人の確認の前に読み込んで実行するもの (`.github/workflows/**`・`.github/actions/**`・`.gitmodules`・
+  `**/.envrc`・`.vscode/**`・`.devcontainer/**`・`.devcontainer.json`・`.husky/**`・`.githooks/**`・`.pre-commit-config.yaml`・`lefthook.yml`・
+  `.lefthook.yml`・`**/.claude/**`・`**/.mcp.json`) と `.aidd/autopilot.json` を含む。パターンは repository root からの
+  path に当てる。`**/` で始まるものはどの深さでも当たる (`packages/x/.claude/settings.json` も拒否する)。サブディレクトリで
+  起動した Claude Code や、そこへ入った direnv がその場所の設定を読み込むため。どの commit で触れても、後の commit で
+  戻しても拒否する。そのため、これらの変更が要る Issue (`.claude/` の hook・command・skill の追加など) は autopilot では
+  処理できない。run は `ingest_rejected: auto-exec-path:<path>` で blocked になるので、人が変更する。読まれるだけの
+  `CLAUDE.md`・`AGENTS.md` は、どの深さでも対象外
 - 成果物 (`data_directory/production/artifacts/<run-id>/`) は、host が O_NOFOLLOW で読み、digest を照合してから使う
 
 ## Egress 制限
