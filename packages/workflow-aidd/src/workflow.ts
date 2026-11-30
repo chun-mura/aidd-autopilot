@@ -35,6 +35,8 @@ export type WorkflowRunRequest = Omit<RunRequest, "workspace"> & {
 export type WorkflowRequest = WorkflowRunRequest & {
   executor: ModelExecutor;
   workspaceVerifier: WorkspaceVerifier;
+  /** The base commit the workspace was prepared from (AIDD_RUNNER_BASE_SHA). The design-only check of a split proposal compares against it. */
+  baseSha?: string;
   shadow?: boolean;
   now?: () => Date;
 };
@@ -44,6 +46,9 @@ export type EmitEvent = (event: RunEvent) => Promise<void> | void;
 const maxDesignReviews = 3;
 const maxDesignFixes = 2;
 const maxVerificationAttempts = 3;
+// docs/design/ is design-generate's convention. The name is limited because it reaches the PR body and the
+// /aidd:issue-split command a human copies.
+const splitDesignDocumentPattern = /^docs\/design\/[a-z0-9][a-z0-9._-]{0,99}\.md$/;
 // Fixed path inside the runner image (image/Dockerfile copies image/vendor/ to /opt/aidd-autopilot/vendor/).
 // Not taken from the request: the request is spread into this process from stdin.
 const DESIGN_CRITERIA_PATH = "/opt/aidd-autopilot/vendor/aidd/skills/issue-implement/SKILL.md";
@@ -74,6 +79,15 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
       if (design.status === "rejected") {
         artifacts.failure_code = "design_rejected";
         return result(request.run_id, "blocked", artifacts, now);
+      }
+      // The review's judgment comes first: it is about the reviewed design, the label only about the Issue.
+      const splitTrigger = design.split_needed ? "review" : request.task.size === "L" ? "size_label" : undefined;
+      if (splitTrigger !== undefined) {
+        await verifySplitDesignDocument(request, design.doc_path);
+        artifacts.branch = request.workspace.branch;
+        artifacts.doc_path = design.doc_path;
+        artifacts.split_trigger = splitTrigger;
+        return result(request.run_id, "split_proposed", artifacts, now);
       }
     }
 
@@ -167,6 +181,7 @@ export async function runWorkflowProcess(
     ...raw,
     executor,
     workspaceVerifier,
+    ...(process.env.AIDD_RUNNER_BASE_SHA === undefined ? {} : { baseSha: process.env.AIDD_RUNNER_BASE_SHA }),
     ...(process.env.AIDD_AUTOPILOT_SHADOW === "1" ? { shadow: true } : {}),
   }, emit);
   const validated = validateRunResult(result);
@@ -269,12 +284,12 @@ function applySizeBudget(
 async function runDesign(
   execute: ExecutePhase,
   request: WorkflowRequest,
-): Promise<{ status: "approved"; doc_path: string } | { status: "rejected"; doc_path: string }> {
+): Promise<{ status: "approved"; doc_path: string; split_needed: boolean } | { status: "rejected"; doc_path: string }> {
   const generated = await execute("design-generate", 120, isDesignDocumentArtifact, diagnoseDesignDocumentArtifact);
   await verifyDesignDocument(request, generated.doc_path);
   for (let reviewNumber = 1; reviewNumber <= maxDesignReviews; reviewNumber += 1) {
     const review = await execute(`design-review-${reviewNumber}`, 120, isDesignReviewArtifact, diagnoseDesignReviewArtifact);
-    if (!review.critical) return { status: "approved", doc_path: generated.doc_path };
+    if (!review.critical) return { status: "approved", doc_path: generated.doc_path, split_needed: review.split_needed };
     if (reviewNumber <= maxDesignFixes) {
       await execute(`design-fix-${reviewNumber}`, 120, isDesignFixArtifact, diagnoseDesignFixArtifact);
       await verifyDesignDocument(request, generated.doc_path);
@@ -290,6 +305,25 @@ async function verifyDesignDocument(request: WorkflowRequest, path: string): Pro
     path,
   });
   if (!verified) throw new WorkspaceError("design_document_unverified");
+}
+
+/**
+ * Checks the branch before it is returned as a design-only pull request: the document is still committed
+ * on the requested branch, and the branch adds exactly that one file to the base commit. The base is a
+ * commit id, so moving a ref in the workspace cannot change what is compared.
+ */
+async function verifySplitDesignDocument(request: WorkflowRequest, path: string): Promise<void> {
+  const notAdded = new WorkspaceError("design_doc_not_added");
+  if (!splitDesignDocumentPattern.test(path) || request.baseSha === undefined) throw notAdded;
+  const { cwd, branch } = workspaceInput(request);
+  let verified: boolean;
+  try {
+    verified = await request.workspaceVerifier.verifyDesignDocument({ cwd, branch, path })
+      && await request.workspaceVerifier.verifyDesignDocumentOnlyChange({ cwd, base: request.baseSha, path });
+  } catch {
+    throw notAdded;
+  }
+  if (!verified) throw notAdded;
 }
 
 function workspaceInput(request: WorkflowRequest): { cwd: string; branch: string } {
@@ -431,7 +465,8 @@ interface TriageArtifact {
   summary: string;
 }
 interface DesignDocumentArtifact { doc_path: string; }
-interface DesignReviewArtifact { critical: boolean; findings: string[]; }
+/** split_needed is required in every round but read only from the final review (critical false). */
+interface DesignReviewArtifact { critical: boolean; findings: string[]; split_needed: boolean; }
 interface DesignFixArtifact { fixed: boolean; }
 interface ImplementationArtifact { summary: string; }
 interface VerificationArtifact { status: "pass" | "fail"; details: string; checks: string[]; }
@@ -445,7 +480,10 @@ export function isTriageArtifact(value: unknown): value is TriageArtifact {
     && isString(value.summary);
 }
 export function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
-export function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact { return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings); }
+export function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact {
+  return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings)
+    && typeof value.split_needed === "boolean";
+}
 export function isDesignFixArtifact(value: unknown): value is DesignFixArtifact { return isRecord(value) && typeof value.fixed === "boolean"; }
 export function isImplementationArtifact(value: unknown): value is ImplementationArtifact { return isRecord(value) && isString(value.summary); }
 export function isVerificationArtifact(value: unknown): value is VerificationArtifact {

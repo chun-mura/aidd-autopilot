@@ -22,6 +22,7 @@ import {
   type TaskRef,
 } from "@aidd-autopilot/core";
 import { GitHubApp, GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource } from "@aidd-autopilot/adapter-github";
+import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import {
   PREPARED_BASE_FILE,
   PREPARED_BUNDLE_FILE,
@@ -79,7 +80,7 @@ export function controllerDefaultEgress(): EgressAllowlist {
 }
 
 export interface PredictedTerminalResult {
-  state: "succeeded" | "needs_info" | "blocked" | undefined;
+  state: "succeeded" | "needs_info" | "blocked" | "split_proposed" | undefined;
   pr_body?: string;
   questions?: string[];
   message?: string;
@@ -111,6 +112,9 @@ export class ShadowIssueSource implements IssueSource {
     return `shadow://pull-request/${encodeURIComponent(input.idempotency_key)}`;
   }
   async markDone(_task: TaskRef, _pullRequestUrl: string, _idempotencyKey: string): Promise<void> {}
+  async markSplitProposed(_task: TaskRef, _comment: string, _idempotencyKey: string): Promise<void> {
+    this.predicted = { ...this.predicted, state: "split_proposed" };
+  }
   predictedTerminalResult(): PredictedTerminalResult { return structuredClone(this.predicted); }
 }
 
@@ -316,6 +320,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
       artifact_dir: join(artifactRoot, runId),
     }),
     modelDataPolicy: (repository) => config.repositoryModelDataPolicies[repository],
+    splitMessages: aiddSplitMessages,
     repositoryConfig: (repository) => repositoryConfigs.get(repository),
     ...(config.budgets === undefined ? {} : { budgets: config.budgets }),
     createRunId: randomUUID,
@@ -898,7 +903,9 @@ async function persistShadowPrediction(system: ControllerSystem): Promise<Shadow
 }
 
 function terminalState(state: RunRecord["state"]): ShadowProjection["terminal_status"] | undefined {
-  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" ? state : undefined;
+  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" || state === "split_proposed"
+    ? state
+    : undefined;
 }
 
 export function projectRunResult(result: RunResult): ShadowProjection {

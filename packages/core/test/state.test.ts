@@ -26,6 +26,7 @@ describe("transition", () => {
     ["collecting", { type: "result_received", status: "needs_info" }, "needs_info"],
     ["collecting", { type: "result_received", status: "blocked" }, "blocked"],
     ["collecting", { type: "result_received", status: "failed" }, "failed"],
+    ["collecting", { type: "result_received", status: "split_proposed" }, "split_proposed"],
   ] as const)("moves %s to %s", (state, event, expectedState) => {
     const result = transition(makeRecord({ state }), event, now);
 
@@ -47,7 +48,7 @@ describe("transition", () => {
     expect(() => transition(makeRecord({ state: "queued" }), { type: "runner_started" }, now)).toThrow("Invalid transition");
   });
 
-  it("rejects a terminal-state transition", () => {
-    expect(() => transition(makeRecord({ state: "blocked" }), { type: "launch_requested" }, now)).toThrow("terminal");
+  it.each(["blocked", "split_proposed"] as const)("rejects a transition from the terminal state %s", (state) => {
+    expect(() => transition(makeRecord({ state }), { type: "launch_requested" }, now)).toThrow("terminal");
   });
 });

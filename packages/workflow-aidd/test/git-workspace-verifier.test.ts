@@ -88,6 +88,79 @@ describe("GitWorkspaceVerifier", () => {
   });
 });
 
+describe("GitWorkspaceVerifier.verifyDesignDocumentOnlyChange", () => {
+  async function repositoryWithBase(): Promise<{ repository: string; base: string }> {
+    const repository = await repositoryWithDesignDirectory();
+    return { repository, base: (await git(repository, ["rev-parse", "HEAD"])).trim() };
+  }
+
+  async function commitFile(repository: string, path: string, content: string): Promise<void> {
+    await mkdir(join(repository, path, ".."), { recursive: true });
+    await writeFile(join(repository, path), content);
+    await git(repository, ["add", path]);
+    await git(repository, ["commit", "-m", `change ${path}`]);
+  }
+
+  it("accepts a branch that only adds the design document", async () => {
+    const { repository, base } = await repositoryWithBase();
+    await commitFile(repository, "docs/design/new.md", "new\n");
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base, path: "docs/design/new.md" }))
+      .resolves.toBe(true);
+  });
+
+  it("rejects a branch with no change from the base", async () => {
+    const { repository, base } = await repositoryWithBase();
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base, path: "docs/design/committed.md" }))
+      .resolves.toBe(false);
+  });
+
+  it("rejects a branch that only modifies an existing design document", async () => {
+    const { repository, base } = await repositoryWithBase();
+    await commitFile(repository, "docs/design/committed.md", "changed\n");
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base, path: "docs/design/committed.md" }))
+      .resolves.toBe(false);
+  });
+
+  it("rejects a branch that commits another file with the design document", async () => {
+    const { repository, base } = await repositoryWithBase();
+    await commitFile(repository, "docs/design/new.md", "new\n");
+    await commitFile(repository, ".github/workflows/ci.yml", "on: push\n");
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base, path: "docs/design/new.md" }))
+      .resolves.toBe(false);
+  });
+
+  it("ignores a replacement ref that disguises code commits as the design document", async () => {
+    const { repository, base } = await repositoryWithBase();
+    const branch = (await git(repository, ["branch", "--show-current"])).trim();
+    await commitFile(repository, "src/feature.ts", "code\n");
+    await commitFile(repository, "docs/design/new.md", "new\n");
+    const tip = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["checkout", "-q", "-b", "fake", base]);
+    await commitFile(repository, "docs/design/new.md", "new\n");
+    const fake = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["checkout", "-q", branch]);
+    await git(repository, ["replace", tip, fake]);
+    expect(await git(repository, ["diff", "--name-status", `${base}...HEAD`])).toBe("A\tdocs/design/new.md\n");
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base, path: "docs/design/new.md" }))
+      .resolves.toBe(false);
+  });
+
+  it("rejects a base that does not resolve to a commit", async () => {
+    const { repository } = await repositoryWithBase();
+    await commitFile(repository, "docs/design/new.md", "new\n");
+
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base: "b".repeat(40), path: "docs/design/new.md" }))
+      .resolves.toBe(false);
+    await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base: "HEAD~1", path: "docs/design/new.md" }))
+      .resolves.toBe(false);
+  });
+});
+
 async function repositoryWithDesignDirectory(): Promise<string> {
   const repository = await temporaryDirectory();
   await git(repository, ["init"]);

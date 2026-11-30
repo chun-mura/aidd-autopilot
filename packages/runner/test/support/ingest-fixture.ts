@@ -27,7 +27,7 @@ export interface ProducedRun {
 }
 
 export interface ProduceOptions {
-  status?: "succeeded" | "blocked";
+  status?: "succeeded" | "blocked" | "split_proposed";
   /** Leaves the bundle out of the manifest and the directory entirely. */
   omitBundle?: boolean;
   /** Replaces the bundle bytes with a non-bundle, still listed in the manifest. */
@@ -49,6 +49,13 @@ export interface ProduceOptions {
   rawTreeNames?: string[];
   /** Content committed to main before the branch, so it is history the bundle carries but the branch does not add. */
   baseFiles?: Record<string, string | Buffer>;
+  /** Extra result artifacts, e.g. a split proposal's doc_path. */
+  resultArtifacts?: Record<string, string>;
+  /**
+   * In the producing workspace, replaces the branch tip (git replace) with a commit that only adds this
+   * path to base, so a check that honours replacements would see a design-only branch.
+   */
+  replaceTipWithOnly?: string;
   events?: string[];
   roots: string[];
 }
@@ -102,6 +109,13 @@ export async function produceRun(options: ProduceOptions): Promise<ProducedRun> 
     git(workspace, ["update-ref", `refs/heads/${FIXTURE_BRANCH}`, commit]);
     tip = commit;
   }
+  if (options.replaceTipWithOnly !== undefined) {
+    const path = options.replaceTipWithOnly;
+    git(workspace, ["checkout", "-q", "-b", "fixture-fake", base]);
+    const fake = await commitFile(workspace, path, "design\n", `fake ${path}`);
+    git(workspace, ["checkout", "-q", FIXTURE_BRANCH]);
+    git(workspace, ["replace", tip, fake]);
+  }
   const inputDirectory = join(root, "output");
   await mkdir(inputDirectory, { recursive: true });
   const bundlePath = join(inputDirectory, "branch.bundle");
@@ -115,7 +129,7 @@ export async function produceRun(options: ProduceOptions): Promise<ProducedRun> 
   if (options.omitBundle === true) await rm(bundlePath);
   else artifacts["branch.bundle"] = sha256(await readFile(bundlePath));
   const manifest = await writeManifest(inputDirectory, artifacts);
-  await writeResult(inputDirectory, { file: manifest.file, sha256: manifest.sha256 }, options.status ?? "succeeded");
+  await writeResult(inputDirectory, { file: manifest.file, sha256: manifest.sha256 }, options.status ?? "succeeded", {}, options.resultArtifacts);
   return { inputDirectory, outputDirectory: join(root, "ingested"), base, tip, bundlePath };
 }
 
@@ -132,13 +146,14 @@ export async function writeResult(
   manifest: { file: string; sha256: string },
   status: string,
   extra: Record<string, unknown> = {},
+  resultArtifacts: Record<string, string> = {},
 ): Promise<void> {
   const result = {
     schema_version: 1,
     run_id: "run-1",
     status,
     finished_at: "2026-11-28T00:00:00.000Z",
-    artifacts: { branch: FIXTURE_BRANCH },
+    artifacts: { branch: FIXTURE_BRANCH, ...resultArtifacts },
     manifest,
     ...extra,
   };

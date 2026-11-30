@@ -80,6 +80,7 @@ describe("controller state corruption (AC-PROC-003)", () => {
       limits: recordFor().request!.limits,
       workspace: () => recordFor().request!.workspace,
       modelDataPolicy: () => undefined,
+      splitMessages: port("splitMessages") as ControllerDependencies["splitMessages"],
     });
 
     await expect(controller.reconcile(RUN_ID)).rejects.toThrow(SyntaxError);

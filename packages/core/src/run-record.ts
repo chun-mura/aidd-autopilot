@@ -9,7 +9,9 @@ export type RunState =
   | "succeeded"
   | "needs_info"
   | "blocked"
-  | "failed";
+  | "failed"
+  /** Terminal: the design-document pull request is open and a human splits the Issue with /aidd:issue-split. */
+  | "split_proposed";
 
 export interface WorkflowRef {
   id: string;

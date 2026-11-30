@@ -14,6 +14,7 @@ import {
   buildFixtureImage,
   createDrillRepository,
   DRILL_POLICY,
+  DRILL_SPLIT_MESSAGES,
   DrillIssueSource,
   drillOptions,
   DRILL_IMAGE_PREFIX,
@@ -84,6 +85,7 @@ describe.skipIf(!DOCKER_ENABLED)("emergency stop on real Docker (ops drill)", ()
         working_dir: prepared.directory,
       }),
       modelDataPolicy: () => DRILL_POLICY,
+      splitMessages: DRILL_SPLIT_MESSAGES,
       createRunId: () => runId,
     });
     const config = drillConfig(dataDirectory, repository, SLOW_IMAGE);

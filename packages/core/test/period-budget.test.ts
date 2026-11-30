@@ -61,6 +61,7 @@ class QueueSource implements IssueSource {
   async markRunning(): Promise<void> {}
   async markNeedsInfo(): Promise<void> {}
   async markBlocked(task: TaskRef): Promise<void> { this.calls.push(`markBlocked:${task.repository}#${task.issue_number}`); }
+  async markSplitProposed(): Promise<void> {}
   async publishPullRequest(): Promise<string> { return "https://example.test/pull/1"; }
   async markDone(): Promise<void> {}
 }
@@ -85,6 +86,7 @@ function system(options: {
     limits: LIMITS,
     workspace: (_task, runId) => ({ branch: `aidd/${runId}`, artifact_dir: `/artifacts/${runId}` }),
     modelDataPolicy: () => policy,
+    splitMessages: { pullRequest: () => ({ title: "t", body: "b" }), comment: () => "c" },
     createRunId: () => `run-${++sequence}`,
     now: () => options.clock.now,
     budgets: options.budgets,
@@ -270,6 +272,13 @@ describe("RecordBudgetLedger", () => {
       .toMatchObject({ allowed: false, reason: "budget_cap reached: daily", reached: [{ remaining_usd: 0.3 }] });
     // A request below the minimum run budget is allowed when all of it fits.
     expect(await ledger.check({ repository: "o/a", origin: { kind: "issue" }, requested_usd: 0.2, now })).toEqual({ allowed: true, max_usd: 0.2 });
+  });
+
+  it("reserves nothing for terminal runs, split_proposed included", () => {
+    const runs = (["succeeded", "needs_info", "blocked", "failed", "split_proposed"] as const)
+      .map((state, index) => record(`t-${index}`, state, issue("o/a", index + 1), { consumed_usd: 1 }));
+    const total = summarizeSpending({ records: runs, since: new Date("2026-11-30T00:00:00.000Z"), until: new Date("2026-12-01T00:00:00.000Z"), by: "day" }).total;
+    expect(total).toEqual({ key: "total", runs: 5, spent_usd: 5, reserved_usd: 0 });
   });
 
   it("charges a run to its dispatch day for its whole life", () => {

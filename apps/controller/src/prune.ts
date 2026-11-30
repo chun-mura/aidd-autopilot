@@ -132,7 +132,7 @@ async function existingPaths(paths: string[]): Promise<string[]> {
 }
 
 function isTerminalState(state: string): boolean {
-  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed";
+  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" || state === "split_proposed";
 }
 
 /** A recorded path is deleted only when it is a direct child of the mode's own directory. */

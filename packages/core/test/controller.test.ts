@@ -18,6 +18,7 @@ import {
   type RunArtifacts,
   type RunRecord,
   type RunStore,
+  type SplitMessages,
   type TaskRef,
 } from "../src/index.js";
 
@@ -66,6 +67,7 @@ class MemoryArtifacts implements RunArtifacts {
 interface FakeIssueOptions {
   fetchContextError?: Error;
   markDoneFailures?: number;
+  markSplitProposedFailures?: number;
   markBlockedFailures?: number;
   markBlockedError?: Error;
   publishError?: Error;
@@ -132,6 +134,17 @@ class FakeIssueSource implements IssueSource {
     return "https://example.test/o/r/pull/1";
   }
 
+  readonly splitComments: Array<{ comment: string; idempotencyKey: string }> = [];
+
+  async markSplitProposed(_task: TaskRef, comment: string, idempotencyKey: string): Promise<void> {
+    this.calls.push("markSplitProposed");
+    if ((this.options.markSplitProposedFailures ?? 0) > 0) {
+      this.options.markSplitProposedFailures = (this.options.markSplitProposedFailures ?? 0) - 1;
+      throw new Error("GitHub timeout while marking split proposed");
+    }
+    this.splitComments.push({ comment, idempotencyKey });
+  }
+
   async markDone(): Promise<void> {
     this.calls.push("markDone");
     if ((this.options.markDoneFailures ?? 0) > 0) {
@@ -160,8 +173,15 @@ function makePorts(result: unknown, options: { issue?: FakeIssueOptions; runner?
     limits: { max_usd: 10, max_wall_clock_seconds: 7200, max_attempts: 3 },
     workspace: (_task: TaskRef, _runId: string) => ({ branch: "aidd/issue-7", artifact_dir: "/artifacts/run-1" }),
     modelDataPolicy: (_repository: string): ModelDataPolicy | undefined => policy,
+    splitMessages,
   };
 }
+
+/** Echoes its inputs, so a test can see exactly which values reached the texts. */
+const splitMessages: SplitMessages = {
+  pullRequest: ({ issue_number, doc_path }) => ({ title: `split #${issue_number}`, body: `doc ${doc_path}` }),
+  comment: ({ issue_number, pull_request_url, doc_path, split_trigger }) => `comment #${issue_number} ${pull_request_url} ${doc_path} ${split_trigger}`,
+};
 
 const policy: ModelDataPolicy = { classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" };
 
@@ -1018,5 +1038,102 @@ describe("Controller emergency stop", () => {
 
     expect(ports.store.records.get("run-1")).toEqual(before);
     expect(ports.issue.blocked).toEqual([]);
+  });
+});
+
+describe("Controller split proposals", () => {
+  function splitResult(artifacts: Record<string, string>): RunResult {
+    return {
+      schema_version: 1,
+      run_id: "run-1",
+      status: "split_proposed",
+      finished_at: "2026-07-31T00:00:00.000Z",
+      artifacts: { total_cost: "1.5", ...artifacts },
+    };
+  }
+  const valid = { branch: "aidd/issue-7", doc_path: "docs/design/large.md", split_trigger: "review" };
+
+  it("opens the design-document pull request, comments, and ends the run as split_proposed", async () => {
+    const ports = makePorts(splitResult({ ...valid, pr_title: "model title", pr_body: "model body" }));
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markSplitProposed"]);
+    expect(ports.issue.pullRequests).toEqual([{
+      branch: "aidd/issue-7",
+      base: "main",
+      title: "split #7",
+      body: "doc docs/design/large.md",
+      idempotency_key: "run-1",
+    }]);
+    expect(ports.issue.splitComments).toEqual([{
+      comment: "comment #7 https://example.test/o/r/pull/1 docs/design/large.md review",
+      idempotencyKey: "run-1",
+    }]);
+    expect(ports.store.records.get("run-1")).toMatchObject({
+      state: "split_proposed",
+      pull_request_url: "https://example.test/o/r/pull/1",
+      consumed_usd: 1.5,
+    });
+  });
+
+  it.each([
+    ["branch", { doc_path: valid.doc_path, split_trigger: "review" }],
+    ["doc_path", { branch: valid.branch, split_trigger: "review" }],
+    ["split_trigger", { branch: valid.branch, doc_path: valid.doc_path }],
+  ])("blocks a split_proposed result without %s", async (name, artifacts) => {
+    const ports = makePorts(splitResult(artifacts));
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: `Invalid split proposal: missing ${name}` })]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+
+  it.each([
+    ["doc_path", { ...valid, doc_path: "docs/../secrets.md" }],
+    ["doc_path", { ...valid, doc_path: "docs/design/Large.md" }],
+    ["doc_path", { ...valid, doc_path: "docs/design/a.md\nInjected" }],
+    ["doc_path", { ...valid, doc_path: "/etc/design.md" }],
+    ["doc_path", { ...valid, doc_path: "docs/design/a.txt" }],
+    ["branch", { ...valid, branch: "aidd/other" }],
+    ["split_trigger", { ...valid, split_trigger: "model" }],
+  ])("blocks a split_proposed result whose %s fails the check, naming only the check", async (name, artifacts) => {
+    const ports = makePorts(splitResult(artifacts));
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: `Invalid split proposal: ${name}` })]);
+  });
+
+  it("does not open a second pull request or comment when the label update fails and the run is reconciled again", async () => {
+    const ports = makePorts(splitResult(valid), { issue: { markSplitProposedFailures: 1 } });
+    const controller = new Controller(ports);
+
+    await tick(controller).catch(() => undefined);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "collecting", pull_request_url: "https://example.test/o/r/pull/1" });
+
+    await controller.reconcile("run-1");
+
+    expect(ports.issue.pullRequests).toHaveLength(1);
+    expect(ports.issue.splitComments).toHaveLength(1);
+    expect(ports.store.records.get("run-1")?.state).toBe("split_proposed");
+  });
+
+  it("does not publish a split proposal while an emergency stop is in force", async () => {
+    let stopped: string | undefined;
+    const ports = { ...makePorts(splitResult(valid)), emergencyStop: async () => stopped };
+    ports.runner.collect = async () => {
+      stopped = "Emergency stop: split";
+      return undefined;
+    };
+
+    await tick(new Controller(ports));
+
+    expect(ports.issue.pullRequests).toEqual([]);
+    expect(ports.issue.splitComments).toEqual([]);
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
   });
 });

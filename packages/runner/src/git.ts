@@ -46,6 +46,9 @@ export function runGit(arguments_: readonly string[], options: GitOptions): Prom
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
     ...options.env,
+    // Replacement refs (git replace) let a repository show other objects than it stores. Never honour them:
+    // what is inspected must be what is bundled and pushed.
+    GIT_NO_REPLACE_OBJECTS: "1",
   };
   const subcommand = arguments_[0] ?? "command";
   const allowed = options.allowedExitCodes ?? [0];

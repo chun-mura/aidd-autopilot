@@ -222,7 +222,7 @@ export function summarizeSpending(input: {
 }
 
 function isTerminal(state: RunRecord["state"]): boolean {
-  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed";
+  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed" || state === "split_proposed";
 }
 
 function finiteNonNegative(value: unknown): number | undefined {
