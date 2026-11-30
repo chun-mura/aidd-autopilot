@@ -489,7 +489,8 @@ config.json の `budgets` で、日次・月次の上限 (USD) を全体とリ�
 
 `automation` の上限は automation の Issue の run (RunRecord の `origin.kind` が `automation`) だけを数え、全体・リポジトリの上限と
 一緒に効く。automation は、起動を決める前 (fire 記録を書く前) と、作った Issue の dispatch の前の両方で上限を確かめる。
-起動を決める前の確認では、まだ RunRecord の無い仕事 (進行中の fire と、作ったがまだ dispatch していない automation の Issue)
+起動を決める前の確認では、終わっていない RunRecord の無い仕事 (進行中の fire と、作ったがまだ dispatch していない automation の Issue。
+終わった run しか無い open の Issue も、次の run を予算に数えるため含む)
 と同じ tick で先に起動を決めたものを、その automation の1 run の予算 (`limits.max_usd`、無ければリポジトリの `max_usd`) で予約として数える。
 これが無いと automation は起動しない ([automation](#automation-定時base-の-ci-失敗からの起動))。
 

@@ -89,7 +89,7 @@ export function chargedAt(record: Pick<RunRecord, "started_at" | "state_changed_
 /** What one run counts against its period: what it consumed, and what it may still spend while unfinished. */
 export function runCharge(record: RunRecord): { spent_usd: number; reserved_usd: number } {
   const spent = finiteNonNegative(record.consumed_usd) ?? 0;
-  if (isTerminal(record.state)) return { spent_usd: spent, reserved_usd: 0 };
+  if (!reservesBudget(record)) return { spent_usd: spent, reserved_usd: 0 };
   const budget = finiteNonNegative((record.task_limits ?? record.request?.limits)?.max_usd) ?? 0;
   return { spent_usd: spent, reserved_usd: Math.max(0, budget - spent) };
 }
@@ -295,6 +295,11 @@ export function summarizeSpending(input: {
     rows.set(key, row);
   }
   return { rows: [...rows.values()].sort((first, second) => first.key.localeCompare(second.key)), total };
+}
+
+/** The ledger reserves a run's remaining budget until the run is terminal; after that it charges only what it spent. */
+export function reservesBudget(record: Pick<RunRecord, "state">): boolean {
+  return !isTerminal(record.state);
 }
 
 function isTerminal(state: RunRecord["state"]): boolean {
