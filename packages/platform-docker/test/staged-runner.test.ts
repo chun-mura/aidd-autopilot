@@ -201,7 +201,7 @@ async function writeIngestReject(directory: string): Promise<void> {
   })}\n`);
 }
 
-async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"]; runnerGitHubCredential?: StagedRunnerOptions["runnerGitHubCredential"]; revokeRunnerGitHubCredential?: StagedRunnerOptions["revokeRunnerGitHubCredential"]; warn?: StagedRunnerOptions["warn"] } = {}) {
+async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"]; runnerGitHubCredential?: StagedRunnerOptions["runnerGitHubCredential"]; revokeRunnerGitHubCredential?: StagedRunnerOptions["revokeRunnerGitHubCredential"]; warn?: StagedRunnerOptions["warn"]; followUp?: { headSha: string }; quarantineStatus?: RunResult["status"] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
   temporaryDirectories.push(root);
   const artifactRoot = join(root, "artifacts");
@@ -226,6 +226,10 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     workflow: { id: "aidd", version: "1" },
     limits: { max_usd: 10, max_wall_clock_seconds: options.maxWallClockSeconds ?? 60, max_attempts: 1 },
     workspace: { branch: "aidd/issue-1", artifact_dir: artifactDirectory, working_dir: prepared },
+    ...(options.followUp === undefined ? {} : {
+      kind: "follow_up" as const,
+      follow_up: { pull_request: { number: 12, url: "https://github.com/owner/repo/pull/12" }, head_sha: options.followUp.headSha, findings: [] },
+    }),
   };
   const requestPath = join(artifactDirectory, "request.json");
   await writeFile(requestPath, `${JSON.stringify(request)}\n`);
@@ -242,7 +246,7 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
         await writeIngestReject(quarantine);
         return;
       }
-      await writeQuarantine(quarantine, "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
+      await writeQuarantine(quarantine, options.quarantineStatus ?? "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
         declareDenialArtifact: behavior.agentDeclaresDenialArtifact === true,
         ...(behavior.agentClaimsDenialCount === undefined ? {} : { claimedDenialCount: behavior.agentClaimsDenialCount }),
       });
@@ -652,6 +656,44 @@ describe("StagedDockerRunner", () => {
 
     expect(isPermanentFailure(error)).toBe(true);
     expect((error as Error).message).toContain("not recoverable");
+  });
+});
+
+describe("StagedDockerRunner follow-up runs", () => {
+  it("publishes onto the pull request branch only if the remote is still at the pinned head", async () => {
+    const { launcher, docker, requestPath } = await fixture({ followUp: { headSha: BASE } });
+
+    expect(await launcher.collect(await launcher.launch(requestPath))).toMatchObject({ status: "succeeded" });
+
+    const publish = docker.stageRuns("publish")[0]!.arguments;
+    expect(publish).toEqual(expect.arrayContaining(["--expected-tip", TIP, "--expected-remote-tip", BASE, "--branch", "aidd/issue-1"]));
+  });
+
+  it("refuses to launch when the prepared base is not the pinned pull request head", async () => {
+    const { launcher, requestPath } = await fixture({ followUp: { headSha: "d".repeat(40) } });
+
+    await expect(launcher.launch(requestPath)).rejects.toThrow("pull request head");
+  });
+
+  it("never publishes a blocked follow-up, even with an accepted bundle", async () => {
+    const { launcher, docker, requestPath } = await fixture({ followUp: { headSha: BASE }, quarantineStatus: "blocked" });
+
+    expect(await launcher.collect(await launcher.launch(requestPath))).toMatchObject({ status: "blocked" });
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it("starts no publish stage for a no_changes result", async () => {
+    const { launcher, docker, requestPath } = await fixture({ followUp: { headSha: BASE }, quarantineStatus: "no_changes", behavior: { omitBundle: true } });
+
+    expect(await launcher.collect(await launcher.launch(requestPath))).toMatchObject({ status: "no_changes" });
+    expect(docker.stageRuns("ingest")).toHaveLength(1);
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it("passes no expected remote tip for an Issue run", async () => {
+    const { launcher, docker, requestPath } = await fixture();
+    await launcher.collect(await launcher.launch(requestPath));
+    expect(docker.stageRuns("publish")[0]!.arguments).not.toContain("--expected-remote-tip");
   });
 });
 

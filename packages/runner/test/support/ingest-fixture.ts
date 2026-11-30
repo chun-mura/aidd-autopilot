@@ -27,7 +27,7 @@ export interface ProducedRun {
 }
 
 export interface ProduceOptions {
-  status?: "succeeded" | "blocked";
+  status?: "succeeded" | "blocked" | "no_changes";
   /** Leaves the bundle out of the manifest and the directory entirely. */
   omitBundle?: boolean;
   /** Replaces the bundle bytes with a non-bundle, still listed in the manifest. */

@@ -99,6 +99,15 @@ describe("runPublishCli", () => {
     expect(await runPublishCli([...argvFor("https://github.com/owner/repo.git"), "--allow-local-remote", "1"], envelope())).toBe(PUBLISH_EXIT.usage);
   });
 
+  it("takes an optional expected remote tip and validates it before any git command", async () => {
+    const out = capture();
+
+    const code = await runPublishCli(argvFor("https://github.com/owner/repo.git", ["--expected-remote-tip", "main"]), envelope());
+
+    expect(code).toBe(PUBLISH_EXIT.usage);
+    expect(JSON.parse(out.output().trim().split("\n")[0]!)).toEqual({ status: "refused", code: "invalid-input" });
+  });
+
   it("never accepts the test-only local remote option from the command line", async () => {
     const out = capture();
 
