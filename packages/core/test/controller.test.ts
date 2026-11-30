@@ -253,18 +253,18 @@ describe("Controller", () => {
 
     it("pins the declared verify commands into the request, and leaves them out when none are declared", async () => {
       const declared = declaredPorts(withHarness(passingRuns));
-      await new Controller(declared).tick();
+      await tick(new Controller(declared));
       expect(declared.artifacts.requests[0]?.verify).toEqual(verify);
 
       const undeclared = { ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })), repositoryConfig: () => resolvedConfig() };
-      await new Controller(undeclared).tick();
+      await tick(new Controller(undeclared));
       expect(undeclared.artifacts.requests[0]).not.toHaveProperty("verify");
     });
 
     it("lists the declared commands and their results in a fixed section of the PR body", async () => {
       const ports = declaredPorts(withHarness(passingRuns));
 
-      await new Controller(ports).tick();
+      await tick(new Controller(ports));
 
       expect(ports.issue.pullRequests[0]?.body).toBe([
         "y",
@@ -284,7 +284,7 @@ describe("Controller", () => {
     it("states in the PR body that harness verification was not declared", async () => {
       const ports = { ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })), repositoryConfig: () => resolvedConfig() };
 
-      await new Controller(ports).tick();
+      await tick(new Controller(ports));
 
       expect(ports.issue.pullRequests[0]?.body).toContain("## 検証\n\nハーネス検証は宣言されていません");
     });
@@ -304,7 +304,7 @@ describe("Controller", () => {
     ])("blocks without opening a pull request when %s, whatever the run status says", async (_case, result) => {
       const ports = declaredPorts(result);
 
-      await new Controller(ports).tick();
+      await tick(new Controller(ports));
 
       expect(ports.issue.pullRequests).toEqual([]);
       expect(ports.issue.blocked[0]?.message).toContain("Harness verification did not pass");
@@ -318,7 +318,7 @@ describe("Controller", () => {
         repositoryConfig: () => ({ ...resolvedConfig(), verify: tricky }),
       };
 
-      await new Controller(ports).tick();
+      await tick(new Controller(ports));
 
       expect(ports.issue.pullRequests[0]?.body).toContain("- `` echo `date` ``: 成功 (0.0 秒)");
     });
