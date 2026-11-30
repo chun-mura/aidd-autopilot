@@ -280,7 +280,7 @@ const FOLLOW_UP_LIMIT_KEYS = ["max_runs_per_pull_request", "max_usd_per_pull_req
 
 function resolveFollowUp(declared: RepositoryConfig["follow_up"], host: FollowUpPolicy, errors: string[]): FollowUpPolicy | undefined {
   if (declared === undefined) return undefined;
-  const policy: FollowUpPolicy = { ...host, review: host.review && (declared.review ?? true) };
+  const policy: FollowUpPolicy = { ...host, review: host.review && (declared.review ?? true), ci: host.ci && (declared.ci ?? true) };
   for (const key of FOLLOW_UP_LIMIT_KEYS) {
     const value = declared[key];
     if (value === undefined) continue;

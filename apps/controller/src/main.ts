@@ -379,10 +379,13 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     },
   );
   // A shadow run opens no pull request, so it has none to follow up.
+  const workflowRuns = new GitHubWorkflowRuns({ token: controllerToken });
   const followUps = shadowMode ? undefined : {
     ledger: new FileFollowUpLedgerStore(ledgerDirectory(config.dataDirectory, modeDirectory)),
     pullRequests: new GitHubPullRequestSource({ repositories: config.repositories, token: controllerToken }),
     policy: followUpPolicy,
+    // GitHub Actions only, with the controller's actions:read permission.
+    ci: workflowRuns,
   };
   const notifier = shadowMode || config.notifications === undefined
     ? undefined
@@ -439,7 +442,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     states,
     fires,
     issues: productionIssue,
-    workflowRuns: new GitHubWorkflowRuns({ token: controllerToken }),
+    workflowRuns,
     preflight,
     repositories: config.repositories,
     repositoryConfig: (repository) => repositoryConfigs.get(repository),

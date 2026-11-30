@@ -3,6 +3,15 @@ import { knowledgeBranchFor, validateRunResult, type RunRequest, type RunResult 
 import { budgetCapReachedEvent, budgetLedgerFor, type CapUsage, type HostBudgets, type RecordBudgetLedger, type RunOrigin } from "./budget.js";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES, PermanentRunnerError } from "./failure.js";
 import {
+  ciFinding,
+  ciSignature,
+  ciStateOf,
+  selectCiJobs,
+  type CiFailure,
+  type CiSource,
+  type FailedCiJob,
+  type FollowUpCiTrigger,
+  type FollowUpFinding,
   CONFLICT_MESSAGE,
   committedUsd,
   decideFollowUp,
@@ -91,6 +100,8 @@ export interface ControllerDependencies {
     policy: FollowUpPolicy;
     /** Where a skipped ledger is reported. Defaults to stderr. */
     warn?: (message: string) => void;
+    /** GitHub Actions on the pull request heads. Absent: CI failures start no follow-up. */
+    ci?: CiSource;
   };
   /**
    * The host's period caps. A new Issue run is dispatched only when it fits every cap that applies, and its
@@ -267,6 +278,9 @@ export class Controller {
     const reviews = pullRequest.state === "open" && policy.review
       ? await followUps.pullRequests.listChangesRequestedReviews(ledger.repository, ledger.number)
       : [];
+    const ci = pullRequest.state === "open" && policy.ci && pullRequest.head.ref === ledger.branch
+      ? await this.readCiFailure(ledger, pullRequest.head.sha, now)
+      : undefined;
     const decision = decideFollowUp({
       ledger,
       pullRequest,
@@ -274,6 +288,7 @@ export class Controller {
       policy,
       committedUsd: committedUsd(ledger, records),
       taskMaxUsd: this.taskLimits(ledger.repository).max_usd,
+      ...(ci === undefined ? {} : { ci }),
     });
     const polled = now.toISOString();
     switch (decision.kind) {
@@ -306,6 +321,10 @@ export class Controller {
         ledger = {
           ...ledger,
           runs: [...ledger.runs, { run_id: runId, event_ids: decision.event_ids }],
+          ...(decision.ci === undefined ? {} : {
+            last_ci_signature: decision.ci.signature,
+            consecutive_failures: { ...ledger.consecutive_failures, ci: decision.ci.repeats },
+          }),
           last_polled_at: polled,
         };
         slots.take(ledger.repository);
@@ -314,6 +333,38 @@ export class Controller {
       }
     }
     await followUps.ledger.save(ledger);
+  }
+
+  /**
+   * The settled CI failure of the pull request head, or undefined when there is none: no runs, still running or
+   * settling, passed, or no CI source on this controller. The signature is computed from the failed jobs' names.
+   */
+  private async readCiFailure(ledger: FollowUpLedger, headSha: string, now: Date): Promise<CiFailure | undefined> {
+    const source = this.dependencies.followUps?.ci;
+    if (source === undefined) return undefined;
+    const runs = await source.listHeadRuns({ repository: ledger.repository, branch: ledger.branch, head_sha: headSha });
+    const state = ciStateOf(runs, { branch: ledger.branch, head_sha: headSha, now });
+    if (state.kind !== "failed") return undefined;
+    const jobs: FailedCiJob[] = [];
+    for (const run of state.runs) jobs.push(...await source.listFailedJobs({ repository: ledger.repository, run_id: run.id }));
+    // A failed run whose jobs all succeeded on their latest attempt still counts, by its workflow name alone.
+    const named = jobs.length > 0 ? jobs : state.runs.map((run) => ({ workflow: run.name, job: "" }));
+    return { head_sha: headSha, run_ids: state.runs.map((run) => run.id), signature: ciSignature(named) };
+  }
+
+  /** The `ci` findings of a CI follow-up: at most MAX_FOLLOW_UP_CI_JOBS failed jobs, each with its log tail. */
+  private async readCiFindings(repository: string, trigger: FollowUpCiTrigger): Promise<FollowUpFinding[]> {
+    const source = this.dependencies.followUps?.ci;
+    if (source === undefined) return [];
+    const jobs: FailedCiJob[] = [];
+    for (const runId of trigger.run_ids) jobs.push(...await source.listFailedJobs({ repository, run_id: runId }));
+    const findings: FollowUpFinding[] = [];
+    for (const job of selectCiJobs(jobs)) {
+      // A log that cannot be read is said so; the job name and the verify commands may still be enough to fix it.
+      const tail = await source.readJobLogTail({ repository, job_id: job.job_id }).catch(() => undefined);
+      findings.push(ciFinding(job, tail));
+    }
+    return findings;
   }
 
   private warnFollowUp(message: string): void {
@@ -346,7 +397,7 @@ export class Controller {
   private async recordFollowUp(
     ledger: FollowUpLedger,
     pullRequest: PullRequestSnapshot,
-    decision: { event_ids: string[]; review_ids: number[]; max_usd: number },
+    decision: { event_ids: string[]; review_ids: number[]; ci?: FollowUpCiTrigger; max_usd: number },
   ): Promise<RunRecord> {
     const policy = this.dependencies.modelDataPolicy(ledger.repository);
     if (policy === undefined) throw new Error(`Dispatch refused: no model data policy for ${ledger.repository}`);
@@ -377,7 +428,11 @@ export class Controller {
         pull_request: { number: ledger.number, url: ledger.url },
         origin_run_id: ledger.origin_run_id,
         head_sha: pullRequest.head.sha,
-        trigger: { event_ids: [...decision.event_ids], review_ids: [...decision.review_ids] },
+        trigger: {
+          event_ids: [...decision.event_ids],
+          review_ids: [...decision.review_ids],
+          ...(decision.ci === undefined ? {} : { ci: { ...decision.ci, run_ids: [...decision.ci.run_ids] } }),
+        },
       },
       state: "queued",
       state_changed_at: startedAt,
@@ -451,9 +506,13 @@ export class Controller {
       await this.supersede(starting, "The pull request head moved before the follow-up started");
       return;
     }
-    const findings = await pullRequests.readReviewFindings(repository, followUp.pull_request.number, followUp.trigger.review_ids);
+    const reviewFindings = followUp.trigger.review_ids.length === 0
+      ? []
+      : await pullRequests.readReviewFindings(repository, followUp.pull_request.number, followUp.trigger.review_ids);
+    const ciFindings = followUp.trigger.ci === undefined ? [] : await this.readCiFindings(repository, followUp.trigger.ci);
+    const findings = [...reviewFindings, ...ciFindings];
     if (findings.length === 0) {
-      await this.supersede(starting, "The triggering reviews no longer request changes");
+      await this.supersede(starting, "The triggering reviews no longer request changes and no failed CI job is left");
       return;
     }
     const withFindings: RunRecord = { ...starting, request: { ...request, follow_up: { ...request.follow_up, findings } } };
@@ -1247,7 +1306,7 @@ export class Controller {
       await pullRequests.commentOnPullRequest(
         repository,
         number,
-        ["autopilot follow-up のレビューへの対応", ...reviewLevel].join("\n\n"),
+        ["autopilot follow-up の対応 (レビューと CI の失敗)", ...reviewLevel].join("\n\n"),
         replyKey(record.run_id, "reviews"),
       );
     }

@@ -1,7 +1,8 @@
-import type { RunRequest } from "@aidd-autopilot/contracts";
+import { createHash } from "node:crypto";
+import { MAX_FOLLOW_UP_CI_JOBS, MAX_FOLLOW_UP_FINDING_BODY, type RunRequest } from "@aidd-autopilot/contracts";
 import type { RunRecord } from "./run-record.js";
 
-export { MAX_FOLLOW_UP_FINDING_BODY, MAX_FOLLOW_UP_FINDINGS } from "@aidd-autopilot/contracts";
+export { MAX_FOLLOW_UP_CI_JOBS, MAX_FOLLOW_UP_FINDING_BODY, MAX_FOLLOW_UP_FINDINGS } from "@aidd-autopilot/contracts";
 
 /** One finding a follow-up run is asked to address, as pinned into its request. */
 export type FollowUpFinding = NonNullable<RunRequest["follow_up"]>["findings"][number];
@@ -10,6 +11,8 @@ export type FollowUpFinding = NonNullable<RunRequest["follow_up"]>["findings"][n
 export interface FollowUpPolicy {
   /** Start a follow-up on a trusted "changes requested" review. */
   review: boolean;
+  /** Start a follow-up on a failed GitHub Actions run on the pull request head. */
+  ci: boolean;
   max_runs_per_pull_request: number;
   max_usd_per_pull_request: number;
   max_consecutive_failures: number;
@@ -24,6 +27,7 @@ export const DEFAULT_FOLLOW_UP_POLL_INTERVAL_SECONDS = 300;
 export function defaultFollowUpPolicy(maxUsdPerTask: number): FollowUpPolicy {
   return {
     review: true,
+    ci: true,
     max_runs_per_pull_request: DEFAULT_FOLLOW_UP_MAX_RUNS,
     max_usd_per_pull_request: maxUsdPerTask,
     max_consecutive_failures: DEFAULT_FOLLOW_UP_MAX_CONSECUTIVE_FAILURES,
@@ -31,12 +35,12 @@ export function defaultFollowUpPolicy(maxUsdPerTask: number): FollowUpPolicy {
   };
 }
 
-export type FollowUpHaltReason = "max_runs" | "budget" | "consecutive_failures" | "head_mismatch";
+export type FollowUpHaltReason = "max_runs" | "budget" | "consecutive_failures" | "head_mismatch" | "ci_repeated";
 
 /** One follow-up run the ledger knows about. `outcome` is set once, when the run is seen terminal. */
 export interface FollowUpLedgerRun {
   run_id: string;
-  /** Trigger events the run took (`review:<id>`). A superseded run gives its events back. */
+  /** Trigger events the run took (`review:<id>`, `ci:<head sha>`). A superseded run gives its events back. */
   event_ids: string[];
   outcome?: "succeeded" | "failed" | "superseded";
   consumed_usd?: number;
@@ -60,7 +64,13 @@ export interface FollowUpLedger {
   runs: FollowUpLedgerRun[];
   /** Idempotency keys of the halt and conflict comments already posted. */
   notified: string[];
-  consecutive_failures: { run: number };
+  /**
+   * `run`: follow-ups that ended blocked or failed in a row. `ci`: how many times in a row the same CI failure
+   * (by signature) came back on a new head after a CI follow-up.
+   */
+  consecutive_failures: { run: number; ci?: number };
+  /** The signature of the CI failure the last CI follow-up took. */
+  last_ci_signature?: string;
   halted?: { reason: FollowUpHaltReason; at: string };
   closed?: { at: string };
   last_polled_at?: string;
@@ -138,11 +148,18 @@ export function reconcileLedger(ledger: FollowUpLedger, records: readonly RunRec
   let changed = false;
   const runs = ledger.runs.map((run) => ({ ...run, event_ids: [...run.event_ids] }));
   let failures = ledger.consecutive_failures.run;
+  let lastCiSignature = ledger.last_ci_signature;
+  let ciRepeats = ledger.consecutive_failures.ci;
   for (const record of followUpRecordsOf(ledger, records)) {
     let entry = runs.find((run) => run.run_id === record.run_id);
     if (entry === undefined) {
       entry = { run_id: record.run_id, event_ids: [...(record.follow_up?.trigger.event_ids ?? [])] };
       runs.push(entry);
+      const ci = record.follow_up?.trigger.ci;
+      if (ci !== undefined) {
+        lastCiSignature = ci.signature;
+        ciRepeats = ci.repeats;
+      }
       changed = true;
     }
     if (entry.outcome !== undefined || !isTerminal(record.state) || record.pending_notice !== undefined) continue;
@@ -153,7 +170,12 @@ export function reconcileLedger(ledger: FollowUpLedger, records: readonly RunRec
     changed = true;
   }
   if (!changed) return ledger;
-  return { ...ledger, runs, consecutive_failures: { ...ledger.consecutive_failures, run: failures } };
+  return {
+    ...ledger,
+    runs,
+    consecutive_failures: { ...ledger.consecutive_failures, run: failures, ...(ciRepeats === undefined ? {} : { ci: ciRepeats }) },
+    ...(lastCiSignature === undefined ? {} : { last_ci_signature: lastCiSignature }),
+  };
 }
 
 /** Events a non-superseded follow-up already took. They never start another run. */
@@ -184,7 +206,7 @@ export type FollowUpDecision =
   /** GitHub has not computed mergeability yet; the next tick asks again. */
   | { kind: "wait" }
   | { kind: "conflict"; key: string }
-  | { kind: "dispatch"; event_ids: string[]; review_ids: number[]; max_usd: number };
+  | { kind: "dispatch"; event_ids: string[]; review_ids: number[]; ci?: FollowUpCiTrigger; max_usd: number };
 
 /**
  * Decides what one polled pull request needs, in the design's order: closed, head mismatch, new trusted
@@ -199,6 +221,8 @@ export function decideFollowUp(input: {
   committedUsd: number;
   /** The per-task budget a single run may use at most. */
   taskMaxUsd: number;
+  /** A settled CI failure on the current head, or undefined when there is none (passed, pending, or not read). */
+  ci?: CiFailure;
 }): FollowUpDecision {
   const { ledger, pullRequest, policy } = input;
   if (pullRequest.state !== "open" || pullRequest.merged) return { kind: "close" };
@@ -208,7 +232,10 @@ export function decideFollowUp(input: {
   }
   const processed = processedEvents(ledger);
   const fresh = policy.review ? input.reviews.filter((review) => !processed.has(reviewEventId(review.id))) : [];
-  if (fresh.length === 0) return { kind: "idle" };
+  // One CI event per head sha: a failure on a head that already had a follow-up never starts another.
+  const ci = policy.ci && input.ci !== undefined && input.ci.head_sha === pullRequest.head.sha
+    && !processed.has(ciEventId(input.ci.head_sha)) ? input.ci : undefined;
+  if (fresh.length === 0 && ci === undefined) return { kind: "idle" };
   if (pullRequest.mergeable_state === "unknown") return { kind: "wait" };
   if (pullRequest.mergeable_state === "dirty") {
     return { kind: "conflict", key: `follow-up-conflict:${ledger.repository}#${ledger.number}:${pullRequest.head.sha}:${pullRequest.base.sha}` };
@@ -218,8 +245,155 @@ export function decideFollowUp(input: {
   const remaining = policy.max_usd_per_pull_request - input.committedUsd;
   if (remaining <= 0) return { kind: "halt", reason: "budget" };
   if (ledger.consecutive_failures.run >= policy.max_consecutive_failures) return { kind: "halt", reason: "consecutive_failures" };
+  let trigger: FollowUpCiTrigger | undefined;
+  if (ci !== undefined) {
+    const repeats = ledger.last_ci_signature === ci.signature ? (ledger.consecutive_failures.ci ?? 0) + 1 : 0;
+    if (repeats >= policy.max_consecutive_failures) return { kind: "halt", reason: "ci_repeated" };
+    trigger = { head_sha: ci.head_sha, run_ids: [...ci.run_ids], signature: ci.signature, repeats };
+  }
   const ids = fresh.map((review) => review.id).sort((first, second) => first - second);
-  return { kind: "dispatch", event_ids: ids.map(reviewEventId), review_ids: ids, max_usd: Math.min(input.taskMaxUsd, remaining) };
+  return {
+    kind: "dispatch",
+    event_ids: [...ids.map(reviewEventId), ...(trigger === undefined ? [] : [ciEventId(trigger.head_sha)])],
+    review_ids: ids,
+    ...(trigger === undefined ? {} : { ci: trigger }),
+    max_usd: Math.min(input.taskMaxUsd, remaining),
+  };
+}
+
+/** A failed GitHub Actions run, as the adapter read it. `name` is the workflow name: untrusted text. */
+export interface CiRun {
+  id: number;
+  name: string;
+  head_sha: string;
+  head_branch: string;
+  status: string;
+  conclusion: string | null;
+  created_at: string;
+}
+
+/** A failed job of a failed run. Names are untrusted text. */
+export interface FailedCiJob {
+  job_id: number;
+  workflow: string;
+  job: string;
+  conclusion: "failure" | "timed_out";
+}
+
+/** GitHub Actions, read with the controller's actions:read permission. Only GitHub Actions is followed. */
+export interface CiSource {
+  /** The workflow runs of `head_sha` on `branch`, any status and event. */
+  listHeadRuns(input: { repository: string; branch: string; head_sha: string }): Promise<CiRun[]>;
+  /** The latest attempt's failed or timed-out jobs of one run, with their workflow's name. */
+  listFailedJobs(input: { repository: string; run_id: number }): Promise<FailedCiJob[]>;
+  /** The end of a job's log, bounded by the adapter, or undefined when it could not be read. Untrusted text. */
+  readJobLogTail(input: { repository: string; job_id: number }): Promise<string | undefined>;
+}
+
+/** A settled CI failure on one head: every run of the head completed, and at least one failed or timed out. */
+export interface CiFailure {
+  head_sha: string;
+  run_ids: number[];
+  signature: string;
+}
+
+/** What a CI follow-up took, pinned into its RunRecord. */
+export interface FollowUpCiTrigger extends CiFailure {
+  /** How many times in a row this signature came back after a CI follow-up (0 for a new one). */
+  repeats: number;
+}
+
+/** Runs are judged only this long after the newest one was created, so a workflow that starts late is not missed. */
+export const CI_SETTLE_SECONDS = 120;
+
+export function ciEventId(headSha: string): string {
+  return `ci:${headSha}`;
+}
+
+export type CiState = { kind: "none" } | { kind: "pending" } | { kind: "failed"; runs: CiRun[] };
+
+/**
+ * Judges the CI of one head from its runs. Only each workflow's latest run counts (a re-run replaces the
+ * earlier one). Cancelled, skipped, and action_required are not failures. Pure.
+ */
+export function ciStateOf(runs: readonly CiRun[], input: { branch: string; head_sha: string; now: Date }): CiState {
+  const latest = new Map<string, CiRun>();
+  for (const run of runs) {
+    if (run.head_sha !== input.head_sha || run.head_branch !== input.branch) continue;
+    const current = latest.get(run.name);
+    if (current === undefined || run.id > current.id) latest.set(run.name, run);
+  }
+  const relevant = [...latest.values()];
+  if (relevant.length === 0) return { kind: "none" };
+  if (relevant.some((run) => run.status !== "completed")) return { kind: "pending" };
+  const newest = Math.max(...relevant.map((run) => Date.parse(run.created_at)));
+  if (!Number.isFinite(newest) || input.now.getTime() - newest < CI_SETTLE_SECONDS * 1000) return { kind: "pending" };
+  const failed = relevant.filter((run) => run.conclusion === "failure" || run.conclusion === "timed_out");
+  return failed.length === 0 ? { kind: "none" } : { kind: "failed", runs: failed.sort((first, second) => first.id - second.id) };
+}
+
+/** Identifies a CI failure by which jobs failed, so the same failure coming back after a fix is recognized. */
+export function ciSignature(jobs: readonly Pick<FailedCiJob, "workflow" | "job">[]): string {
+  const names = [...new Set(jobs.map((job) => `${job.workflow}/${job.job}`))].sort();
+  return createHash("sha256").update(names.join("\n")).digest("hex");
+}
+
+/** Bytes of a job's log tail kept for the prompt, before the finding's own bound. */
+export const CI_LOG_TAIL_CHARACTERS = 7000;
+const MAX_CI_NAME_CHARACTERS = 200;
+
+/**
+ * Credentials that CI logs can leak (GitHub does not mask every one). Replacing them lowers the chance of passing
+ * one to the model; it is not a boundary.
+ */
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /\bsk-ant-[A-Za-z0-9_-]{10,}/g,
+];
+
+export function redactSecrets(text: string): string {
+  return SECRET_PATTERNS.reduce((current, pattern) => current.replace(pattern, "[REDACTED]"), text);
+}
+
+function boundedName(name: string): string {
+  const characters = Array.from(name.replace(/[\u0000-\u001f\u007f]/g, " "));
+  return characters.length <= MAX_CI_NAME_CHARACTERS ? characters.join("") : `${characters.slice(0, MAX_CI_NAME_CHARACTERS - 1).join("")}…`;
+}
+
+/**
+ * One failed job as a `ci` finding: the workflow and job names and the redacted end of its log, bounded to the
+ * finding contract. Everything in it is untrusted; the workflow sanitizes it again before it enters a prompt.
+ */
+export function ciFinding(job: FailedCiJob, logTail: string | undefined): FollowUpFinding {
+  const header = [
+    `Workflow: ${boundedName(job.workflow)}`,
+    `Job: ${boundedName(job.job)}`,
+    `Conclusion: ${job.conclusion}`,
+  ].join("\n");
+  let body: string;
+  if (logTail === undefined) {
+    body = `${header}\nLog: could not be read`;
+  } else {
+    const redacted = Array.from(redactSecrets(logTail));
+    const room = Math.min(CI_LOG_TAIL_CHARACTERS, MAX_FOLLOW_UP_FINDING_BODY - header.length - 40);
+    const tail = redacted.length <= room ? redacted.join("") : redacted.slice(redacted.length - room).join("");
+    body = `${header}\nLog (last part):\n${tail}`;
+  }
+  const characters = Array.from(body);
+  return {
+    id: `ci-${job.job_id}`,
+    kind: "ci",
+    body: characters.length <= MAX_FOLLOW_UP_FINDING_BODY ? body : characters.slice(0, MAX_FOLLOW_UP_FINDING_BODY).join(""),
+  };
+}
+
+/** At most MAX_FOLLOW_UP_CI_JOBS jobs, in run then job order. */
+export function selectCiJobs(jobs: readonly FailedCiJob[]): FailedCiJob[] {
+  return jobs.slice(0, MAX_FOLLOW_UP_CI_JOBS);
 }
 
 export function haltKey(ledger: Pick<FollowUpLedger, "repository" | "number">, reason: FollowUpHaltReason): string {
@@ -238,6 +412,8 @@ export function haltMessage(reason: FollowUpHaltReason, policy: FollowUpPolicy):
       return `follow-up run が ${policy.max_consecutive_failures} 回続けて失敗したため、${stop}`;
     case "head_mismatch":
       return `PR の head が autopilot の作った branch と一致しなくなったため、${stop}`;
+    case "ci_repeated":
+      return `同じ CI の失敗が follow-up run の後も ${policy.max_consecutive_failures} 回続いたため、${stop}`;
   }
 }
 

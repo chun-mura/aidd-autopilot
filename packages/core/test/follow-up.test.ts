@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  ciFinding,
+  ciSignature,
+  ciStateOf,
   decideFollowUp,
   defaultFollowUpPolicy,
+  haltMessage,
+  MAX_FOLLOW_UP_FINDING_BODY,
+  redactSecrets,
+  type CiFailure,
+  type CiRun,
   parseFollowUpDispositions,
   reconcileLedger,
   renderDisposition,
@@ -245,5 +253,104 @@ describe("renderDisposition", () => {
 
   it("names the fixing commits", () => {
     expect(renderDisposition({ finding_id: "f", status: "fixed", evidence: ["d".repeat(40)] })).toBe(`**fixed**: \`${"d".repeat(12)}\``);
+  });
+});
+
+describe("CI failures", () => {
+  const NOW = new Date("2026-11-30T12:00:00.000Z");
+  const BRANCH = "aidd/owner-repo-issue-7-run-1";
+  const settled = "2026-11-30T11:50:00.000Z";
+  const run = (id: number, extra: Partial<CiRun> = {}): CiRun => ({
+    id, name: "ci", head_sha: HEAD, head_branch: BRANCH, status: "completed", conclusion: "failure", created_at: settled, ...extra,
+  });
+  const state = (runs: CiRun[]) => ciStateOf(runs, { branch: BRANCH, head_sha: HEAD, now: NOW });
+  const failure = (extra: Partial<CiFailure> = {}): CiFailure => ({ head_sha: HEAD, run_ids: [9], signature: "sig-a", ...extra });
+  const decideCi = (input: { ledger?: FollowUpLedger; ci?: CiFailure; reviews?: number[]; ciEnabled?: boolean }) => decideFollowUp({
+    ledger: input.ledger ?? ledger(),
+    pullRequest: pullRequest(),
+    reviews: (input.reviews ?? []).map((id) => ({ id, author: "maintainer" })),
+    policy: { ...policy, ci: input.ciEnabled ?? true },
+    committedUsd: 0,
+    taskMaxUsd: 5,
+    ...(input.ci === undefined ? {} : { ci: input.ci }),
+  });
+
+  it("is failed only when every run of the head completed and one failed or timed out", () => {
+    expect(state([])).toEqual({ kind: "none" });
+    expect(state([run(9), run(10, { name: "lint", status: "in_progress", conclusion: null })])).toEqual({ kind: "pending" });
+    expect(state([run(9, { conclusion: "success" })])).toEqual({ kind: "none" });
+    expect(state([run(9, { conclusion: "cancelled" }), run(10, { name: "lint", conclusion: "skipped" }), run(11, { name: "x", conclusion: "action_required" })]))
+      .toEqual({ kind: "none" });
+    expect(state([run(9, { conclusion: "timed_out" })])).toMatchObject({ kind: "failed", runs: [{ id: 9 }] });
+  });
+
+  it("waits until the newest run is settled, and ignores runs of another head or branch", () => {
+    expect(state([run(9, { created_at: "2026-11-30T11:59:00.000Z" })])).toEqual({ kind: "pending" });
+    expect(state([run(9, { head_sha: "c".repeat(40) }), run(10, { head_branch: "main" })])).toEqual({ kind: "none" });
+  });
+
+  it("counts only each workflow's latest run, so a passing re-run replaces the failed one", () => {
+    expect(state([run(9), run(12, { conclusion: "success" })])).toEqual({ kind: "none" });
+    expect(state([run(12), run(9, { conclusion: "success" })])).toMatchObject({ kind: "failed", runs: [{ id: 12 }] });
+  });
+
+  it("signs a failure by its failed job names, in any order", () => {
+    const a = ciSignature([{ workflow: "ci", job: "test" }, { workflow: "ci", job: "lint" }]);
+    expect(ciSignature([{ workflow: "ci", job: "lint" }, { workflow: "ci", job: "test" }, { workflow: "ci", job: "lint" }])).toBe(a);
+    expect(ciSignature([{ workflow: "ci", job: "test" }])).not.toBe(a);
+  });
+
+  it("dispatches a fresh CI failure on the current head, once per head sha", () => {
+    expect(decideCi({ ci: failure() })).toEqual({
+      kind: "dispatch", event_ids: [`ci:${HEAD}`], review_ids: [], ci: { ...failure(), repeats: 0 }, max_usd: 5,
+    });
+    const taken = ledger({ runs: [{ run_id: "run-2", event_ids: [`ci:${HEAD}`], outcome: "succeeded", consumed_usd: 1 }] });
+    expect(decideCi({ ledger: taken, ci: failure() })).toEqual({ kind: "idle" });
+    expect(decideCi({ ci: failure({ head_sha: "c".repeat(40) }) })).toEqual({ kind: "idle" });
+    expect(decideCi({ ci: failure(), ciEnabled: false })).toEqual({ kind: "idle" });
+  });
+
+  it("takes a review and a CI failure into one run", () => {
+    expect(decideCi({ ci: failure(), reviews: [101] })).toMatchObject({ kind: "dispatch", event_ids: ["review:101", `ci:${HEAD}`], review_ids: [101] });
+  });
+
+  it("counts the same failure coming back after a CI follow-up, and halts at the limit", () => {
+    expect(decideCi({ ledger: ledger({ last_ci_signature: "sig-a" }), ci: failure() })).toMatchObject({ kind: "dispatch", ci: { repeats: 1 } });
+    expect(decideCi({ ledger: ledger({ last_ci_signature: "sig-b", consecutive_failures: { run: 0, ci: 1 } }), ci: failure() }))
+      .toMatchObject({ kind: "dispatch", ci: { repeats: 0 } });
+    expect(decideCi({ ledger: ledger({ last_ci_signature: "sig-a", consecutive_failures: { run: 0, ci: 1 } }), ci: failure() }))
+      .toEqual({ kind: "halt", reason: "ci_repeated" });
+    expect(haltMessage("ci_repeated", policy)).toContain("2 回続いた");
+  });
+
+  it("brings the CI signature back from a record the ledger missed", () => {
+    const record = followUpRecord("run-2", "running", {
+      follow_up: {
+        pull_request: { number: 12, url: "https://github.com/owner/repo/pull/12" }, origin_run_id: "run-1", head_sha: HEAD,
+        trigger: { event_ids: [`ci:${HEAD}`], review_ids: [], ci: { head_sha: HEAD, run_ids: [9], signature: "sig-a", repeats: 1 } },
+      },
+    });
+    expect(reconcileLedger(ledger(), [record])).toMatchObject({ last_ci_signature: "sig-a", consecutive_failures: { run: 0, ci: 1 } });
+  });
+
+  it("makes a bounded ci finding from the job names and the redacted end of the log", () => {
+    const job = { job_id: 77, workflow: "ci\nflow", job: "test", conclusion: "failure" as const };
+    const token = `ghp_${"x".repeat(36)}`;
+    const finding = ciFinding(job, `${"a".repeat(20_000)}\nerror: expected 1 ${token}`);
+    expect(finding).toMatchObject({ id: "ci-77", kind: "ci" });
+    expect(finding.body).toContain("Workflow: ci flow\nJob: test\nConclusion: failure\nLog (last part):\n");
+    expect(finding.body).toContain("error: expected 1 [REDACTED]");
+    expect(finding.body).not.toContain(token);
+    expect(Array.from(finding.body).length).toBeLessThanOrEqual(MAX_FOLLOW_UP_FINDING_BODY);
+    expect(ciFinding(job, undefined).body).toContain("Log: could not be read");
+    expect(ciFinding({ ...job, job: "j".repeat(500) }, "x").body).toContain(`Job: ${"j".repeat(199)}…`);
+  });
+
+  it("redacts private keys and common token forms", () => {
+    // Built at run time so the repository's secret scanner does not see literal credentials in the test.
+    const key = ["-----BEGIN RSA ", "PRIVATE KEY-----\nabc\n-----END RSA ", "PRIVATE KEY-----"].join("");
+    const aws = ["AK", "IA", "ABCDEFGHIJKLMNOP"].join("");
+    expect(redactSecrets(`${key} ${aws} ${["xo", "xb-1234567890-abc"].join("")} ${["sk-", "ant-abcdefghijkl"].join("")}`))
+      .toBe("[REDACTED] [REDACTED] [REDACTED] [REDACTED]");
   });
 });

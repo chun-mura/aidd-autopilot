@@ -172,12 +172,14 @@ describe("controller configuration", () => {
 
   it("defaults the follow-up policy from the task budget and validates a declared one", async () => {
     await expect(loadConfig(await configFile({ max_usd_per_task: 4 }))).resolves.toMatchObject({
-      followUp: { review: true, max_runs_per_pull_request: 3, max_usd_per_pull_request: 4, max_consecutive_failures: 2, poll_interval_seconds: 300 },
+      followUp: { review: true, ci: true, max_runs_per_pull_request: 3, max_usd_per_pull_request: 4, max_consecutive_failures: 2, poll_interval_seconds: 300 },
     });
     await expect(loadConfig(await configFile({ follow_up: { review: false, max_runs_per_pull_request: 1, poll_interval_seconds: 60 } })))
       .resolves.toMatchObject({ followUp: { review: false, max_runs_per_pull_request: 1, poll_interval_seconds: 60 } });
     await expect(loadConfig(await configFile({ follow_up: { max_runs_per_pull_request: 0 } }))).rejects.toThrow("follow_up.max_runs_per_pull_request");
-    await expect(loadConfig(await configFile({ follow_up: { ci: true } }))).rejects.toThrow("follow_up has unknown key: ci");
+    await expect(loadConfig(await configFile({ follow_up: { ci: false } }))).resolves.toMatchObject({ followUp: { ci: false, review: true } });
+    await expect(loadConfig(await configFile({ follow_up: { ci: "yes" } }))).rejects.toThrow("follow_up.ci must be a boolean");
+    await expect(loadConfig(await configFile({ follow_up: { checks: true } }))).rejects.toThrow("follow_up has unknown key: checks");
   });
 
   it("rejects unknown top-level configuration keys", async () => {

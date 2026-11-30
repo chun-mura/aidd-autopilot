@@ -213,7 +213,7 @@ describe("resolveRepositoryConfig setup", () => {
 });
 
 describe("resolveRepositoryConfig follow_up", () => {
-  const hostFollowUp = { review: true, max_runs_per_pull_request: 3, max_usd_per_pull_request: 10, max_consecutive_failures: 2, poll_interval_seconds: 300 };
+  const hostFollowUp = { review: true, ci: true, max_runs_per_pull_request: 3, max_usd_per_pull_request: 10, max_consecutive_failures: 2, poll_interval_seconds: 300 };
 
   it("leaves follow_up out when the repository declares none, so the host policy applies", () => {
     expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, hostFollowUp, snapshot: present({ schema_version: 1 }) }))

@@ -90,6 +90,8 @@ export interface FollowUpRunState {
     /** Event ids the run took, such as `review:<id>`. Recorded here before the ledger, so a crash never loses them. */
     event_ids: string[];
     review_ids: number[];
+    /** The CI failure the run took: its head, failed runs, and signature. Absent for a review-only follow-up. */
+    ci?: { head_sha: string; run_ids: number[]; signature: string; repeats: number };
   };
   /** Set when the pull request head moved before launch: the run started nothing and its events are given back. */
   superseded?: true;
