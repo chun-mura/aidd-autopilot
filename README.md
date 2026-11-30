@@ -17,7 +17,7 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 - [前提](#前提)
 - [セットアップ](#セットアップ)
 - [使い方](#使い方)
-- [運用](#運用) (緊急停止・解除・image の検証・集計レポート・保持期間・認証情報の失効)
+- [運用](#運用) (緊急停止・解除・通知・image の検証・集計レポート・保持期間・認証情報の失効)
 - [設定項目 (config.json)](#設定項目-configjson)
 - [リポジトリ設定 (.aidd/autopilot.json)](#リポジトリ設定-aiddautopilotjson)
 - [実行の境界 (staged runner)](#実行の境界-staged-runner)
@@ -298,6 +298,42 @@ bin/aidd-autopilot controller resume
 - lock を取って検査したあと、同じ marker (`id`) であることを確かめてから削除する。
   検査の途中で別の停止が書かれた場合は拒否する
 
+### 通知 (Webhook)
+
+config.json に `notifications` を書くと、controller (host) が次のイベントを Webhook に POST する。
+Slack の Incoming Webhook にそのまま送れる JSON (`text`) に、構造化した `event` を添える。
+
+| イベント | いつ | 冪等の id |
+|---|---|---|
+| `needs_info` | run が質問を Issue に書いた | `<run_id>:needs_info` |
+| `blocked` | run または Issue が blocked になった (GitHub に通知が届いた後。GitHub が恒久的に拒否した場合も送る)。`reason_code` と、コードごとに決まった短い理由を付ける | `<run_id>:blocked`、run の無い Issue は `issue:<冪等キー>` |
+| `pull_request_created` | PR を作った | `<run_id>:pull_request_created` |
+| `split_proposed` | 分割を提案した (`pull_request_url` は設計書 PR)。設計書 PR では `pull_request_created` は送らない | `<run_id>:split_proposed` |
+| `emergency_stop` | `controller stop` が停止の処理を終えた。marker を書けなかったときも `marker_write_failed: true` を付けて送る (dispatch が止まっていない恐れがある) | `emergency_stop:<marker の id>` |
+| `emergency_resume` | `controller resume` が marker を消した | `emergency_resume:<marker の id>` |
+| `budget_cap_reached` | 期間の予算上限に達した (#28 が送る) | #28 が決める |
+
+`reason_code`: `workflow_blocked`・`workflow_failed` (workflow が止まった・失敗した)、`retry_exhausted`、`task_limit_exhausted`、
+`launch_failed`、`invalid_result`、`verification_failed` (ハーネスの検証が通らなかった)、`reconcile_failed`、`emergency_stop`、`question_limit`、`size_conflict`、`repository_config_invalid`。
+
+- 送る内容: repository、Issue と PR の番号・URL、状態、`reason_code`、controller が書いた固定の理由、run id、時刻。
+  Issue の本文・コメント・コード・PR の本文・モデルの出力・Issue に書いた block の文言・`stop --reason` の理由は送らない
+- Webhook の URL は秘密として扱う。config.json には書かず、`notifications.webhook_url_file` が指す owner-only のファイル
+  (controller の利用者が所有し、mode 0600 か 0400 の通常ファイル。symlink 不可) に1行で置く。`https` だけを受け付ける
+  (`http` は loopback だけ)。読み込みは送信のときで、ログ・RunRecord・成果物・エラーに URL を出さない。redirect は追わない
+- 配送は best effort。1回の試行は5秒で打ち切り、失敗したら1回だけ再試行する。それでも失敗したら
+  `data_directory/notifications/failures.jsonl` に時刻・event id・種類・エラーコード (`timeout`・`network`・`http_<status>`・`url_file_invalid`・`internal`)
+  だけを追記する。通知の失敗で run の遷移は止まらず、変わらない
+- 送れた id は `data_directory/notifications/sent/` に記録する。crash の後に同じ遷移がやり直されても二重に通知しない。
+  送れなかった id は、同じ遷移がやり直されたときに再送される
+- 通知は遷移を保存する直前に送る。Webhook が応答しないと、その遷移が最大で約10秒遅れる (tick と worker)
+- `controller stop` の間は通知を溜め、全 pass (container の削除と run の終了) の後に `emergency_stop` と一緒に並列で送る。
+  Webhook が遅くても停止は待たない。送信を待つのは合計15秒までで、残りは各試行の timeout で終わる
+- `prune` は cutoff より古い `sent/` の記録と `failures.jsonl` の行を消す
+- `dry-run` (shadow) は通知しない
+- 外部送信: Webhook の宛先には上記のメタデータ (リポジトリ名・Issue 番号・PR の URL など) が渡る。
+  送るのは controller (host) で、コンテナの egress allowlist は関係しない。宛先を決めるときは、このメタデータの外部送信として扱う
+
 ### image の検証 (`controller verify-images`)
 
 ```bash
@@ -367,6 +403,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 - 全 execution (retry を含む) の artifact と workspace の directory、run lock の file と worker のログを削除し、最後に RunRecord を削除する。
   途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
 - 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord
+- 通知の記録 (`notifications/sent/` と `failures.jsonl`) も cutoff より古いものを消す (出力の `notifications`)
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
 - 削除した run は `report` に出なくなる。先に `report` を取る (前節)
 
@@ -411,6 +448,8 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
+| notifications.webhook_url_file | (なし) | Webhook の URL を1行で置いたファイルの絶対パス。書くと通知が有効になる。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は送信のときに検査する。詳細は [通知 (Webhook)](#通知-webhook) |
+| notifications.events | 全イベント | 送るイベントの配列 (`needs_info`・`blocked`・`pull_request_created`・`split_proposed`・`emergency_stop`・`emergency_resume`・`budget_cap_reached`)。書くと、その種類だけを送る |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
 
@@ -431,6 +470,8 @@ config.json の値で動く。
 | setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
+| verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
+| verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
   runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
@@ -448,16 +489,39 @@ config.json の値で動く。
   書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
   pip の sdist の build は止まらない
 - `setup` を書かないリポジトリは、今と同じく lockfile があれば `npm ci --ignore-scripts` を実行する
-- 未知のキー、config.json の値を超える limits、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
+- 未知のキー、config.json の値を超える limits、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds`・`verify.timeout_seconds` の host 上限超え、
   64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
   default branch で直してから `aidd:run` を付け直す
-- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` は run request
+- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` と `verify` は run request
   (RunRecord の `request`) に残る。retry は読み直さない
 - 解決した `max_usd_by_size` は run request の `limits.max_usd_by_size` と RunRecord の `task_limits` に固定される。
   request の契約が増えたので、これを使う controller に更新するときも runner image を作り直す
 - この機能から run request に `workspace.base_branch` が加わった。runner も request を検証するため、
   **controller を更新するときは `scripts/build-image.sh` で runner image を作り直し、config.json の digest も更新する**
-  `setup` を足したあとも同じ。
+  `setup` と `verify` を足したあとも同じ。
+
+### ハーネス検証 (verify.commands)
+
+`verify.commands` を書いたリポジトリでは、実装のあとの検証をモデルに任せず、workflow 自身が実行する。
+
+- 実行場所は agent stage。workflow (uid 10001) が `sh -c <command>` を子プロセスとして、リポジトリの中で宣言順に動かす。
+  環境は agent stage が workflow に渡すもの (`setup` のキャッシュ変数を含む) と `CI=true` で、コマンドの環境変数に model token は入らない。
+  ただしコマンドは workflow と同じ uid で動くため、`/proc/<workflow の pid>/environ` (起動時の環境の写し) から token を読める。
+  これはモデルの Bash がもともとできることと同じである。stdin は空、network は agent stage と同じ (モデル API だけ)。
+  モデルはもともと同じ stage で任意のリポジトリのコードを動かせるため、新しい露出は増えない
+- 最初に 0 以外で終わったコマンド (時間切れを含む) で止める。そのコマンドの出力の末尾 8 KiB (ANSI エスケープと制御文字を除き、
+  ツール呼び出しの記法を無害化したもの) を、信頼しないデータとして修正フェーズ (implement のプロンプト) に渡し、全コマンドを最初から
+  実行し直す。実行は最大3回 (今の verify の上限と同じ)
+- 全コマンドが 0 で終わらない限り PR を作らない (`verification_failed` で `aidd:blocked`)。モデルの判定より優先する。
+  宣言したリポジトリでは、モデルによる verify フェーズは動かない
+- レビューのフェーズがコミットした場合は、そのコミットでもう一度だけ実行し、失敗すれば PR を作らない
+- 実行時間はモデルの費用に数えないが、タスクの `max_wall_clock_seconds` は消費する。残りが無いとき、または残り時間で短くした timeout でコマンドが打ち切られたときは、修正フェーズに入らず `verification_wall_clock_exhausted` で止める。
+  出力の末尾が 2 秒たっても閉じない (setsid した孫プロセスが握っている) 場合は、待たずに結果を返す
+- 結果は成果物 `harness_verification` に残る (試行ごとに、コマンド・終了コード・時間切れか・所要時間)。出力は成果物にも PR にも残さない
+- controller は PR 本文の末尾に固定書式の「## 検証」節を書く。宣言したコマンドと結果を、run request と `harness_verification` から組み立てる。
+  `harness_verification` が宣言と合わない、または最後の実行が全コマンド成功でなければ、run の結果が succeeded でも PR を作らずに止める
+- `verify` を書かないリポジトリは、今までどおりモデルが検証を判定する。PR 本文の「## 検証」節には、ハーネス検証が宣言されていないことを書く
+- コマンドは作業ツリーを書き換えないこと。未追跡の生成物が残ると、レビュー後の clean 検査で `workspace_not_ready` になる
 
 ## 実行の境界 (staged runner)
 
@@ -469,7 +533,7 @@ run の label が付いたものを全部削除し、残数が 0 であること
 |---|---|---|---|
 | seed | なし | なし | 準備済みの base bundle (read-only) を workspace に展開する |
 | deps | 依存レジストリだけ (proxy 経由) | なし | `.aidd/autopilot.json` の `setup.commands` があればそれを順に実行する。無ければ lockfile がある場合だけ `npm ci --ignore-scripts` を実行する |
-| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く |
+| agent | モデル API だけ (proxy 経由) | model token (stdin で受け取り、claude の子プロセスにだけ渡す) | workflow を uid 10001 で実行し、結果を output volume に書く。`verify.commands` があれば workflow がここで実行する |
 | ingest | なし | なし | output volume を read-only で検査し、検証済みの成果物だけを quarantine に書く |
 | publish | GitHub だけ (proxy 経由) | その run の repository だけに効く Contents write の installation token (直前に発行し、stdin で受け取る) | 検証済みの bundle から、要求された branch への1つの refspec だけを push する |
 

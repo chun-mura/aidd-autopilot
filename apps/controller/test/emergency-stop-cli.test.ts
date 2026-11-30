@@ -3,10 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import type { NotificationEvent } from "@aidd-autopilot/core";
 import type { ControllerConfig } from "../src/config.js";
 import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js";
 import { testGitHubApp } from "../../../fixtures/github-app.js";
 import { clearEmergencyStop, readEmergencyStop, writeEmergencyStop } from "../src/emergency-stop.js";
+import { HoldingNotifier } from "../src/holding-notifier.js";
 import { runCli, withTickLock } from "../src/main.js";
 import { runLockPath, withRunLock } from "../src/run-worker.js";
 
@@ -393,5 +395,112 @@ describe("controller resume", () => {
 
     expect((await cli(["resume"], f, { countLabeledResources: async () => 0 })).exitCode).toBe(0);
     expect(await readEmergencyStop(f.directory)).toBeUndefined();
+  });
+});
+
+describe("emergency stop notifications", () => {
+  it("notifies the stop under the marker's id, without the operator's reason, and the resume of that stop", async () => {
+    const f = await fixture([{ run_id: "live", state: "running", runner_cleanup_completed: false }]);
+    const events: NotificationEvent[] = [];
+    const notifier = new HoldingNotifier({ notify: async (event: NotificationEvent) => { events.push(event); } });
+    const withNotifier = { ...f, compose: () => ({ ...f.compose(), notifier }) };
+
+    expect((await cli(["stop", "--reason", "token leak"], withNotifier)).exitCode).toBe(0);
+    expect((await cli(["stop", "--reason", "again"], withNotifier)).exitCode).toBe(0);
+    const marker = await readEmergencyStop(f.directory);
+    expect((await cli(["resume"], withNotifier, { countLabeledResources: async () => 0 })).exitCode).toBe(0);
+
+    // A repeated stop keeps the first marker, so its event repeats the same id and the notifier sends it once.
+    expect(events).toEqual([
+      { type: "emergency_stop", id: `emergency_stop:${marker!.id}`, occurred_at: "2026-11-28T10:00:00.000Z" },
+      { type: "emergency_stop", id: `emergency_stop:${marker!.id}`, occurred_at: "2026-11-28T10:00:00.000Z" },
+      { type: "emergency_resume", id: `emergency_resume:${marker!.id}`, occurred_at: "2026-11-28T10:00:00.000Z" },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("token leak");
+  });
+
+  it("still sends the held notifications and the stop when a pass throws", async () => {
+    const f = await fixture([
+      { run_id: "owned", state: "running", runner_cleanup_completed: false },
+      { run_id: "orphan", state: "running", runner_cleanup_completed: false },
+    ]);
+    const events: NotificationEvent[] = [];
+    const notifier = new HoldingNotifier({ notify: async (event: NotificationEvent) => { events.push(event); } });
+    const base = f.compose();
+    const controller = {
+      ...(base.controller as unknown as Record<string, unknown>),
+      stopRun: async (runId: string, reason: string) => {
+        await (base.controller as unknown as { stopRun: (id: string, why: string) => Promise<void> }).stopRun(runId, reason);
+        await notifier.notify({ type: "blocked", id: `${runId}:blocked`, occurred_at: "2026-11-28T10:00:00.000Z", repository: "owner/repo", issue_number: 1, run_id: runId, reason_code: "emergency_stop", reason: "Emergency stop" });
+      },
+    };
+    const worker = await holdRunLock(f, "owned");
+    // A tick holds the tick lock, so every pass runs without it and calls the hook first; the second pass throws.
+    let unblock: (() => void) | undefined;
+    const tick = withTickLock(f.directory, async () => { await new Promise<void>((resolve) => { unblock = resolve; }); });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    let passes = 0;
+
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], { ...f, compose: () => ({ ...base, controller: controller as never, notifier }) }, {
+        lockWaitMs: 5_000,
+        lockPollMs: 10,
+        stopHooks: { onWaitIteration: async () => { passes += 1; if (passes === 2) throw new Error("pass failed"); } },
+      });
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("pass failed");
+      expect(events.map((event) => event.type)).toEqual(["blocked", "emergency_stop"]);
+      expect(events[0]).toMatchObject({ run_id: "orphan" });
+    } finally {
+      unblock?.();
+      await tick;
+      await worker.release();
+    }
+  });
+
+  it("removes a worker-held run's containers and finalizes the others without waiting for a hanging webhook", async () => {
+    const f = await fixture([
+      { run_id: "owned", state: "running", runner_cleanup_completed: false },
+      { run_id: "orphan-1", state: "running", runner_cleanup_completed: false },
+      { run_id: "orphan-2", state: "retry_wait", runner_cleanup_completed: true },
+    ]);
+    // A container runtime that only logs its calls, so the test sees when stop reached the owned run's containers.
+    const runtimeLog = join(f.directory, "runtime.log");
+    const runtime = join(f.directory, "fake-docker");
+    await writeFile(runtime, `#!/bin/sh\necho "$@" >> '${runtimeLog}'\n`, { mode: 0o700 });
+    const config = { ...f.config, containerRuntime: runtime, containerRuntimeArgv0: "docker" };
+    const removalSeenAtNotify: boolean[] = [];
+    const hanging = {
+      notify: async () => {
+        removalSeenAtNotify.push(await readFile(runtimeLog, "utf8").then((text) => text.includes("ps"), () => false));
+        await new Promise(() => undefined);
+      },
+    };
+    const notifier = new HoldingNotifier(hanging, 50);
+    const base = f.compose();
+    // Like the real controller, a claimable run's block is notified while stop finalizes it.
+    const controller = {
+      ...(base.controller as unknown as Record<string, unknown>),
+      stopRun: async (runId: string, reason: string) => {
+        await (base.controller as unknown as { stopRun: (id: string, why: string) => Promise<void> }).stopRun(runId, reason);
+        await notifier.notify({ type: "blocked", id: `${runId}:blocked`, occurred_at: "2026-11-28T10:00:00.000Z", repository: "owner/repo", issue_number: 1, run_id: runId, reason_code: "emergency_stop", reason: "Emergency stop" });
+      },
+    };
+    const worker = await holdRunLock(f, "owned");
+
+    try {
+      const startedAt = Date.now();
+      const result = await cli(["stop", "--reason", "token leak"], { ...f, config, compose: () => ({ ...base, controller: controller as never, notifier }) }, { lockWaitMs: 60, lockPollMs: 10 });
+
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(JSON.parse(result.stdout)).toMatchObject({ pending_runs: ["owned"] });
+      expect(f.calls).toEqual(["stop:orphan-1:Emergency stop: token leak", "stop:orphan-2:Emergency stop: token leak"]);
+      expect(await readFile(runtimeLog, "utf8")).toContain("ps");
+      // Two blocks and the stop itself, all sent only after the owned run's containers were reached.
+      expect(removalSeenAtNotify).toEqual([true, true, true]);
+    } finally {
+      await worker.release();
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { link, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -13,6 +13,11 @@ export interface EmergencyStopMarker {
   id?: string;
   reason: string;
   stopped_at: string;
+}
+
+/** A stable id for one stop: the marker's id, or a digest of the marker when it has none. Notifications use it. */
+export function emergencyStopId(marker: Pick<EmergencyStopMarker, "id" | "reason" | "stopped_at">): string {
+  return marker.id ?? createHash("sha256").update(JSON.stringify([marker.reason, marker.stopped_at])).digest("hex").slice(0, 32);
 }
 
 /** The block message every run stopped by this marker carries. */
@@ -154,7 +159,8 @@ function errorCode(error: unknown): unknown {
 
 /**
  * Removes the marker only when nothing is left to undo: no unfinished run and no labeled Docker
- * resource. Without a marker there is nothing to resume.
+ * resource. Returns the id of the stop it removed (see emergencyStopId), or undefined when there was
+ * no marker and so nothing to resume.
  */
 export async function resumeController(input: {
   dataDirectory: string;
@@ -162,16 +168,31 @@ export async function resumeController(input: {
   countLabeledResources: () => Promise<number>;
   /** Test seam: runs after the last check, right before the marker is removed. */
   hooks?: { beforeRemoval?: () => Promise<void> };
-}): Promise<boolean> {
+}): Promise<string | undefined> {
   const validated = await readEmergencyStopText(input.dataDirectory);
-  if (validated === undefined) return false;
+  if (validated === undefined) return undefined;
   const unfinished = input.records.filter(isUnfinished).map((record) => record.run_id);
   if (unfinished.length > 0) throw new Error(`Resume refused: runs not finished: ${unfinished.join(", ")}`);
   const labeled = await input.countLabeledResources();
   if (labeled > 0) throw new Error(`Resume refused: ${labeled} labeled run resource(s) still exist`);
   await input.hooks?.beforeRemoval?.();
   await removeValidatedMarker(input.dataDirectory, validated);
-  return true;
+  return validatedStopId(validated);
+}
+
+/** The id of the marker resume removed. An unparsable marker is identified by a digest of its bytes. */
+function validatedStopId(text: string): string {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === "object" && parsed !== null) {
+      const { id, reason, stopped_at: stoppedAt } = parsed as Record<string, unknown>;
+      if (typeof id === "string") return id;
+      if (typeof reason === "string" && typeof stoppedAt === "string") return emergencyStopId({ reason, stopped_at: stoppedAt });
+    }
+  } catch {
+    // Handled below: an unparsable marker still has bytes to identify it by.
+  }
+  return createHash("sha256").update(text).digest("hex").slice(0, 32);
 }
 
 /**

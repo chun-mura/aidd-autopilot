@@ -23,6 +23,8 @@ export type RepositorySetup = NonNullable<RunRequest["setup"]>;
 
 /** The repository's resolved knowledge settings (Issue #30), before dispatch decides whether this run may propose. */
 export type RepositoryKnowledge = NonNullable<RunRequest["knowledge"]> & { max_open_pull_requests: number };
+/** The resolved harness verification pinned into the run request. Present only when the repository declares `verify`. */
+export type RepositoryVerify = NonNullable<RunRequest["verify"]>;
 
 export type ResolvedRepositoryConfig = {
   ok: true;
@@ -34,6 +36,7 @@ export type ResolvedRepositoryConfig = {
   setup?: RepositorySetup;
   /** Present only when the repository declares `knowledge`. */
   knowledge?: RepositoryKnowledge;
+  verify?: RepositoryVerify;
 };
 
 export type RepositoryConfigResolution =
@@ -53,6 +56,8 @@ export const HOST_SETUP_TIMEOUT_SECONDS = 900;
 /** Knowledge defaults (Issue #30). The knowledge phase may spend at most this share of the host task budget. */
 export const KNOWLEDGE_DEFAULTS = { paths: ["CLAUDE.md", "AGENTS.md"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5, max_open_pull_requests: 1 } as const;
 export const KNOWLEDGE_MAX_USD_SHARE = 0.2;
+/** The host's per-command timeout for harness verification. A repository may shorten it, never lengthen it. */
+export const HOST_VERIFY_TIMEOUT_SECONDS = 900;
 
 /** The subset of `git check-ref-format --branch` rules that can be checked without git. */
 export function isValidBranchName(name: string): boolean {
@@ -142,16 +147,27 @@ function resolveUnbounded(input: {
   }
   const setup = resolveSetup(declared.setup, errors);
   const knowledge = resolveKnowledge(declared.knowledge, hostLimits.max_usd, errors);
+  const verify = resolveVerify(declared.verify, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
-  const base = {
-    ok: true as const,
+  return {
+    ok: true,
     base_branch: declared.base_branch ?? snapshot.default_branch,
     limits,
     ...(maxConcurrentRuns === undefined ? {} : { max_concurrent_runs: maxConcurrentRuns }),
     blob_sha: file.blob_sha,
     ...(knowledge === undefined ? {} : { knowledge }),
+    ...(setup === undefined ? {} : { setup }),
+    ...(verify === undefined ? {} : { verify }),
   };
-  return setup === undefined ? base : { ...base, setup };
+}
+
+function resolveVerify(declared: RepositoryConfig["verify"], errors: string[]): RepositoryVerify | undefined {
+  if (declared === undefined) return undefined;
+  const timeout = declared.timeout_seconds ?? HOST_VERIFY_TIMEOUT_SECONDS;
+  if (timeout > HOST_VERIFY_TIMEOUT_SECONDS) {
+    errors.push(`/verify/timeout_seconds ${timeout} exceeds the host limit ${HOST_VERIFY_TIMEOUT_SECONDS}`);
+  }
+  return { commands: [...declared.commands], timeout_seconds: timeout };
 }
 
 /**

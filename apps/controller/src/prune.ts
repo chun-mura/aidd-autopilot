@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import type { RunRecord } from "@aidd-autopilot/core";
 import { isUnfinished } from "./emergency-stop.js";
 import { workspacePathFor } from "./run-paths.js";
+import { pruneNotifications } from "./webhook-notifier.js";
 
 // Retention for terminal runs. Deletes every execution's artifact and workspace directory, then the run's
 // RunRecord, once the record's last state change is older than the cutoff. The record goes last: if a
@@ -41,6 +42,8 @@ export interface PruneResult {
   kept_unreadable: number;
   /** Run ids that would be (dry run) or were (real run) deleted, per mode. */
   candidates: Array<{ mode: string; run_id: string; state_changed_at: string }>;
+  /** Notification sent-id markers and failure-log lines older than the cutoff that were (or would be) removed. */
+  notifications: { sent: number; failures: number };
 }
 
 type RecordView = Pick<RunRecord, "run_id" | "state" | "state_changed_at" | "runner_cleanup_completed" | "pending_notice"> & {
@@ -62,6 +65,7 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
     kept_unfinished: 0,
     kept_unreadable: 0,
     candidates: [],
+    notifications: { sent: 0, failures: 0 },
   };
   for (const mode of PRUNE_MODES) {
     const runsDirectory = join(options.dataDirectory, mode, "runs");
@@ -111,6 +115,7 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
       await rm(join(runsDirectory, name), { force: true });
     }
   }
+  result.notifications = await pruneNotifications({ dataDirectory: options.dataDirectory, cutoffMs, dryRun: options.dryRun });
   return result;
 }
 
