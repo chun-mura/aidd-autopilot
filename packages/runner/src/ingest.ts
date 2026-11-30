@@ -32,7 +32,10 @@ export interface IngestLimits {
   maxJsonDepth: number;
   maxJsonBytes: number;
   wallClockMs: number;
-  /** Glob-like patterns: `dir/**` (prefix) or an exact path. Matched case-insensitively. */
+  /**
+   * Glob-like patterns: `dir/**` (prefix) or an exact path, anchored at the repository root. A pattern whose first path
+   * component is `**` also matches the rest of the pattern below any directory. Matched case-insensitively.
+   */
   autoExecPaths: readonly string[];
 }
 
@@ -40,7 +43,8 @@ export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
   ".github/workflows/**",
   ".github/actions/**",
   ".gitmodules",
-  ".envrc",
+  // direnv loads the .envrc of whichever directory a shell enters, so a nested one runs too.
+  "**/.envrc",
   ".vscode/**",
   ".devcontainer/**",
   ".husky/**",
@@ -50,10 +54,11 @@ export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
   "lefthook.yml",
   ".lefthook.yml",
   // Claude Code project configuration: hooks, commands, agents, skills and MCP servers are loaded and run by the
-  // next session in the repository, on a developer's machine or in the next run's agent stage. Instruction
+  // next session in the repository, on a developer's machine or in the next run's agent stage. A session started
+  // in a subdirectory (a monorepo package) loads that directory's, so they are refused at any depth. Instruction
   // documents such as CLAUDE.md are only read and stay allowed.
-  ".claude/**",
-  ".mcp.json",
+  "**/.claude/**",
+  "**/.mcp.json",
   // The repository's own settings: only its owners change them, never an agent-authored pull request.
   ".aidd/autopilot.json",
 ];
@@ -511,9 +516,17 @@ export function matchesAnyPattern(path: string, patterns: readonly string[]): bo
   const lowered = path.toLowerCase();
   return patterns.some((pattern) => {
     const normalized = pattern.toLowerCase();
-    if (normalized.endsWith("/**")) return lowered.startsWith(normalized.slice(0, -2));
-    return lowered === normalized;
+    if (!normalized.startsWith("**/")) return matchesRootPattern(lowered, normalized);
+    // Try the rest of the pattern against the path and against every suffix that starts after a "/".
+    const rest = normalized.slice(3);
+    const segments = lowered.split("/");
+    return segments.some((_, index) => matchesRootPattern(segments.slice(index).join("/"), rest));
   });
+}
+
+function matchesRootPattern(path: string, pattern: string): boolean {
+  if (pattern.endsWith("/**")) return path.startsWith(pattern.slice(0, -2));
+  return path === pattern;
 }
 
 /** Rejects nesting deeper than `maxDepth` by scanning brackets outside strings, before any parse. */

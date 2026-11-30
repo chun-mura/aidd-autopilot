@@ -433,8 +433,36 @@ describe("ingestRun", () => {
     }
   });
 
+  it("rejects Claude Code configuration and direnv files in nested directories", async () => {
+    const run = await produceRun({
+      roots,
+      branchFiles: {
+        "packages/x/.claude/settings.json": "{}\n",
+        "apps/y/.mcp.json": "{}\n",
+        "packages/x/.envrc": "export A=1\n",
+        "packages/x/.vscode/tasks.json": "{}\n",
+      },
+    });
+
+    const reasons = reasonsOf(await expectReject(run));
+    expect(reasons).toContain("auto-exec-path:packages/x/.claude/settings.json");
+    expect(reasons).toContain("auto-exec-path:apps/y/.mcp.json");
+    expect(reasons).toContain("auto-exec-path:packages/x/.envrc");
+    // Patterns without the **/ prefix stay anchored at the repository root.
+    expect(reasons).not.toContain("auto-exec-path:packages/x/.vscode/tasks.json");
+  });
+
   it("accepts a change to instruction documents that Claude Code only reads", async () => {
-    const run = await produceRun({ roots, branchFiles: { "CLAUDE.md": "x\n", "AGENTS.md": "x\n", "docs/.claude-notes.md": "x\n" } });
+    const run = await produceRun({
+      roots,
+      branchFiles: {
+        "CLAUDE.md": "x\n",
+        "AGENTS.md": "x\n",
+        "packages/x/CLAUDE.md": "x\n",
+        "docs/.claude-notes.md": "x\n",
+        "docs/x.mcp.json": "{}\n",
+      },
+    });
 
     const report = await ingestRun(optionsFor(run));
 
