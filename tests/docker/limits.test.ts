@@ -48,13 +48,17 @@ describe.skipIf(!DOCKER_ENABLED)("resource limits on real Docker (AC-PRIV-003)",
 
   it("kills a memory hog with OOMKilled once the memory limit is reached", async () => {
     const name = `${runId}-oom`;
+    // dd fills one 256 MiB anonymous buffer in a single read, four times the limit, so the cgroup OOM killer fires
+    // within that read. A node hog took tens of MiB of the 64 MiB as its own file-backed pages, which stay
+    // reclaimable: near the limit the kernel can keep evicting and re-reading them instead of killing, and under a
+    // full Docker run (I/O contention) that thrashing could outlast the test timeout.
     const run = await docker([
       "run", "--name", name,
       "--label", `${RUN_ID_LABEL}=${runId}`,
       "--memory", "64m", "--memory-swap", "64m",
       "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-      "--entrypoint", "node", RUNNER_IMAGE,
-      "-e", "const a=[];while(true)a.push(Buffer.alloc(1<<20,1))",
+      "--entrypoint", "dd", RUNNER_IMAGE,
+      "if=/dev/zero", "of=/dev/null", "bs=256M", "count=1",
     ]);
     expect(run.exitCode).toBe(137);
     expect(await dockerOk(["inspect", "--format", "{{.State.OOMKilled}}", name])).toBe("true");
