@@ -139,6 +139,15 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   a git bundle, and the host never runs git inside the source workspace.
 - A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
   branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
+- A follow-up run (`kind: "follow_up"`) adds commits to an existing autopilot pull request. Only a pull request with a
+  ledger under `<data>/<mode>/pull-requests/` is one; the controller creates it before `markDone`. The trigger is a
+  "changes requested" review from `OWNER|MEMBER|COLLABORATOR` only, and the review text enters the prompt as delimited
+  untrusted data. Event ids are saved in the RunRecord before the ledger, so a crash between the two never starts the
+  same event twice. The run starts from the PR head pinned at dispatch; publish pushes fast-forward only, after checking
+  that the remote tip still equals that head (`branch-moved` otherwise), and never forces. Only a `succeeded` follow-up
+  is published; `blocked` and `no_changes` push nothing. Caps (runs, total budget, consecutive failures) and a merge
+  conflict comment once and start nothing. Follow-ups use the same stop, cleanup, reconcile, concurrency, and prune
+  paths as Issue runs; a ledger is pruned only after its pull request closed.
 - Declared `verify.commands` are run by the workflow itself in the agent stage, never by the model. The model token is
   not in a command's environment, but the commands run as the workflow's uid, so they can still read it from
   `/proc/<workflow pid>/environ` (the exec-time copy), as the model's own Bash already can. No pull request is opened unless the last run passed every declared command in order;

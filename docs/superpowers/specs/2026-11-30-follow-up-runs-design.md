@@ -62,7 +62,7 @@
 | branch | `request.workspace.branch` は既存の PR の branch (台帳の `branch`)。新しい branch を作らない | 所有者の決定 (同じ PR に commit を足す) |
 | push | publish stage は今の force でない push をそのまま使う。follow-up のときだけ、push の前に remote の `refs/heads/<branch>` を `git ls-remote` で読み、固定した head sha と一致することを確かめる。一致しなければ push せず、`branch-moved` で失敗にする | force でない push は、人が途中で同じ branch に push していても、新しい tip がその commit を含まなければ GitHub が拒否する。事前の確認は、拒否を待たずに理由を区別して PR に書くため。`--force-with-lease` は lease が合えば非 fast-forward も通すので使わない |
 | runner の token | #63 のとおり、publish の直前に repository 単位・contents:write の token を発行し、publish の後に失効させる。follow-up でも同じで、権限を足さない | App の token は branch 単位に絞れない。base branch への push は「PR 必須・bypass actor 空」の ruleset (release gate が確認済み) で防ぐ。publish stage のコードは request の branch 以外に push しない |
-| 変更が無い結果 | run-result の `status` に `no_changes` を足す (follow-up のときだけ許す)。bundle と publish を行わず、controller は返事だけを書く | 指摘が全部 rejected / deferred のときは commit が無いのが正しい。ingest の「commit が0件の succeeded は拒否」は `succeeded` について変えない |
+| 変更が無い結果 | run-result の `status` に `no_changes` を足す (follow-up のときだけ許す)。bundle と publish を行わず、controller は返事だけを書く。ingest の stage は起動する (下の「実装で変えたこと」) | 指摘が全部 rejected / deferred のときは commit が無いのが正しい。ingest の「commit が0件の succeeded は拒否」は `succeeded` について変えない |
 | 変更を求めない作者の review | `author_association` が OWNER / MEMBER / COLLABORATOR 以外、`state` が `CHANGES_REQUESTED` 以外、dismiss 済み、その reviewer の最新の review が `CHANGES_REQUESTED` でない (後で approve した) ものは数えない。対象の review の inline コメントは、同じ review id に属するもので、作者が同じ reviewer のものだけを渡す | 所有者の決定。信頼しない作者のコメントが、信頼できる review に紛れて入らないようにする |
 | CI の起動条件 | PR の先頭 sha について、`GET /repos/{o}/{r}/actions/runs?head_sha=<sha>` の run のうち head branch が PR の branch のものが、全部 `completed` になり、1つ以上の `conclusion` が `failure` または `timed_out`。`cancelled`・`skipped`・`action_required` は失敗に数えない。先頭の commit の push から 120 秒たつまで判断しない | CI が始まる前や途中で判断すると、失敗を取りこぼすか、同じ sha で2回起動する。全部終わってからなら、1つの sha で1回にまとまる |
 | CI ログ | worker が launch の直前に、失敗した job (各 workflow run の `jobs?filter=latest` で `conclusion` が失敗のもの) のログを `GET /repos/{o}/{r}/actions/jobs/{job_id}/logs` で取る。最大3 job。1 job あたり download は 5 MiB と 30 秒まで (超えたら打ち切り、末尾が取れないことを書く)。整形後に末尾 8 KiB、合計 24 KiB に切る | 下の「信頼しないデータの渡し方」と「CI ログの取得の上限」 |
@@ -136,8 +136,8 @@
 ### workflow (`packages/workflow-aidd`)
 
 - `request.kind === "follow_up"` のとき、triage と design を飛ばし、`follow-up` phase (新しいプロンプト `follow-up.md`) から始める。`follow-up` phase は信頼しないデータを読み、指摘の一覧 (controller が付けた finding id: `review-<review_id>`、`comment-<comment_id>`、`ci-<job_id>`) ごとに直すかどうかを決め、直すものは TDD で直して commit する。
-- その後は今の verify (宣言があれば #68 のハーネス検証、無ければモデルの verify) と review を通す。ハーネス検証が通らなければ PR に push しない (Issue の run と同じ)。
-- 成果物に `dispositions` (`ReviewDisposition[]`、`validateDispositions` で、controller が渡した finding id とちょうど一致することを確かめる) と `follow_up_summary` を足す。fixed の `evidence` は、この run が足した commit の sha に限る (controller が `base_sha..tip` に含まれることを確かめる)。
+- その後は今の verify (宣言があれば #68 のハーネス検証、無ければモデルの verify) と review を通す。ハーネス検証が通らなければ `blocked` になり、PR に push しない。controller も Issue の run と同じく `harness_verification` を確かめ、通っていない `succeeded` には返事を書かずに `verification_failed` で止める。
+- 成果物に `dispositions` (`ReviewDisposition[]`、`validateDispositions` で、controller が渡した finding id とちょうど一致することを確かめる) と `follow_up_summary` を足す。fixed の `evidence` は、この run が足した commit の sha に限る (workflow が `head_sha..HEAD` に含まれることを確かめ、完全な sha に直す。controller は書式と finding id を確かめる。下の「実装で変えたこと」)。
 - PR のタイトルと本文は書き換えない (`pr_title`・`pr_body` を要求しない)。
 
 ## 変更点
@@ -150,7 +150,7 @@
 | `packages/adapter-github` | `GitHubPullRequestSource` (上の port の実装。association・state・dismiss・reviewer ごとの最新状態の絞り込み、ログの取得の上限と redirect の制限)。#23 で #63 の `CONTROLLER_PERMISSIONS` に `actions: "read"` を足し、応答の permissions の完全一致の検査にも足す |
 | `packages/workflow-aidd` | `follow-up` phase とプロンプト、区切りと整形 (#68 の処理を共通化)、`dispositions` の検証、`no_changes` の返し方 |
 | `packages/runner` | `no_changes` を受け入れる (bundle を要求せず、publish しない)。ingest は `base` = 固定した head sha のまま今の検査をする (変更なし)。publish は follow-up のとき remote の先頭を確かめてから push する (`expectedRemoteTip`) |
-| `packages/platform-docker` | `StagedDockerRunner` が `no_changes` で ingest と publish の stage を起動しない。follow-up の publish stage に `expectedRemoteTip` を渡す |
+| `packages/platform-docker` | `StagedDockerRunner` が `no_changes` と follow-up の `blocked` で publish の stage を起動しない (ingest は起動する)。follow-up の publish stage に `expectedRemoteTip` を渡す |
 | `apps/controller` | `GitWorkspaceManager.prepare` が follow-up のとき PR の branch を fetch して sha を確かめる。台帳のファイル store。release gate の ruleset の検査対象に follow-up の base branch。ホスト config の `follow_up`。prune が `closed` の台帳を消す。`status` に follow-up の件数と止まった PR |
 | docs | README (follow-up の節、上限、止まった PR の戻し方、App の権限に actions:read (#23)、CI ログがモデル API に送られること)、CLAUDE.md (Runtime invariants、Egress and credentials の App の権限) |
 
@@ -194,7 +194,7 @@
 - **`npm run test:docker`** (stage container の入力と publish を変えるので必須。実行記録を verification ドキュメントに残す)
   - follow-up run の seed が PR の先頭から始まり、agent stage の commit を ingest が受理し、publish stage がローカルの bare remote の既存 branch に fast-forward で push する
   - publish の前に remote の branch を別の commit に進めておくと、push せずに `branch-moved` で終わる
-  - `no_changes` で ingest と publish の container が起動しない
+  - `no_changes` で ingest は結果を検証し、publish の container は起動しない
   - follow-up の agent stage の最中の stop で、container が消え、push されず、run が blocked になり、ラベル付きの資源が残らない
 - 検証のコマンド: `npm run typecheck`、`npm test`、`npm run test:e2e`、`npm run test:docker`、`scripts/check-home-paths.sh`、`scripts/check-vendor.sh`
 
@@ -216,6 +216,21 @@
 - CI ログが信頼しないデータとして区切られ、上限の中で渡ることを試験で確かめる
 - controller の App の権限に actions:read が入り、README に権限の変更手順がある
 - `npm test` / `npm run typecheck` / `npm run test:e2e` が通る
+
+## 実装で変えたこと (#22)
+
+実装 (#22 の PR) で、上の決定から次の3点を変えた。coordinator の承認済み。
+
+- **`no_changes` でも ingest の stage を起動する**: host は agent stage の出力を ingest の検証の後でしか読まない (CLAUDE.md の Runtime invariants)。status が `no_changes` だと分かるのは ingest の後なので、ingest を飛ばすと検証していない出力を読むことになる。ingest は `no_changes` に bundle があれば拒否する (`bundle-unexpected`)。runner は commit のある `no_changes` を `no_changes_with_commits` で `blocked` にする。
+- **follow-up の `blocked` は push しない**: Issue の run の `blocked` は、受理された bundle を WIP の branch として push する。follow-up の branch はレビュー中の PR なので、`succeeded` のときだけ push する。
+- **fixed の evidence を確かめるのは workflow**: controller は commit の一覧を持たないので、workflow が `head_sha..HEAD` の commit と照らし、7桁以上の接頭辞を完全な sha に直す。どの commit にも当たらない、または複数に当たる evidence は `follow_up_evidence_invalid` で `blocked` にする。controller は dispositions の書式と finding id の一致を確かめる。
+
+ほかに、実装で具体的にしたこと:
+
+- 台帳は `follow_up_run_ids`・`processed_events` の代わりに `runs: [{ run_id, event_ids, outcome?, consumed_usd? }]` を持つ。処理済みのイベントは superseded でない run の `event_ids` から求める。終端になった run は台帳に1回だけ数える。
+- #68 の `harness_verification` をそのまま使う。リポジトリの `verify` を follow-up の request にも固定し、出力の整形 (`sanitizeOutputTail`) は review の本文と同じ `sanitizeUntrustedText` を使う。
+- 指摘は 1 run あたり 100 件、本文は 1 件 8000 文字まで。
+- follow-up の review phase の `pr` は使わない (PR のタイトルと本文は書き換えない)。
 
 ## 設計のレビューで所有者が決めたこと (2026-11-30)
 

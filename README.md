@@ -211,13 +211,42 @@ triage の L だけでは止めない (設計を実施させ、分割の要否�
 
 設計は `docs/superpowers/specs/2026-11-17-split-child-issues-design.md`。
 
+### PR のレビューへの追従 (follow-up run)
+
+autopilot が作った PR に、信頼できる作者 (`OWNER`・`MEMBER`・`COLLABORATOR`) が「変更を求める」(Request changes) レビューを付けると、
+controller は同じ PR の branch に修正の commit を足す run (follow-up run) を起動する。ラベルやコメントの操作は要らない。
+
+- 対象は、controller が PR を作って成功にした時点で台帳 (`data_directory/production/pull-requests/<owner>__<repo>__<番号>.json`、owner-only) を作った PR だけ。
+  人が `aidd/` で始まる branch から作った PR は対象にならない
+- tick は台帳のある open の PR を、PR ごとに5分 (`follow_up.poll_interval_seconds`) おきに読む。reviewer ごとの最新の判断がまだ「変更を求める」の
+  review のうち、まだ扱っていないものがあれば起動する。その review 本文と、同じ reviewer が同じ review に付けた inline コメントだけを渡す
+- run は dispatch の時点の PR の先頭 (`head.sha`) から始まる。起動の直前に先頭が動いていれば何もせずに終わり (superseded)、次の polling で判断し直す。
+  push は fast-forward だけで、push の直前に remote の先頭が変わっていないことを確かめる。変わっていれば push しない (`branch-moved`)。force push はしない
+- 指摘ごとに fixed (直した commit の sha)・deferred・rejected と根拠を PR に返信する。inline コメントにはそのスレッドへ、review 本文への返事は PR へのコメント1件にまとめる
+- commit が要らなかった (全部 deferred か rejected) ときは push せず、返信だけを書く (`no_changes`)
+- `.aidd/autopilot.json` に `verify.commands` があれば、Issue の run と同じくハーネス検証を通す。通らなければ push しない
+- follow-up run が止まった (`blocked`・`failed`・質問) ときは PR にコメントする。Issue のラベルは変えない (`aidd:done` のまま)。
+  実行中は PR に `aidd:running` が付く
+- 上限: PR ごとに3回 (`max_runs_per_pull_request`)、合計 `max_usd_per_task` 分の予算 (`max_usd_per_pull_request`)、連続2回の失敗 (`max_consecutive_failures`)。
+  どれかに達すると PR にコメントを1回書き、その PR では以後起動しない
+- PR が base とコンフリクトしている (`mergeable_state` が `dirty`) ときは起動せず、人に解消を頼むコメントを書く (先頭と base の組み合わせごとに1回)
+- 止まった PR を再開するコマンドは無い。再開するには、その PR の台帳のファイルを消す (回数・予算・処理済みの review も消えるので、
+  消した後は既存の「変更を求める」review でも再び起動しうる)
+- review の本文と inline コメントは、作者が信頼できる場合も信頼しないデータとして区切ってモデルに渡す。モデル API に送られるので、
+  `repository_model_data_policies` の承認はこれも含めて行う
+- `controller status` に follow-up の件数と止まった PR が出る。`prune` は閉じた PR の台帳を消す
+- 緊急停止・cleanup・再起動時の引き継ぎ・並列実行の枠は Issue の run と同じに効く。dispatch の順は下記
+- CI の失敗への追従は別の Issue (#23) で、まだ入っていない
+
+設計は `docs/superpowers/specs/2026-11-30-follow-up-runs-design.md`。
+
 ### 実行時の挙動
 
 - tick は run の完了を待たない。空き枠 (`max_concurrent_runs` とリポジトリの `limits.max_concurrent_runs`) の分だけ
   dispatch し、run ごとに別プロセスの worker (`controller run-worker <run-id>`) を起動して返る。worker は run lock
   (`data_directory/production/locks/<run-id>.lock` への flock) を持ったまま、launch から PR・blocked までを進める
 - 枠を使うのは `queued`・`starting`・`running`・`collecting` の run と、worker が持つ run。dispatch の順は、
-  期限の来た `retry_wait` → 回答の付いた `aidd:needs-info` → `aidd:run` (Issue の作成日時の古い順、リポジトリをまたぐ)。
+  期限の来た `retry_wait` → 回答の付いた `aidd:needs-info` → follow-up run → `aidd:run` (Issue の作成日時の古い順、リポジトリをまたぐ)。
   リポジトリの上限で入らない Issue は飛ばし、他のリポジトリの Issue を入れる
 - 終わっていない RunRecord がある Issue は dispatch しない (ラベルの変更が失敗しても二重にならない)。tick 同士は tick lock で直列になる
 - worker が死んだ run (run lock が空いていて作業が残る run) は、次の tick が新しい worker に引き継ぐ。
@@ -404,6 +433,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
   途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
 - 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord
 - 通知の記録 (`notifications/sent/` と `failures.jsonl`) も cutoff より古いものを消す (出力の `notifications`)
+- follow-up の台帳は、PR が閉じて cutoff より古くなったものだけを消す (出力の `ledgers`)。open の PR の台帳は消さない
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
 - 削除した run は `report` に出なくなる。先に `report` を取る (前節)
 
@@ -448,6 +478,11 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
+| follow_up.review | true | `false` で、変更を求めるレビューでの follow-up run を止める ([PR のレビューへの追従](#pr-のレビューへの追従-follow-up-run)) |
+| follow_up.max_runs_per_pull_request | 3 | PR ごとの follow-up run の回数の上限 |
+| follow_up.max_usd_per_pull_request | `max_usd_per_task` | PR ごとの follow-up run の予算の合計 (USD)。1 run の予算は、タスクの上限と残りの小さい方 |
+| follow_up.max_consecutive_failures | 2 | follow-up run が続けて止まった・失敗した回数の上限 |
+| follow_up.poll_interval_seconds | 300 | PR ごとにレビューを読む間隔 |
 | notifications.webhook_url_file | (なし) | Webhook の URL を1行で置いたファイルの絶対パス。書くと通知が有効になる。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は送信のときに検査する。詳細は [通知 (Webhook)](#通知-webhook) |
 | notifications.events | 全イベント | 送るイベントの配列 (`needs_info`・`blocked`・`pull_request_created`・`split_proposed`・`emergency_stop`・`emergency_resume`・`budget_cap_reached`)。書くと、その種類だけを送る |
 
@@ -471,6 +506,10 @@ config.json の値で動く。
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 | verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
+| follow_up.review | | `false` でこのリポジトリの follow-up run を止める |
+| follow_up.max_runs_per_pull_request | | config.json の値以下 |
+| follow_up.max_usd_per_pull_request | | config.json の値以下 |
+| follow_up.max_consecutive_failures | | config.json の値以下 |
 | verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
