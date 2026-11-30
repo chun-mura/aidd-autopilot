@@ -33,6 +33,7 @@ interface FakeBehavior {
   agentStderr?: string;
   ingestVerdict?: "accept" | "reject";
   omitBundle?: boolean;
+  resultStatus?: RunResult["status"];
   missingRuntime?: boolean;
   teardownLeftover?: boolean;
   seedExitCode?: number;
@@ -242,7 +243,7 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
         await writeIngestReject(quarantine);
         return;
       }
-      await writeQuarantine(quarantine, "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
+      await writeQuarantine(quarantine, behavior.resultStatus ?? "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
         declareDenialArtifact: behavior.agentDeclaresDenialArtifact === true,
         ...(behavior.agentClaimsDenialCount === undefined ? {} : { claimedDenialCount: behavior.agentClaimsDenialCount }),
       });
@@ -462,6 +463,26 @@ describe("StagedDockerRunner", () => {
 
     expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
     expect(collected.artifacts.message).toContain("no verified branch bundle");
+  });
+
+  it("refuses a split_proposed result whose verified quarantine has no branch bundle", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { omitBundle: true, resultStatus: "split_proposed" } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("no verified branch bundle");
+  });
+
+  it("publishes the design branch of a split_proposed result", async () => {
+    const { launcher, docker, requestPath } = await fixture({ behavior: { resultStatus: "split_proposed" } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run);
+
+    expect(collected).toMatchObject({ status: "split_proposed" });
+    expect(docker.stageRuns("publish")).toHaveLength(1);
   });
 
   it("never publishes on a shadow run, even when the branch is accepted", async () => {

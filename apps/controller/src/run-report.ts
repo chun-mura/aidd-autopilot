@@ -62,8 +62,8 @@ export interface RunReport {
   attention: AttentionRun[];
 }
 
-const RUN_STATES: readonly RunState[] = ["queued", "starting", "running", "retry_wait", "collecting", "succeeded", "needs_info", "blocked", "failed"];
-const TERMINAL_STATES: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed"]);
+const RUN_STATES: readonly RunState[] = ["queued", "starting", "running", "retry_wait", "collecting", "succeeded", "needs_info", "blocked", "failed", "split_proposed"];
+const TERMINAL_STATES: ReadonlySet<RunState> = new Set(["succeeded", "needs_info", "blocked", "failed", "split_proposed"]);
 const CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const PHASE = /^[a-z][a-z0-9-]{0,63}$/;
 const REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;

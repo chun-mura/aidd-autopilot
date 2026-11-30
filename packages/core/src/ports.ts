@@ -38,6 +38,19 @@ export interface IssueSource {
   markBlocked(task: TaskRef, message: string, idempotencyKey: string): Promise<void>;
   publishPullRequest(task: TaskRef, input: PullRequestInput): Promise<string>;
   markDone(task: TaskRef, pullRequestUrl: string, idempotencyKey: string): Promise<void>;
+  /** Posts `comment` once per idempotency key, then sets the aidd:split-proposed state label. The adapter adds no text. */
+  markSplitProposed(task: TaskRef, comment: string, idempotencyKey: string): Promise<void>;
+}
+
+export type SplitTrigger = "review" | "size_label";
+
+/**
+ * The fixed texts of a split proposal. The workflow pack owns them (they name its commands); core passes
+ * only values it has validated, so no model text reaches GitHub through them.
+ */
+export interface SplitMessages {
+  pullRequest(input: { issue_number: number; doc_path: string }): { title: string; body: string };
+  comment(input: { issue_number: number; pull_request_url: string; doc_path: string; split_trigger: SplitTrigger }): string;
 }
 
 export interface PullRequestPolicySource {

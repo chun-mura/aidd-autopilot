@@ -52,8 +52,19 @@ const phaseCases: Array<{ phase: string; guard: (value: unknown) => boolean; val
   {
     phase: "design-review",
     guard: isDesignReviewArtifact,
-    valid: [{ critical: false, findings: [] }, { critical: true, findings: ["指摘"] }],
-    invalid: [{ critical: "no", findings: [] }, { critical: false }, { critical: false, findings: [1] }, { critical: false, findings: "none" }],
+    valid: [
+      { critical: false, findings: [], split_needed: false },
+      { critical: false, findings: [], split_needed: true },
+      { critical: true, findings: ["指摘"], split_needed: false },
+      { critical: true, findings: ["指摘"], split_needed: true },
+    ],
+    invalid: [
+      { critical: "no", findings: [], split_needed: false }, { critical: false, split_needed: false },
+      { critical: false, findings: [1], split_needed: false }, { critical: false, findings: "none", split_needed: false },
+      { critical: false, findings: [] }, { critical: false, findings: [], split_needed: "yes" },
+      { critical: true, findings: [], split_needed: "yes" },
+      { critical: true, findings: ["指摘"] },
+    ],
   },
   {
     phase: "design-fix",

@@ -146,7 +146,7 @@ describe("aiddWorkflow", () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/change.md" }),
-      "design-review-1": json({ critical: false, findings: [] }),
+      "design-review-1": json({ critical: false, findings: [], split_needed: false }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
       review: json({ findings: [], pr: { title: "T", body: "B" } }),
@@ -175,11 +175,11 @@ describe("aiddWorkflow", () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/change.md" }),
-      "design-review-1": json({ critical: true, findings: ["first"] }),
+      "design-review-1": json({ critical: true, findings: ["first"], split_needed: false }),
       "design-fix-1": json({ fixed: true }),
-      "design-review-2": json({ critical: true, findings: ["second"] }),
+      "design-review-2": json({ critical: true, findings: ["second"], split_needed: false }),
       "design-fix-2": json({ fixed: true }),
-      "design-review-3": json({ critical: true, findings: ["third"] }),
+      "design-review-3": json({ critical: true, findings: ["third"], split_needed: false }),
     });
 
     const result = await aiddWorkflow(request(executor), async () => undefined);
@@ -416,7 +416,7 @@ describe("design decision", () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "S", needs_design: true, design_reason: "公開APIの引数を変更", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/change.md" }),
-      "design-review-1": json({ critical: false, findings: [] }),
+      "design-review-1": json({ critical: false, findings: [], split_needed: false }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
       review: json({ findings: [], pr: { title: "T", body: "PR本文" } }),
@@ -620,9 +620,9 @@ describe("phase output schemas", () => {
     const executor = new ScriptedExecutor({
       triage: json({ ambiguous: false, questions: [], size: "M", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
       "design-generate": json({ doc_path: "docs/design/example.md" }),
-      "design-review-1": json({ critical: true, findings: ["指摘"] }),
+      "design-review-1": json({ critical: true, findings: ["指摘"], split_needed: false }),
       "design-fix-1": json({ fixed: true }),
-      "design-review-2": json({ critical: false, findings: [] }),
+      "design-review-2": json({ critical: false, findings: [], split_needed: false }),
       implement: json({ summary: "実装しました" }),
       "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
       review: json({ findings: [], pr: { title: "変更する (#7)", body: "PR本文" } }),
@@ -777,6 +777,115 @@ describe("artifact failure diagnostics", () => {
   });
 });
 
+describe("split proposal", () => {
+  const base = "a".repeat(40);
+
+  function designExecutor(review: Record<string, unknown>, size: "S" | "M" | "L" = "L", cost = 0): ScriptedExecutor {
+    return new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size, needs_design: true, design_reason: "変更の理由", summary: "変更する" }, cost),
+      "design-generate": json({ doc_path: "docs/design/large.md" }, cost),
+      "design-review-1": json(review, cost),
+      implement: json({ summary: "実装しました" }),
+      "verify-1": json({ status: "pass", details: "tests passed", checks: ["npm test"] }),
+      review: json({ findings: [], pr: { title: "T", body: "B" } }),
+    });
+  }
+
+  it("stops after the design when the last design review says a split is needed", async () => {
+    const executor = designExecutor({ critical: false, findings: [], split_needed: true }, "M", 0.5);
+    const workspace = new ScriptedWorkspace();
+
+    const result = await aiddWorkflow(request(executor, workspace), async () => undefined);
+
+    expect(result.status).toBe("split_proposed");
+    expect(executor.phases).toEqual(["triage", "design-generate", "design-review-1"]);
+    expect(result.artifacts).toMatchObject({
+      branch: "aidd/issue-7",
+      doc_path: "docs/design/large.md",
+      split_trigger: "review",
+      total_cost: "1.5",
+    });
+    expect(workspace.designOnlyChecks).toEqual([{ cwd: "/work/repository", base, path: "docs/design/large.md" }]);
+  });
+
+  it("stops after the design for the aidd:size-L label", async () => {
+    const executor = designExecutor({ critical: false, findings: [], split_needed: false }, "S");
+    const labelled = { ...request(executor), task: { ...request(executor).task, size: "L" as const } };
+
+    const result = await aiddWorkflow(labelled, async () => undefined);
+
+    expect(result.status).toBe("split_proposed");
+    expect(result.artifacts.split_trigger).toBe("size_label");
+  });
+
+  it("names the review as the trigger when both the review and the label call for a split", async () => {
+    const executor = designExecutor({ critical: false, findings: [], split_needed: true });
+    const labelled = { ...request(executor), task: { ...request(executor).task, size: "L" as const } };
+
+    const result = await aiddWorkflow(labelled, async () => undefined);
+
+    expect(result.artifacts.split_trigger).toBe("review");
+  });
+
+  it("does not stop for triage's L alone", async () => {
+    const executor = designExecutor({ critical: false, findings: [], split_needed: false }, "L");
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.status).toBe("succeeded");
+    expect(executor.phases).toContain("implement");
+  });
+
+  it("blocks a final design review that omits split_needed", async () => {
+    const executor = designExecutor({ critical: false, findings: [] });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "invalid_design_review_1_artifact" } });
+  });
+
+  it("reads split_needed only from the final design review", async () => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", needs_design: true, design_reason: "変更の理由", summary: "変更する" }),
+      "design-generate": json({ doc_path: "docs/design/large.md" }),
+      "design-review-1": json({ critical: true, findings: ["first"], split_needed: false }),
+      "design-fix-1": json({ fixed: true }),
+      "design-review-2": json({ critical: false, findings: [], split_needed: true }),
+    });
+
+    const result = await aiddWorkflow(request(executor), async () => undefined);
+
+    expect(result.status).toBe("split_proposed");
+  });
+
+  it.each([
+    ["the change is not exactly the added design document", new ScriptedWorkspace({ designOnlyChange: false }), "docs/design/large.md"],
+    ["the design document no longer verifies", new ScriptedWorkspace({ designDocumentVerifiedAfter: 1 }), "docs/design/large.md"],
+    ["the design document is outside docs/design/", new ScriptedWorkspace(), "docs/large.md"],
+    ["the design document name has an upper-case letter", new ScriptedWorkspace(), "docs/design/Large.md"],
+  ])("blocks with design_doc_not_added when %s", async (_description, workspace, docPath) => {
+    const executor = new ScriptedExecutor({
+      triage: json({ ambiguous: false, questions: [], size: "M", needs_design: true, design_reason: "変更の理由", summary: "変更する" }),
+      "design-generate": json({ doc_path: docPath }),
+      "design-review-1": json({ critical: false, findings: [], split_needed: true }),
+    });
+
+    const result = await aiddWorkflow(request(executor, workspace), async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "design_doc_not_added" } });
+    expect(result.artifacts.split_trigger).toBeUndefined();
+  });
+
+  it("blocks with design_doc_not_added when the base commit is not known", async () => {
+    const executor = designExecutor({ critical: false, findings: [], split_needed: true });
+    const { baseSha: _baseSha, ...withoutBase } = request(executor);
+
+    const result = await aiddWorkflow(withoutBase, async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "design_doc_not_added" } });
+  });
+});
+
 async function runWithImplementOutput(implement: ModelExecution): Promise<{ result: { status: string }; events: Array<{ type: string; details?: unknown }> }> {
   const executor = new ScriptedExecutor({
     triage: json({ ambiguous: false, questions: [], size: "S", needs_design: false, design_reason: "変更の理由", summary: "変更する" }),
@@ -793,7 +902,16 @@ function externalFailureDetails(events: Array<{ type: string; details?: unknown 
 
 class ScriptedWorkspace implements WorkspaceVerifier {
   readonly published: Array<{ cwd: string; branch: string; repository: string }> = [];
-  constructor(private readonly state: { branch?: string; clean?: boolean; designDocumentVerified?: boolean } = {}) {}
+  readonly designOnlyChecks: Array<{ cwd: string; base: string; path: string }> = [];
+  private designDocumentChecks = 0;
+  constructor(private readonly state: {
+    branch?: string;
+    clean?: boolean;
+    designDocumentVerified?: boolean;
+    /** The design document verifies this many times, then fails. */
+    designDocumentVerifiedAfter?: number;
+    designOnlyChange?: boolean;
+  } = {}) {}
 
   async inspectLocal(input: { cwd: string; branch: string }) {
     return {
@@ -803,7 +921,14 @@ class ScriptedWorkspace implements WorkspaceVerifier {
   }
 
   async verifyDesignDocument(): Promise<boolean> {
+    this.designDocumentChecks += 1;
+    if (this.state.designDocumentVerifiedAfter !== undefined) return this.designDocumentChecks <= this.state.designDocumentVerifiedAfter;
     return this.state.designDocumentVerified ?? true;
+  }
+
+  async verifyDesignDocumentOnlyChange(input: { cwd: string; base: string; path: string }): Promise<boolean> {
+    this.designOnlyChecks.push(input);
+    return this.state.designOnlyChange ?? true;
   }
 }
 
@@ -818,6 +943,7 @@ function request(executor: ModelExecutor, workspace: WorkspaceVerifier = new Scr
     workspace: { branch: "aidd/issue-7", working_dir: "/work/repository" },
     executor,
     workspaceVerifier: workspace,
+    baseSha: "a".repeat(40),
     now: () => new Date("2026-08-01T00:00:00.000Z"),
   };
 }

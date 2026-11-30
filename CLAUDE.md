@@ -107,7 +107,7 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 - The runner parent owns event, manifest, and result finalization. `result.json` is the commit
   marker and refers to an immutable `manifest.<sha256>.json`.
 - Ingest validates the agent output in its own container and the host reads only verified,
-  size-bounded regular files. A zero-commit success and any change to an automatically executed
+  size-bounded regular files. A zero-commit success or split proposal and any change to an automatically executed
   path are rejected.
 - Every `RunRecord` pins workflow version, runner image digest, and adapter versions.
 - An emergency stop (`controller stop`) writes `emergency-stop.json` (with a unique `id`) before it touches any run,

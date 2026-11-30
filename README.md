@@ -189,7 +189,27 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 | `aidd:run` | 付けると自動で着手される |
 | `aidd:size-S` / `-M` / `-L` | 規模の指定。1つだけ併用する (大小文字は正規化)。model の triage より優先され、S の場合は triage が設計を要すると判定しても設計フェーズを省略する (その場合は PR 本文に固定の1文を追記する)。ラベルがない場合は triage の `needs_design` で設計の要否を決める。競合する size ラベルは fail closed になる |
 | `aidd:needs-info` | エージェントが質問した。リポジトリメンバーがコメントで回答すると自動で再開する |
+| `aidd:split-proposed` | 1本の PR には大きいと判定し、実装に入らずに止めた (下記「大きな Issue の分割」)。付いている間は `aidd:run` を付けても実行しない |
 | `aidd:blocked` | 詰まった。報告コメントと `data_directory/production/artifacts/<run-id>/` を確認し、対処後に `aidd:run` を付け直す |
+
+### 大きな Issue の分割
+
+設計を実施した run で、最後の design-review が分割を要すると判定した (`split_needed`。目安は変更ファイル5超、
+または独立してマージ可能な単位が2つ以上)、または `aidd:size-L` が付いている場合は、実装に入らずに止める。
+triage の L だけでは止めない (設計を実施させ、分割の要否はその design-review が判定する)。
+
+- controller はレビュー済みの設計書1ファイルだけの PR (`設計書: #<番号>`) を作り、親 Issue に固定文のコメントを付けて
+  `aidd:split-proposed` にする。子 Issue は自動で作らない
+- 人は設計書 PR をレビューしてマージし、コメントにある `/aidd:issue-split <設計書のパス> <番号>` を手元で実行して子 Issue を作り、
+  子に `aidd:run` を付ける。設計書は信頼できない Issue 本文から作られ、このコマンドで LLM に読まれるので、
+  変更が設計書1ファイルだけで指示文が無いことを確かめてからマージする
+- 分割せずに進める場合: `aidd:size-L` が理由なら `aidd:split-proposed` と `aidd:size-L` を外してから `aidd:run` を付ける。
+  design-review の判定が理由なら設計書 PR を閉じ、人が実装する (付け直しても同じ設計なら再び分割と判定される)
+- 設計書のブランチが設計書の新規追加1件だけでない場合 (他のファイルを含む、既存の設計書を書き換えただけ) は
+  `aidd:blocked` (`design_doc_not_added`) になる。agent と別のコンテナの ingest stage も、検証済みの bundle で同じこと
+  (どの commit も設計書以外に触れないこと) を確かめ、外れた branch は push しない
+
+設計は `docs/superpowers/specs/2026-11-17-split-child-issues-design.md`。
 
 ### 実行時の挙動
 
@@ -217,7 +237,7 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 | `bin/aidd-autopilot doctor [--offline]` | 前提ツールと本番 dispatch のゲートを全部検査し、項目ごとに直し方を出す |
 | `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
 | `bin/aidd-autopilot controller run-worker <run-id>` | tick が内部で起動する。1つの run を run lock の下で進める。手で起動する必要はない |
-| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・egress・image digest・output_size・データ分類・App の鍵・container runtime・image pin・host の資源) だけ確認する。workspace と GitHub 側も含めた全項目は `doctor` で確認する |
+| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed・split-proposed になった run を出す (split-proposed の理由欄は判定の理由と設計書 PR)。dispatch ゲートはローカルのもの (停止・egress・image digest・output_size・データ分類・App の鍵・container runtime・image pin・host の資源) だけ確認する。workspace と GitHub 側も含めた全項目は `doctor` で確認する |
 | `bin/aidd-autopilot controller status --json` | RunRecord の JSON 配列を出す (従来の出力と同じ) |
 | `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
 
@@ -300,6 +320,17 @@ dispatch (`tick` / `dry-run`) も、container を起動する前に同じ検査�
 rollback: 設定の `runner_image` / `proxy_image` を以前に固定した digest に戻し、`verify-images` が通ることを
 確かめる。設定を戻すだけで、コードは戻さない。ただし `workspace.base_branch` が入る前に build した runner image は
 新しい request を拒否するため、runner の digest をこの変更より前へ戻すときは controller も戻す。
+
+`split_proposed` を知らない版の controller へ戻すときは、先にその記録を退避する (旧版は未知の state の記録を読めない)。
+終端状態なので、退避しても進行中の処理は失われない:
+
+```bash
+cd "<data_directory>/production/runs"
+mkdir -p ../runs-split-proposed
+grep -l '"state": *"split_proposed"' -- *.json | xargs -I{} mv {} ../runs-split-proposed/
+```
+
+`split_proposed` を出す前の runner image (この変更より前の digest) へ戻すときは、controller も同じ時点に戻す。
 
 ### 集計レポート (`controller report`)
 

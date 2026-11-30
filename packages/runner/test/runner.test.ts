@@ -379,6 +379,18 @@ describe("runner CLI", () => {
     expect(JSON.parse(await readFile(join(outputDirectory, "result.json"), "utf8"))).toMatchObject({ status: "succeeded" });
   });
 
+  it("passes the pinned base commit to the workflow", async () => {
+    const { requestPath } = await writeRequest();
+    const outputDirectory = await makeTemporaryDirectory();
+    const workflow = await writeWorkflowProgram(`
+      const passed = process.env.AIDD_RUNNER_BASE_SHA === "a".repeat(40);
+      send("result", { ...validResult(request.run_id), status: passed ? "succeeded" : "blocked" });
+    `);
+
+    expect(await runCli(requestPath, workflow, { AIDD_RUNNER_ARTIFACT_DIR: outputDirectory })).toBe(0);
+    expect(JSON.parse(await readFile(join(outputDirectory, "result.json"), "utf8"))).toMatchObject({ status: "succeeded" });
+  });
+
   it("exits 2 for invalid request input", async () => {
     const directory = await makeTemporaryDirectory();
     const requestPath = join(directory, "request.json");
