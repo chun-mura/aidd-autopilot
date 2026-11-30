@@ -109,24 +109,25 @@ Claude Code に入れた aidd と、この Cursor 用プラグインは併用し
 
 ### Skills (利用者が呼ぶ。モデルからは自動起動しない)
 
-フラグ・条件分岐・処理の詳細は各 SKILL.md にある。例外として `autonomous-review` は Claude Code ではモデルも起動できるが、起動の前に `skill-gate.sh` が必ずユーザーに許可を求める (Cursor はモデルの起動を拒否する)。Codex の `allow_implicit_invocation: false` は、依頼の内容から skill を選んで暗黙に起動することを止めるだけで、モデルが SKILL.md をシェルで読んで従うことは止めない (codex-cli 0.163.0 で、`adr` を頼まれずに読んで従い、`gh pr create` の後の hook の案内から `autonomous-review` の SKILL.md を読んだ。#225)。そのため Codex では、`autonomous-review` の SKILL.md をシェルで読むコマンドを `skill-gate.sh` が拒否する (Codex は `ask` を扱えない)。手で打った `$aidd:autonomous-review` は Codex が本文を渡すので止まらない。拒否はコマンドの語がこの plugin の `skills/autonomous-review/SKILL.md` そのもの (glob・リンク・`~`・hook が知る環境変数・`cwd` と `workdir` からの相対パスを解決し、ファイルとして同じかで比べる) を指す場合だけで、同じディレクトリのほかのファイルやディレクトリ自体は通す (手で起動した run が使う)。`cd` の後の相対パス、実行時に組み立てるパス、引用符の連結・バックスラッシュ・ブレース展開、`grep -r` などによる中身の出力、Codex のキャッシュに残った古い版の SKILL.md は止めない。ほかの利用者起動の skill (`adr` など) は Codex ではモデルが読んで始めうる。Claude Code でも Bash でこの SKILL.md を読むと拒否される (Skill ツールの起動は従来どおり許可を求める)。`test-perspectives`・`design-doc`・`design-review` も、Claude Code と Cursor ではモデルが許可なしで起動できる。`issue-implement` と hook の案内がこの3つを使うよう指示しており、非対話のホストでも動かす必要があるため (#196)。Codex では `allow_implicit_invocation: false` のままなので、依頼の内容からこの3つを選んで起動する対象には入らない。ただし `$aidd:issue-implement` の手順がこの3つを指すと、モデルが SKILL.md を読んで従う (codex-cli 0.163.0 で実測、#205)。
+フラグ・条件分岐・処理の詳細は各 SKILL.md にある。例外として `autonomous-review` は Claude Code ではモデルも起動できるが、起動の前に `skill-gate.sh` が必ずユーザーに許可を求める (Cursor はモデルの起動を拒否する)。Codex の `allow_implicit_invocation: false` は、依頼の内容から skill を選んで暗黙に起動することを止めるだけで、モデルが SKILL.md をシェルで読んで従うことは止めない (codex-cli 0.163.0 で、`adr` を頼まれずに読んで従い、`gh pr create` の後の hook の案内から `autonomous-review` の SKILL.md を読んだ。#225)。そのため Codex では、`autonomous-review` の SKILL.md をシェルで読むコマンドを `skill-gate.sh` が拒否する (Codex は `ask` を扱えない)。手で打った `$aidd:autonomous-review` は Codex が本文を渡すので止まらない。拒否はコマンドの語がこの plugin の `skills/autonomous-review/SKILL.md` そのもの (glob・リンク・`~`・hook が知る環境変数・`cwd` と `workdir` からの相対パスを解決し、ファイルとして同じかで比べる) を指す場合だけで、同じディレクトリのほかのファイルやディレクトリ自体は通す (手で起動した run が使う)。`cd` の後の相対パス、実行時に組み立てるパス、引用符の連結・バックスラッシュ・ブレース展開、`grep -r` などによる中身の出力、Codex のキャッシュに残った古い版の SKILL.md は止めない。ほかの利用者起動の skill (`adr` など) は Codex ではモデルが読んで始めうる。Claude Code でも Bash でこの SKILL.md を読むと拒否される (Skill ツールの起動は従来どおり許可を求める)。`test-perspectives`・`design-doc`・`design-review` も、Claude Code と Cursor ではモデルが許可なしで起動できる。`issue-implement` と hook の案内がこの3つを使うよう指示しており、非対話のホストでも動かす必要があるため (#196)。Codex では `allow_implicit_invocation: false` のままなので、依頼の内容からこの3つを選んで起動する対象には入らない。ただし `$aidd:issue-implement` の手順がこの3つを指すと、モデルが SKILL.md を読んで従う (codex-cli 0.163.0 で実測、#205)。`knowledge-proposal` も、Claude Code と Cursor ではモデルが許可なしで起動できる。aidd-autopilot の headless の run のプロンプトが起動するため。質問をせず、ファイルを変えず、JSON を返すだけである。
 
 | Skill | 用途 | Claude Code | Codex | Cursor |
 |---|---|---|---|---|
-| [`design-review/`](skills/design-review/SKILL.md) | 設計や実装方針を多観点レビューする (深さ・差分再レビュー・外部情報源検証・STRIDE のフラグあり) | `/aidd:design-review` | `$aidd:design-review` | `/design-review` |
-| [`eval/`](skills/eval/SKILL.md) | design-review パイプラインの精度をゴールデンセットで測り、`impl` で実装レビューの同種・異種を、`compare` で design-review の構成と単体モデルを比べ、`branch` で design-review の条件付きの agent (プロジェクト固有観点・外部情報の検証・セキュリティ) の起動と判定を未見ケースで測り、`develop` で issue-implement を使い捨てのリポジトリで動かして実行後の状態で採点する (aidd リポジトリ自身で実行) | `/aidd:eval` | `$aidd:eval` | `/eval` |
-| [`autonomous-review/`](skills/autonomous-review/SKILL.md) | 差分を新しい文脈の独立レビュー・観点別レビュー・品質ゲート・リスク判定で検査し、自動マージ可否だけを判定する (push・PR作成・マージはしない) | `/aidd:autonomous-review` | `$aidd:autonomous-review` | `/autonomous-review` |
+| [`design-review/`](skills/design-review/SKILL.md) | 設計や実装方針を多観点レビューする (深さ・差分再レビュー・外部情報源検証・STRIDE のフラグあり)。設計書に「検討した案」の節があれば、候補が同じ案の言い換えでないか・採らなかった理由が比べた軸と合うかも見る | `/aidd:design-review` | `$aidd:design-review` | `/design-review` |
+| [`eval/`](skills/eval/SKILL.md) | design-review パイプラインの精度をゴールデンセットで測り、`impl` で実装レビューの同種 (`tests/eval/impl/methods.md` のモデルごと)・異種を、`compare` で design-review の構成と単体モデルを比べ、`branch` で design-review の条件付きの agent (プロジェクト固有観点・外部情報の検証・セキュリティ) の起動と判定を未見ケースで測り、`develop` で issue-implement を使い捨てのリポジトリで動かして実行後の状態で採点する (aidd リポジトリ自身で実行) | `/aidd:eval` | `$aidd:eval` | `/eval` |
+| [`autonomous-review/`](skills/autonomous-review/SKILL.md) | 差分を新しい文脈の独立レビュー (`codex exec` か新しい `claude -p`)・観点別レビュー・品質ゲート・リスク判定で検査し、自動マージ可否だけを判定する (push・PR作成・マージはしない) | `/aidd:autonomous-review` | `$aidd:autonomous-review` | `/autonomous-review` |
 | [`issue-split/`](skills/issue-split/SKILL.md) | 設計を独立マージ可能なPR単位に分割し、承認後に GitHub issue 化する | `/aidd:issue-split` | `$aidd:issue-split` | `/issue-split` |
 | [`issue-select/`](skills/issue-select/SKILL.md) | open issue から今着手できる分を選び、提案で止める | `/aidd:issue-select` | `$aidd:issue-select` | `/issue-select` |
 | [`retro/`](skills/retro/SKILL.md) | aidd 自身の資産を棚卸しし、利用側から還流した issue を集計して選ばれたものを反映する | `/aidd:retro` | `$aidd:retro` | `/retro` |
 | [`asset-audit/`](skills/asset-audit/SKILL.md) | 利用側の `.claude/`・`CLAUDE.md`・auto memory を棚卸しし、削除・改訂・修正の候補を出す | `/aidd:asset-audit` | `$aidd:asset-audit` | `/asset-audit` |
 | [`incident-retro/`](skills/incident-retro/SKILL.md) | セッションの事故を棚卸しし、再発防止の置き場を決める (知見の台帳・還流は既定で無効) | `/aidd:incident-retro` | `$aidd:incident-retro` | `/incident-retro` |
+| [`knowledge-proposal/`](skills/knowledge-proposal/SKILL.md) | aidd-autopilot の run の終わりに、その run の成果物を根拠に、次の run に効く知見を知識ファイル (`CLAUDE.md`・`AGENTS.md`・`docs/`) への追記案として JSON で返す (headless。質問しない・ファイルを変えない) | `/aidd:knowledge-proposal` | `$aidd:knowledge-proposal` | `/knowledge-proposal` |
 | [`adr/`](skills/adr/SKILL.md) | アーキテクチャ決定記録を `docs/adr/NNNN-<slug>.md` に作成する (1 ADR = 1 決定) | `/aidd:adr` | `$aidd:adr` | `/adr` |
-| [`design-doc/`](skills/design-doc/SKILL.md) | 要件から design-review の6観点に対応した設計書を生成し `docs/design/` に保存する | `/aidd:design-doc` | `$aidd:design-doc` | `/design-doc` |
+| [`design-doc/`](skills/design-doc/SKILL.md) | 要件から design-review の6観点に対応した設計書を生成し `docs/design/` に保存する。採否の判断が残る変更では、構造の違う候補を比べた「検討した案」も書く | `/aidd:design-doc` | `$aidd:design-doc` | `/design-doc` |
 | [`design-sync/`](skills/design-sync/SKILL.md) | 設計書と実装の乖離を検知し、status を最新化する | `/aidd:design-sync` | `$aidd:design-sync` | `/design-sync` |
-| [`doctor/`](skills/doctor/SKILL.md) | aidd/superpowers の導入状態・版の整合・hooks・Codex custom agents・利用側の sandbox 設定を診断する (`--hooks` で hook の動作も確かめる。`--assurance <qualification.json>` で明示選択した保証構成の主張ごとの状態を報告する) | `/aidd:doctor` | `$aidd:doctor` | `/doctor` |
+| [`doctor/`](skills/doctor/SKILL.md) | aidd/superpowers の導入状態・版の整合・hooks・Codex custom agents・利用側の sandbox 設定・`.aidd/` のコミット方針 (`.gitignore`) を診断する (`--hooks` で hook の動作も確かめる。`--assurance <qualification.json>` で明示選択した保証構成の主張ごとの状態を報告する) | `/aidd:doctor` | `$aidd:doctor` | `/doctor` |
 | [`infra-audit/`](skills/infra-audit/SKILL.md) | 利用側プロジェクトの静的解析・重複コード検出・多OS CI の導入状況を診断する | `/aidd:infra-audit` | `$aidd:infra-audit` | `/infra-audit` |
-| [`issue-implement/`](skills/issue-implement/SKILL.md) | issue 1本を着手ゲートから完了報告まで進める入口 (実装の中身は superpowers と既存資産に委ね、push・PR作成はしない。止まるたびに終了状態を `.aidd/issue-implement/<実行ID>/outcome.json` に残す。テスト観点・コードレビュー・必要な監査が終わっていなければ `done` にしない) | `/aidd:issue-implement` | `$aidd:issue-implement` | `/issue-implement` |
+| [`issue-implement/`](skills/issue-implement/SKILL.md) | issue 1本を着手ゲートから完了報告まで進める入口 (実装の中身は superpowers と既存資産に委ね、push・PR作成はしない。止まるたびに終了状態を `.aidd/issue-implement/<実行ID>/outcome.json` に残す。テスト観点・コードレビュー・必要な監査が終わっていなければ `done` にしない。画面・エントリポイントを足す・変える差分は起動確認の扱いを書く) | `/aidd:issue-implement` | `$aidd:issue-implement` | `/issue-implement` |
 | [`test-perspectives/`](skills/test-perspectives/SKILL.md) | 実装対象・変更差分からテスト観点を洗い出し、BVA/ECP 適用フラグを付ける (手法の導出は stdd) | `/aidd:test-perspectives` | `$aidd:test-perspectives` | `/test-perspectives` |
 
 ### Agents (サブエージェント定義)
@@ -160,7 +161,7 @@ Claude Code に入れた aidd と、この Cursor 用プラグインは併用し
 |---------|------|
 | [`session-start.sh`](hooks/scripts/session-start.sh) | SessionStart で資産の使いどころと不明点の確認指示を注入し、棚卸しの期限切れと superpowers 未導入を知らせる |
 | [`usage-log.sh`](hooks/scripts/usage-log.sh) | `/aidd:*` の起動回数と最終利用時刻を `~/.claude/aidd/usage.json` に記録する。モデルが Skill ツールで起動した回数は `model_counts` にも分けて記録する (プロンプト本文は記録しない) |
-| [`tool-reminder.sh`](hooks/scripts/tool-reminder.sh) | Bash の git / gh を1本で判定し、作業を失う git 操作・指名しないステージ・既定ブランチへの force push と削除・重複検索なしの `gh issue create` などを拒否し、テスト観点・日本語・レビュー証跡・コミット規約などを通知する |
+| [`tool-reminder.sh`](hooks/scripts/tool-reminder.sh) | Bash の git / gh を1本で判定し、作業を失う git 操作・指名しないステージ・既定ブランチへの force push と削除・重複検索なしの `gh issue create`・ホームディレクトリのパスを含むコミット・aidd が書く文書にローカルの一時パスを含むコミットなどを拒否し、テスト観点・日本語・レビュー証跡・コミット規約などを通知する |
 | [`skill-gate.sh`](hooks/scripts/skill-gate.sh) | モデルが `autonomous-review` を起動する前にユーザーの許可を求める (Cursor では SKILL.md の `Read` を、Codex と Claude Code では SKILL.md をシェルで読むコマンドを拒否する) |
 | [`write-guard.sh`](hooks/scripts/write-guard.sh) | 新規ファイルのうち sandbox で読めなくなる名前を拒否し、`.claude/` への新規資産には重なる aidd 資産を案内する (同名は拒否) |
 | [`harness-adapter.sh`](hooks/scripts/harness-adapter.sh) | Codex・Cursor の入力を既存スクリプトの形に揃えて呼び、返事を各ハーネスの形に戻す (判定ロジックは持たない) |
@@ -180,6 +181,7 @@ Claude Code に入れた aidd と、この Cursor 用プラグインは併用し
 | [`design-perspectives.md.template`](templates/design-perspectives.md.template) | `.aidd/design-perspectives.md` の出発点。可観測性・プロジェクト固有観点 (design-review の Agent 4 が読む) |
 | [`asset-overlap-prompt-hook.json.template`](templates/asset-overlap-prompt-hook.json.template) | 資産の重複を厳格に止めたい利用側向けの prompt 型 hook (既定では無効)。`scripts/generate-asset-index.py` が生成する |
 | [`assurance-claims.md.template`](templates/assurance-claims.md.template) | 明示選択の保証構成で、主張ごとの対象版・前提・証拠・限界・責任者・状態を記録する (規則は [保証条件と責任分担](docs/assurance/contract.md)。コピーしただけでは採用にならない) |
+| [`check-local-paths.sh`](templates/check-local-paths.sh) / [`check-local-paths.yml.template`](templates/check-local-paths.yml.template) | 追跡しているファイルのローカルの絶対パスを CI で止める検査と、利用側の GitHub Actions の雛形 (aidd 自身の CI も同じスクリプトを実行する) |
 | [`aidd-hook-log.sh`](templates/aidd-hook-log.sh) | 利用側の hook を包み、発火と失敗を `~/.claude/aidd/` 配下に記録するラッパー (`/aidd:asset-audit` が読む) |
 
 雛形ごとの使い方と制約は [templates/README.md](templates/README.md)。
@@ -222,6 +224,7 @@ Claude Code に入れた aidd と、この Cursor 用プラグインは併用し
 4. **重複禁止**: superpowers・reqd・estimate・uidd・stdd・グローバル資産と被る機能は作らず、ポインタのみ記載
 5. **受動ドキュメント禁止**: セッション中に効かせたい知見は docs でなく skills (自動トリガ) か hooks (強制) にする
 6. **パイプライン変更時の評価**: `skills/design-review/SKILL.md`・`agents/refuter.md`・`agents/design-arbiter.md`・`agents/security-reviewer.md`・`agents/reviewer.md` のプロンプトを変更するリリースは、リリース前に `/aidd:eval` を実行し結果を `tests/eval/results/` に残す (退行の検知はこの記録の比較でのみ可能)
+7. **ローカルの絶対パスを書かない**: コミットするファイルにローカルの絶対パス (`/Users/<名前>/` など) を書かない。公開リポジトリで開発者のユーザー名が公開されるため。CI が `templates/check-local-paths.sh` (利用側に配る雛形と同じファイル) で検査する (手元でも `bash templates/check-local-paths.sh` で実行できる)。実行の記録のように、ローカルのパスやユーザー名が混ざる出力をコミットするときは、`python3 scripts/redact-local-paths.py <ファイル>` で伏せ、`--check` で残っていないことを確かめる (`/aidd:eval` は抽出と凍結の前にこれを使う)
 
 ## 設計ドキュメント
 

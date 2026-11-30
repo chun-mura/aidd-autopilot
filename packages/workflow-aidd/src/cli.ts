@@ -1,4 +1,5 @@
 import { ClaudeCodeExecutor, takeModelCredential } from "./claude-executor.js";
+import { GitKnowledgeWriter } from "./git-knowledge-writer.js";
 import { GitWorkspaceVerifier } from "./git-workspace-verifier.js";
 import { runWorkflowProcess } from "./workflow.js";
 
@@ -11,4 +12,5 @@ process.exitCode = await runWorkflowProcess(
   process.stderr,
   new ClaudeCodeExecutor({ ...(modelCredential === undefined ? {} : { modelCredential }) }),
   new GitWorkspaceVerifier(),
+  new GitKnowledgeWriter(),
 );

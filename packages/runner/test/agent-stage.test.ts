@@ -93,6 +93,72 @@ describe("agent-stage branch bundle", () => {
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "verification_failed" } });
     await expect(access(join(artifactDirectory, "branch.bundle"))).resolves.toBeUndefined();
   });
+
+  it("keeps a no_changes result without a commit and writes no bundle", async () => {
+    const { artifactDirectory, requestPath, base } = await fixture();
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), status: "no_changes", artifacts: {} });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result.status).toBe("no_changes");
+    await expect(access(join(artifactDirectory, "branch.bundle"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("blocks a no_changes result that has commits", async () => {
+    const { requestPath, base, repository } = await fixture();
+    await commitFile(repository, "work.txt", "change\n", "change");
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), status: "no_changes", artifacts: {} });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "no_changes_with_commits" } });
+  });
+});
+
+describe("agent-stage knowledge bundle", () => {
+  const knowledge = { enabled: true, paths: ["CLAUDE.md"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5 };
+
+  it("writes knowledge.bundle for the knowledge branch the result names, and lists it in the manifest", async () => {
+    const { artifactDirectory, requestPath, base, repository } = await fixture({ knowledge });
+    await commitFile(repository, "work.txt", "work\n", "work");
+    git(repository, ["branch", `${BRANCH}-knowledge`, base]);
+    git(repository, ["checkout", "-q", `${BRANCH}-knowledge`]);
+    await commitFile(repository, "CLAUDE.md", "## a\n- b\n", "knowledge");
+    git(repository, ["checkout", "-q", BRANCH]);
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), artifacts: { branch: "${BRANCH}", knowledge_branch: "${BRANCH}-knowledge" } });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result).toMatchObject({ status: "succeeded", artifacts: { knowledge_branch: `${BRANCH}-knowledge` } });
+    const manifest = JSON.parse(await readFile(join(artifactDirectory, result.manifest!.file), "utf8")) as { artifacts: Record<string, string> };
+    expect(Object.keys(manifest.artifacts)).toContain("knowledge.bundle");
+  });
+
+  it.each([
+    ["names another branch", { knowledge }, "aidd/other"],
+    ["has knowledge disabled", { knowledge: { ...knowledge, enabled: false } }, `${BRANCH}-knowledge`],
+  ])("drops the knowledge branch when the request %s", async (_name, requestOverrides, named) => {
+    const { artifactDirectory, requestPath, base, repository } = await fixture(requestOverrides);
+    await commitFile(repository, "work.txt", "work\n", "work");
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), artifacts: { branch: "${BRANCH}", knowledge_branch: "${named}" } });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result.status).toBe("succeeded");
+    expect(result.artifacts).not.toHaveProperty("knowledge_branch");
+    expect(result.artifacts.knowledge_rejected).toBe("unexpected-branch");
+    await expect(access(join(artifactDirectory, "knowledge.bundle"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps the run succeeded and records bundle-failed when the knowledge branch does not exist", async () => {
+    const { requestPath, base, repository } = await fixture({ knowledge });
+    await commitFile(repository, "work.txt", "work\n", "work");
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), artifacts: { branch: "${BRANCH}", knowledge_branch: "${BRANCH}-knowledge" } });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result).toMatchObject({ status: "succeeded", artifacts: { knowledge_rejected: "bundle-failed" } });
+  });
 });
 
 describe("agent-stage Claude configuration seed", () => {
@@ -138,7 +204,7 @@ describe("agent-stage CLI credential envelope", () => {
   });
 });
 
-async function fixture(): Promise<{
+async function fixture(requestOverrides: Partial<RunRequest> = {}): Promise<{
   artifactDirectory: string;
   requestPath: string;
   base: string;
@@ -158,6 +224,7 @@ async function fixture(): Promise<{
     workflow: { id: "fixture", version: "1" },
     limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 },
     workspace: { branch: BRANCH, artifact_dir: artifactDirectory, working_dir: repository },
+    ...requestOverrides,
   };
   const requestPath = join(artifactDirectory, "request.json");
   await writeFile(requestPath, `${JSON.stringify(request)}\n`);

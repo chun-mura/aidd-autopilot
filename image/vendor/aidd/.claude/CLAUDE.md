@@ -14,9 +14,10 @@ and add a `CHANGELOG.md` entry (operating rule 3, see README "運用ルール").
 
 ## Commands (verified against `.github/workflows/validate.yml`)
 
-CI keeps the following five checks in the Ubuntu-only `validate` job, in order (after checkout):
+CI keeps the following six checks in the Ubuntu-only `validate` job, in order (after checkout):
 
 ```bash
+bash templates/check-local-paths.sh              # fail if a tracked file holds a local home path (/Users/<name>/, -Users-<name>-); the same file consumers copy, so aidd's CI runs what it ships
 shellcheck hooks/scripts/*.sh templates/*.sh scripts/install-codex-agents.sh
 python3 scripts/generate-asset-index.py --check # fail if hooks/asset-index.json / the prompt-hook template are stale
 python3 scripts/generate-codex-agents.py --check
@@ -31,8 +32,8 @@ after the shebang, and the `commands`/`skills`/`agents`/`hooks` declarations in 
 — including just editing an existing command's `description` — requires `python3 scripts/generate-asset-index.py`
 in the same commit, or CI fails.
 
-The separate `contract-tests` job runs all seventeen scripts below on both `ubuntu-latest` and `macos-latest`
-with Python 3.12. Its OS × script matrix reports 34 independent results, has a 10-minute limit per job,
+The separate `contract-tests` job runs all nineteen scripts below on both `ubuntu-latest` and `macos-latest`
+with Python 3.12. Its OS × script matrix reports 38 independent results, has a 10-minute limit per job,
 and uses `fail-fast: false` so a failed test does not cancel the other combinations. A script's nonzero
 exit fails its job. Each job uses a fresh temporary root for HOME, TMPDIR, CLAUDE_CONFIG_DIR and
 AIDD_TEST_STATE_DIR, unsets CLAUDE_PROJECT_DIR, ignores global/system Git configuration, and removes
@@ -45,14 +46,16 @@ in CI and locally:
 
 ```bash
 bash tests/autonomous-review-contract-test.sh  # grep-asserts required phrases in skills/autonomous-review/SKILL.md
-bash tests/command-contract-test.sh      # grep-asserts exact phrases exist in skills/design-review/SKILL.md, agents/reviewer.md, agents/refuter.md, skills/eval/SKILL.md, skills/review-loop/SKILL.md, skills/adr/SKILL.md, skills/incident-retro/SKILL.md, skills/asset-audit/SKILL.md, skills/issue-implement/SKILL.md, skills/design-doc/SKILL.md, skills/test-perspectives/SKILL.md, skills/doctor/SKILL.md
+bash tests/command-contract-test.sh      # grep-asserts exact phrases exist in skills/design-review/SKILL.md, agents/reviewer.md, agents/refuter.md, skills/eval/SKILL.md, skills/review-loop/SKILL.md, skills/adr/SKILL.md, skills/incident-retro/SKILL.md, skills/asset-audit/SKILL.md, skills/issue-implement/SKILL.md, skills/design-doc/SKILL.md, skills/test-perspectives/SKILL.md, skills/doctor/SKILL.md, skills/knowledge-proposal/SKILL.md (incl. its JSON example against the autopilot contract)
 bash tests/hook-contract-test.sh         # feeds fake hook-event JSON into hooks/scripts/*.sh via stdin, asserts output; also runs generate-asset-index.py --check
 bash tests/hook-log-test.sh              # exercises templates/aidd-hook-log.sh (pass-through, signals, per-hook markers)
 bash tests/redundancy-contract-test.sh   # asserts removed assets stay removed and de-duplication boundaries hold
+bash tests/consumer-path-leak-test.sh   # throwaway consumer repo: an autonomous-review-like run dir (temp-assets.json ignored, raw output redacted by scripts/redact-local-paths.py) commits with no local path; unredacted records and aidd docs with one are denied by tool-reminder.sh; <USER>/~ pass; templates/check-local-paths.sh catches a committed one
 bash tests/session-start-test.sh         # asserts session-start.sh injects the short nudges only when due
 bash tests/codex-agents-contract-test.sh # Codex TOML stays generated from agents/*.md; installer copies and --check detects stale/missing; skill-gate.sh denies Codex-shaped Bash reads of autonomous-review's SKILL.md
 bash tests/incident-retro-memory-test.sh # runs incident-retro's auto memory listing snippet on a fake memory dir and checks that candidates counts the imported observations only once merged
 bash tests/learnings-test.sh             # scripts/learnings.py: ledger check rejects/passes, add is off by default, candidates counting
+bash tests/redact-local-paths-test.sh     # scripts/redact-local-paths.py: what it masks in place (incl. the #254 mistyped scratchpad path), --check fails with file:line only
 bash tests/issue-outcome-test.sh         # scripts/issue-outcome.py: outcome.json rejections one by one; issue-implement stop-point markers match the script enums
 bash tests/assurance/acceptance-test.sh  # examples/assurance/acceptance: approved digest, criteria-test traceability, correct impl passes, each wrong impl fails exactly its criteria
 bash tests/assurance/boundary-suite.sh  # combined and adversarial probes of gate.py, verify_evidence.py and check_run_record.py (tests/assurance/boundary-cases/), plus truncated inputs at every byte offset must fail closed
@@ -73,10 +76,10 @@ prompt files; `hook-contract`, `hook-log` and `session-start` execute the script
 `skills/design-review/SKILL.md`, `agents/reviewer.md`, `agents/refuter.md`, `skills/eval/SKILL.md`, `skills/adr/SKILL.md`,
 `skills/incident-retro/SKILL.md`, `skills/autonomous-review/SKILL.md`, `skills/issue-implement/SKILL.md`, `skills/design-doc/SKILL.md`, `skills/test-perspectives/SKILL.md`, `skills/doctor/SKILL.md`, `skills/asset-audit/SKILL.md` (also executed by
 `hook-log-test.sh`), `skills/review-loop/SKILL.md`, `templates/design-perspectives.md.template`,
-`templates/CLAUDE.md.template`, `templates/aidd-hook-log.sh`, `hooks/hooks.json`, `hooks/scripts/*.sh`,
-`scripts/generate-asset-index.py`, `scripts/generate-codex-agents.py`, `scripts/install-codex-agents.sh`, `scripts/learnings.py`, `scripts/issue-outcome.py`,
-`.codex/agents/*.toml`, `examples/assurance/acceptance/*`, `examples/assurance/github/*`, `examples/assurance/evidence/*`, `examples/assurance/runtime/*`, `examples/assurance/operations/*`, `examples/assurance/qualification/*`, `tests/assurance/qualification-test.sh`, `tests/assurance/fixtures/runtime-*`, `tests/assurance/boundary-cases/*`, `tests/assurance/boundary-suite.sh`, `tests/assurance/workflow_lint.py`, or any command/skill/agent frontmatter, run the matching test script — a wording
-change can silently break the contract. CI runs these seventeen scripts automatically; still run the matching
+`templates/CLAUDE.md.template`, `templates/aidd-hook-log.sh`, `templates/check-local-paths.sh` (also run by `consumer-path-leak-test.sh`), `hooks/hooks.json`, `hooks/scripts/*.sh`,
+`scripts/generate-asset-index.py`, `scripts/generate-codex-agents.py`, `scripts/install-codex-agents.sh`, `scripts/learnings.py`, `scripts/issue-outcome.py`, `scripts/redact-local-paths.py`,
+`.codex/agents/*.toml`, `examples/assurance/acceptance/*`, `examples/assurance/github/*`, `examples/assurance/evidence/*`, `examples/assurance/runtime/*`, `examples/assurance/operations/*`, `examples/assurance/qualification/*`, `tests/assurance/qualification-test.sh`, `tests/assurance/fixtures/runtime-*`, `tests/assurance/fixtures/measured/*`, `tests/assurance/boundary-cases/*`, `tests/assurance/boundary-suite.sh`, `tests/assurance/workflow_lint.py`, or any command/skill/agent frontmatter, run the matching test script — a wording
+change can silently break the contract. CI runs these nineteen scripts automatically; still run the matching
 tests locally before committing. When adding a test script, update the workflow matrix and this list together.
 After editing `agents/*.md`, run `python3 scripts/generate-codex-agents.py`.
 
@@ -123,6 +126,11 @@ the skill's `name:` frontmatter.
   `tests/eval/results/2026-11-28-codex-design-skills.md`).
   `tests/command-contract-test.sh` holds the allowlist; any other skill with `openai.yaml` must keep
   `disable-model-invocation: true`. Design: `docs/superpowers/specs/2026-11-28-model-invocable-design-skills-design.md`.
+- Third exception: `knowledge-proposal` has no `disable-model-invocation` and no gate. The
+  aidd-autopilot knowledge phase prompt starts it in a headless run, where nobody can answer. It never
+  asks, edits no file, and only returns JSON whose shape is the contract in aidd-autopilot
+  `docs/superpowers/specs/2026-11-30-knowledge-proposals-design.md` ("aidd に求める interface");
+  `tests/command-contract-test.sh` checks the example against that shape. It keeps `openai.yaml`.
 
 ## Architecture: how the asset types relate
 
@@ -131,11 +139,11 @@ the skill's `name:` frontmatter.
   orchestrate **agents** (`agents/*.md`) via parallel `Task`/dispatch, one message per wave,
   passing only the target + assigned perspective (never the full agent/command definition
   text, to keep dispatch payloads small).
-- **User-invoked skills** (`skills/design-review/`, `skills/eval/`, `skills/autonomous-review/`, `skills/issue-split/`, `skills/issue-select/`, `skills/retro/`, `skills/asset-audit/`, `skills/incident-retro/`, `skills/adr/`, `skills/design-doc/`, `skills/design-sync/`, `skills/doctor/`, `skills/infra-audit/`, `skills/issue-implement/`, `skills/test-perspectives/`) are the same kind of entry point,
+- **User-invoked skills** (`skills/design-review/`, `skills/eval/`, `skills/autonomous-review/`, `skills/issue-split/`, `skills/issue-select/`, `skills/retro/`, `skills/asset-audit/`, `skills/incident-retro/`, `skills/adr/`, `skills/design-doc/`, `skills/design-sync/`, `skills/doctor/`, `skills/infra-audit/`, `skills/issue-implement/`, `skills/test-perspectives/`, `skills/knowledge-proposal/`) are the same kind of entry point,
   already moved so Codex (`$aidd:<name>`) and Cursor (`/<name>`) can run them. They carry
   `disable-model-invocation: true` and Codex `allow_implicit_invocation: false`, except
   `autonomous-review` (model-invocable behind `skill-gate.sh`) and `test-perspectives` /
-  `design-doc` / `design-review` (model-invocable without a gate), see above.
+  `design-doc` / `design-review` / `knowledge-proposal` (model-invocable without a gate), see above.
 - **Auto-trigger skills** (`skills/adr-recall/` and the others) fire based on their `description`
   frontmatter matching the situation. They hold *reusable* judgment logic that would otherwise be
   duplicated across commands.
@@ -155,13 +163,22 @@ the skill's `name:` frontmatter.
     before its best-effort count in `skill-gate.json`, always exits 0 (a hook that fails to start lets the Skill
     through), and fails closed (ask; deny for Read and Bash) when it cannot parse input that names the skill
   - `tool-reminder.sh` (PreToolUse + PostToolUse + PostToolUseFailure, matcher `Bash`): the single Bash dispatcher.
-    It splits the command (quotes, `&&`/`;`, comments, control keywords, `cd`, `git -C`, wrappers), collects every
+    It splits the command (quotes, `&&`/`;`, comments, control keywords, `cd`, `git -C`, wrappers incl. `xargs`,
+    `sh -c`/`bash -c`/`eval` strings, git aliases), collects every
     matching check, and emits one JSON: the original nudges (test-perspectives, Japanese PR/issue text, post-push
     PR sync; the Japanese nudge stays quiet only when every given `--title`/`--body`/`--body-file`/heredoc body
     holds kana or kanji, and it reads a body file — a regular file, the first 64 KiB, at most 3, 1 s in all —
     only when the run has no denial, so a hanging read cannot drop a denial), review-evidence warning before `gh pr create`, denial of work-losing git operations and unnamed
     staging, denial of a force push to / remote delete of the default branch (the remote's `HEAD` if it
-    exists, plus `main`/`master` always; a destination with `$`/backquote is denied; work-branch force pushes pass), main-tree sharing warning, search-before-`gh issue create` gate, optional required-label gate, and the
+    exists, plus `main`/`master` always; a destination with `$`/backquote is denied; work-branch force pushes pass), main-tree sharing warning, search-before-`gh issue create` gate, optional required-label gate, one listing of the files a commit can take
+    (`git commit`, the `--continue` of cherry-pick/revert/merge/rebase/am, `git am <patch>`; staged files and those the
+    same command's `git add`/`git commit -a`/paths will stage, read in full, links by their target text, submodules
+    skipped) feeding the learnings ledger check, a deny of the hook user's own home path in any file (`$HOME`, its
+    realpath, or Claude Code's temp dir form with `/` and `.` as `-`; skipped when HOME is `/` or one level deep) and of
+    local temp paths / any `/Users/<name>` in the files aidd writes (`.aidd/`, `docs/design|adr|test-perspectives|requirements/`);
+    reasons give file:line only; fails closed, with a reason naming the cause, on a directory or path it cannot expand
+    (`$`, backquote, `~user`, braces), a separately named repository/index (`--git-dir`, `GIT_DIR` and the like set for
+    the command), arguments it cannot see (`xargs`, `git am` from stdin), interactive staging, a git failure or 20 s), and the
     post-commit subject/Why check (only in repos that adopt the convention). A denial of a command that joins more
     than one operation ends with a note that none of them ran (reflux #219). Commands without a `git`/`gh` word exit
     before python starts. Don't split it back out without checking `docs/superpowers/specs/2026-07-18-token-optimization-design.md`

@@ -17,6 +17,7 @@ export type PublishErrorCode =
   | "token-expired"
   | "bundle-invalid"
   | "tip-mismatch"
+  | "branch-moved"
   | "push-failed"
   | "timeout";
 
@@ -38,11 +39,27 @@ export interface PublishOptions {
   bundlePath: string;
   branch: string;
   expectedTip: string;
+  /**
+   * Set for a follow-up, which adds commits to an existing branch: the remote branch must still be at this commit
+   * (the pull request head the run started from), or nothing is pushed. Absent for a new branch.
+   */
+  expectedRemoteTip?: string;
   remote: string;
   credential: PublishCredential;
+  /**
+   * The knowledge branch (Issue #30), pushed after the work branch with the same credential. Its bundle is thin, so it
+   * is fetched into the repository that already holds the work branch. Its failure never changes the work branch's.
+   */
+  knowledge?: { bundlePath: string; branch: string; expectedTip: string };
   now?: Date;
   scratchDirectory?: string;
   timeoutMs?: number;
+  /**
+   * Time the whole publish may take, from the start of publishBranch. The knowledge push gets only what the work
+   * branch's push left, and is skipped (refused with "timeout") when too little is left, so it can never make the
+   * stage overrun its timeout after the work branch was pushed.
+   */
+  timeBudgetMs?: number;
   /**
    * Test-only. `allowLocalRemote` accepts an absolute local repository path, and `allowRemote`
    * accepts one exact URL. The CLI never sets either, so production remotes are limited to
@@ -54,6 +71,7 @@ export interface PublishOptions {
 export interface PublishResult {
   branch: string;
   tip: string;
+  knowledge?: { status: "published"; branch: string; tip: string } | { status: "refused"; code: PublishErrorCode };
 }
 
 /** The only parent variables the push may see. The proxy is how the stage reaches GitHub. */
@@ -62,6 +80,9 @@ const PRODUCTION_REMOTE = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]
 const EXPIRY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 const TOKEN = /^[\x21-\x7e]{1,4096}$/;
 
+/** Below this much time left, a knowledge step is not started. */
+const MIN_KNOWLEDGE_STEP_MS = 5_000;
+
 export function isProductionRemote(remote: string): boolean {
   return PRODUCTION_REMOTE.test(remote);
 }
@@ -69,10 +90,20 @@ export function isProductionRemote(remote: string): boolean {
 export async function publishBranch(options: PublishOptions): Promise<PublishResult> {
   if (!isAllowedBranch(options.branch)) throw new PublishError("branch-refused", "Branch is not an allowed aidd/ branch");
   if (!isObjectId(options.expectedTip)) throw new PublishError("invalid-input", "Expected tip must be a full commit id");
+  if (options.knowledge !== undefined && (!isAllowedBranch(options.knowledge.branch) || options.knowledge.branch === options.branch)) {
+    throw new PublishError("branch-refused", "Knowledge branch is not an allowed aidd/ branch");
+  }
+  if (options.knowledge !== undefined && !isObjectId(options.knowledge.expectedTip)) {
+    throw new PublishError("invalid-input", "Knowledge expected tip must be a full commit id");
+  }
+  if (options.expectedRemoteTip !== undefined && !isObjectId(options.expectedRemoteTip)) {
+    throw new PublishError("invalid-input", "Expected remote tip must be a full commit id");
+  }
   checkRemote(options.remote, options.testing);
   checkCredential(options.credential, options.now ?? new Date());
 
   const timeoutMs = options.timeoutMs ?? 120_000;
+  const deadline = Date.now() + (options.timeBudgetMs ?? Number.POSITIVE_INFINITY);
   const ref = `refs/heads/${options.branch}`;
   const scratch = await mkdtemp(join(options.scratchDirectory ?? tmpdir(), "aidd-publish-"));
   try {
@@ -88,18 +119,60 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
     const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, timeoutMs, "bundle-invalid")).stdout.trim();
     if (tip !== options.expectedTip) throw new PublishError("tip-mismatch", "Bundle tip does not match the expected tip");
 
-    // Only the push process sees the token, as a header for the remote's origin. No askpass
-    // file is written, so nothing needs an executable mount. Credential helpers are cleared so
-    // that no other source of credentials can answer in its place.
-    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", {
-      ...proxyEnvironment(process.env),
-      ...credentialEnvironment(options.remote, options.credential.token),
-    });
-    return { branch: options.branch, tip };
+    // Only the remote calls (ls-remote for a follow-up, then the push) see the token, as a header for the
+    // remote's origin. No askpass file is written, so nothing needs an executable mount. Credential helpers
+    // are cleared so that no other source of credentials can answer in its place.
+    const remoteEnvironment = { ...proxyEnvironment(process.env), ...credentialEnvironment(options.remote, options.credential.token) };
+    if (options.expectedRemoteTip !== undefined) {
+      // The push is never forced, so the remote would refuse a non-fast-forward anyway. Checking first tells a
+      // person's concurrent push apart from any other refusal. --force-with-lease is not used: it would let a
+      // non-fast-forward through whenever the lease matched.
+      const listed = (await git(["ls-remote", options.remote, ref], repository, timeoutMs, "push-failed", remoteEnvironment)).stdout;
+      const current = listed.split("\n").find((line) => line.endsWith(`\t${ref}`))?.split("\t")[0];
+      if (current !== options.expectedRemoteTip) throw new PublishError("branch-moved", "Remote branch is no longer at the expected tip");
+    }
+    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", remoteEnvironment);
+    if (options.knowledge === undefined) return { branch: options.branch, tip };
+    return { branch: options.branch, tip, knowledge: await pushKnowledge(options, options.knowledge, repository, timeoutMs, deadline) };
   } catch (error: unknown) {
     throw redact(error, options.credential.token);
   } finally {
     await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function pushKnowledge(
+  options: PublishOptions,
+  knowledge: NonNullable<PublishOptions["knowledge"]>,
+  repository: string,
+  timeoutMs: number,
+  deadline: number,
+): Promise<NonNullable<PublishResult["knowledge"]>> {
+  const ref = `refs/heads/${knowledge.branch}`;
+  // Each step gets the smaller of its usual timeout and what is left before the deadline.
+  const stepTimeout = (): number => {
+    const left = deadline - Date.now();
+    if (left < MIN_KNOWLEDGE_STEP_MS) throw new PublishError("timeout", "Too little publish time is left for the knowledge branch");
+    return Math.min(timeoutMs, left);
+  };
+  try {
+    await git(
+      // No background auto maintenance after this second fetch: the scratch repository is removed right after the push.
+      ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", resolve(knowledge.bundlePath), `${ref}:${ref}`],
+      repository,
+      stepTimeout(),
+      "bundle-invalid",
+    );
+    const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, stepTimeout(), "bundle-invalid")).stdout.trim();
+    if (tip !== knowledge.expectedTip) throw new PublishError("tip-mismatch", "Knowledge bundle tip does not match the expected tip");
+    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, stepTimeout(), "push-failed", {
+      ...proxyEnvironment(process.env),
+      ...credentialEnvironment(options.remote, options.credential.token),
+    });
+    return { status: "published", branch: knowledge.branch, tip };
+  } catch (error: unknown) {
+    if (error instanceof PublishError) return { status: "refused", code: error.code };
+    throw error;
   }
 }
 

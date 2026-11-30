@@ -6,13 +6,12 @@
  * state (unique finding ids, URL parsing) stay only in the guards, which still run on the parsed
  * value, so a schema that accepts more than its guard is never the last check.
  */
+import { riskAssessmentSchema, toolMarkupPattern } from "@aidd-autopilot/contracts";
+
 export type JsonSchema = Record<string, unknown>;
 
-/**
- * Tool-call markup that leaked into model text, such as the closing tags of a tool call. Free text that
- * reaches a PR body, an Issue comment, or validation_summary must not carry it. Matches containsToolMarkup.
- */
-export const toolMarkupPattern = "</?(?:antml:)?(?:invoke|parameter|function_calls)\\b";
+/** Defined in contracts so the controller checks text it renders with the same pattern. Matches containsToolMarkup. */
+export { toolMarkupPattern };
 
 export function containsToolMarkup(text: string): boolean {
   return new RegExp(toolMarkupPattern).test(text);
@@ -118,7 +117,60 @@ const reviewSchema: JsonSchema = {
   },
 };
 
+/** aidd:knowledge-proposal's output. Placement, evidence ids, and limits are checked by planKnowledge in knowledge.ts. */
+const knowledgeSchema: JsonSchema = {
+  type: "object",
+  required: ["proposals", "summary"],
+  properties: {
+    proposals: {
+      type: "array",
+      maxItems: 5,
+      items: {
+        type: "object",
+        required: ["path", "rationale", "evidence", "change"],
+        properties: {
+          path: nonEmptyString,
+          rationale: publishedText,
+          evidence: { type: "array", minItems: 1, items: { type: "string", pattern: findingIdPattern } },
+          change: { type: "string", not: { pattern: toolMarkupPattern } },
+        },
+      },
+    },
+    summary: { ...publishedText, maxLength: 2000, pattern: "\\S" },
+  },
+};
+
+/**
+ * A follow-up's answer to each review finding. Every rationale is posted on the pull request, so it gets the
+ * published-text check whatever the status; a fixed finding cites the commits that fixed it.
+ */
+const followUpDispositionSchema: JsonSchema = {
+  type: "object",
+  required: ["finding_id", "status"],
+  properties: {
+    finding_id: { type: "string", pattern: findingIdPattern },
+    status: { enum: ["fixed", "deferred", "rejected"] },
+    evidence: { type: "array", minItems: 1, items: { type: "string", pattern: "^[0-9a-f]{7,64}$" } },
+    rationale: publishedText,
+  },
+  allOf: [
+    { if: { properties: { status: { const: "fixed" } }, required: ["status"] }, then: { required: ["evidence"] } },
+    { if: { properties: { status: { enum: ["deferred", "rejected"] } }, required: ["status"] }, then: { required: ["rationale"] } },
+  ],
+};
+
+const followUpSchema: JsonSchema = {
+  type: "object",
+  required: ["dispositions", "summary"],
+  properties: {
+    // One per finding id the request names; the guard checks the ids against the request.
+    dispositions: { type: "array", items: followUpDispositionSchema },
+    summary: publishedText,
+  },
+};
+
 const phaseSchemas: Record<string, JsonSchema> = {
+  "follow-up": followUpSchema,
   triage: triageSchema,
   "design-generate": designGenerateSchema,
   "design-review": designReviewSchema,
@@ -126,6 +178,9 @@ const phaseSchemas: Record<string, JsonSchema> = {
   implement: implementSchema,
   verify: verifySchema,
   review: reviewSchema,
+  knowledge: knowledgeSchema,
+  // The contract schema itself: its guard (validateRiskAssessment) and the controller use the same one.
+  risk: riskAssessmentSchema,
 };
 
 /** Maps a workflow phase such as "verify-2" or "design-review-1" onto the schema of its artifact. */

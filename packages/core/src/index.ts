@@ -1,4 +1,35 @@
-export type { ModelDataPolicy, RunState, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
+export type { FollowUpRunState, ModelDataPolicy, RunState, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
+export {
+  CONFLICT_MESSAGE,
+  committedUsd,
+  decideFollowUp,
+  defaultFollowUpPolicy,
+  followUpRecordsOf,
+  haltKey,
+  haltMessage,
+  MAX_FOLLOW_UP_FINDING_BODY,
+  MAX_FOLLOW_UP_FINDINGS,
+  parseFollowUpDispositions,
+  processedEvents,
+  pullRequestNumberOf,
+  PullRequestHeadMovedError,
+  reconcileLedger,
+  renderDisposition,
+  replyKey,
+  reviewEventId,
+  type ChangesRequestedReview,
+  type FollowUpDecision,
+  type FollowUpDisposition,
+  type FollowUpFinding,
+  type FollowUpHaltReason,
+  type FollowUpLedger,
+  type FollowUpLedgerRun,
+  type FollowUpLedgerStore,
+  type FollowUpPolicy,
+  type PullRequestSnapshot,
+  type PullRequestSource,
+} from "./follow-up.js";
+export { FileFollowUpLedgerStore, ledgerFileName } from "./file-follow-up-ledger-store.js";
 export { transition, type TransitionEvent } from "./state.js";
 export { FileRunStore, type FileRunStoreDependencies } from "./file-run-store.js";
 export { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts, readVerifiedRunArtifact, verifyRunArtifactDirectory, type RunArtifactLimits } from "./file-run-artifacts.js";
@@ -55,8 +86,10 @@ export type {
   PullRequestPolicySource,
   IssueContext,
   IssueSource,
+  KnowledgePullRequestSource,
   LaunchedRun,
   PullRequestInput,
+  PullRequestLabeler,
   RunArtifacts,
   RunnerLauncher,
   SplitMessages,
@@ -76,9 +109,13 @@ export {
   type RepositoryConfigResolution,
   type RepositoryConfigSnapshot,
   type RepositoryConfigSource,
+  type RepositoryReviewRisk,
   type RepositoryVerify,
+  type RepositoryKnowledge,
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";
+export { KNOWLEDGE_LABEL } from "./knowledge-pull-request.js";
+export { isRiskLabel, RISK_LABELS, reviewRiskOutcome, type ReviewRiskOutcome, type RiskLabel } from "./review-risk.js";
 export {
   budgetCapReachedEvent,
   budgetCapReason,

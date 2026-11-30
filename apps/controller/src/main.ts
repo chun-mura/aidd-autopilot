@@ -5,18 +5,23 @@ import { access, chmod, lstat, mkdir, open, readFile, readdir, realpath, rename,
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import { knowledgeBranchFor, validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   AutomationScheduler,
   Controller,
   DEFAULT_HOST_AUTOMATION_LIMITS,
+  budgetLedgerFor,
+  defaultFollowUpPolicy,
+  FileFollowUpLedgerStore,
   FileRunArtifacts,
   FileRunStore,
   hasAutomationCap,
   holdsSlot,
   isFireId,
   isTerminalFire,
-  budgetLedgerFor,
+  LEGACY_PULL_REQUEST_BASE,
+  PullRequestHeadMovedError,
+  RecordBudgetLedger,
   RepositoryConfigTable,
   type AutomationDecision,
   type AutomationStateStore,
@@ -26,12 +31,22 @@ import {
   type RepositoryConfigLoader,
   type IssueContext,
   type IssueSource,
+  type KnowledgePullRequestSource,
   type PullRequestInput,
+  type PullRequestLabeler,
+  type RiskLabel,
   type RunRecord,
   type RunnerLauncher,
   type TaskRef,
 } from "@aidd-autopilot/core";
-import { GitHubApp, GitHubBranchProtection, GitHubIssueSource, GitHubRepositoryConfigSource, GitHubWorkflowRuns } from "@aidd-autopilot/adapter-github";
+import {
+  GitHubApp,
+  GitHubBranchProtection,
+  GitHubIssueSource,
+  GitHubPullRequestSource,
+  GitHubRepositoryConfigSource,
+  GitHubWorkflowRuns,
+} from "@aidd-autopilot/adapter-github";
 import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import {
   DockerPreflightRunner,
@@ -109,7 +124,7 @@ export interface ShadowProjection {
   validation_summary: string;
 }
 
-export class ShadowIssueSource implements IssueSource {
+export class ShadowIssueSource implements IssueSource, PullRequestLabeler {
   private predicted: PredictedTerminalResult = { state: undefined };
 
   constructor(private readonly source: Pick<IssueSource, "listQueued" | "listSizeConflicts" | "listResumable" | "questionRoundCount" | "fetchContext">) {}
@@ -128,6 +143,8 @@ export class ShadowIssueSource implements IssueSource {
     return `shadow://pull-request/${encodeURIComponent(input.idempotency_key)}`;
   }
   async markDone(_task: TaskRef, _pullRequestUrl: string, _idempotencyKey: string): Promise<void> {}
+  /** The label choice is already in the predicted pull request body; shadow execution writes nothing to GitHub. */
+  async applyRiskLabel(_task: TaskRef, _pullRequestUrl: string, _label: RiskLabel): Promise<void> {}
   async markSplitProposed(_task: TaskRef, _comment: string, _idempotencyKey: string): Promise<void> {
     this.predicted = { ...this.predicted, state: "split_proposed" };
   }
@@ -149,6 +166,8 @@ interface ControllerSystem {
     fires: FireStore;
     states: AutomationStateStore;
   };
+  /** Asked by `status` for the open aidd:knowledge pull requests. Absent in shadow mode. */
+  knowledgePullRequests?: KnowledgePullRequestSource;
 }
 
 /**
@@ -175,6 +194,8 @@ export class PreparingRunnerLauncher implements RunnerLauncher {
       runId: request.run_id,
       branch: request.workspace.branch,
       baseBranch: request.workspace.base_branch,
+      // A follow-up starts from its pull request's branch, at the head dispatch pinned.
+      ...(request.follow_up === undefined ? {} : { pullRequestHead: { branch: request.workspace.branch, sha: request.follow_up.head_sha } }),
     });
     return this.staged.launch(requestPath);
   }
@@ -209,14 +230,28 @@ export class GitWorkspaceManager {
    * writes that base commit as one bundle under the run's directory. Only the bundle and a record
    * with its digest leave this function. The source tree is read, never checked out or written.
    */
-  async prepare(input: { repository: string; runId: string; branch: string; baseBranch?: string | undefined }): Promise<PreparedRun> {
+  async prepare(input: {
+    repository: string;
+    runId: string;
+    branch: string;
+    baseBranch?: string | undefined;
+    /** A follow-up's start: the pull request branch, which must still be at this commit. */
+    pullRequestHead?: { branch: string; sha: string };
+  }): Promise<PreparedRun> {
     const source = this.sourceWorkspaces[input.repository];
     if (source === undefined) throw new Error(`No workspace mapping for repository ${input.repository}`);
     await verifyWorkspaceRepository(source, input.repository);
     const target = this.pathForRun(input.runId);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     await chmod(this.root, 0o700);
-    return prepareBaseBundle({ repositoryDirectory: source, remote: "origin", repository: input.repository, target, baseBranch: input.baseBranch });
+    return prepareBaseBundle({
+      repositoryDirectory: source,
+      remote: "origin",
+      repository: input.repository,
+      target,
+      baseBranch: input.pullRequestHead?.branch ?? input.baseBranch,
+      ...(input.pullRequestHead === undefined ? {} : { expectedSha: input.pullRequestHead.sha }),
+    });
   }
 }
 
@@ -231,6 +266,8 @@ export async function prepareBaseBundle(input: {
   repository: string;
   target: string;
   baseBranch?: string | undefined;
+  /** When set, the fetched branch must be at this commit, or nothing is prepared (PullRequestHeadMovedError). */
+  expectedSha?: string;
 }): Promise<PreparedRun> {
   const { repositoryDirectory: source, remote, target } = input;
   await rm(target, { recursive: true, force: true });
@@ -240,6 +277,9 @@ export async function prepareBaseBundle(input: {
     await executeFile("git", ["-C", source, "fetch", "--quiet", "--no-tags", remote, `refs/heads/${baseBranch}`]);
     const baseSha = (await executeFile("git", ["-C", source, "rev-parse", "--verify", "FETCH_HEAD^{commit}"])).trim();
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) throw new Error("Base branch did not resolve to a commit");
+    if (input.expectedSha !== undefined && baseSha !== input.expectedSha) {
+      throw new PullRequestHeadMovedError("The pull request branch moved after the follow-up was dispatched");
+    }
 
     const baseRepository = join(target, "base.git");
     await executeFile("git", ["init", "--quiet", "--bare", "--template=", baseRepository]);
@@ -265,6 +305,11 @@ export async function prepareBaseBundle(input: {
     await rm(target, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Follow-up ledgers of one mode: one file per autopilot pull request. */
+export function ledgerDirectory(dataDirectory: string, mode: "production" | "shadow"): string {
+  return join(dataDirectory, mode, "pull-requests");
 }
 
 export function composeController(config: ControllerConfig, shadowMode = false): ControllerSystem {
@@ -320,17 +365,25 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     shadowMode,
   });
   const runner = new PreparingRunnerLauncher(staged, workspaceManager);
+  const followUpPolicy = config.followUp ?? defaultFollowUpPolicy(config.limits.max_usd);
   const repositoryConfigs = new RepositoryConfigTable(
     new GitHubRepositoryConfigSource({ token: controllerToken }),
     config.repositories,
     config.limits,
     config.maxConcurrentRuns,
+    followUpPolicy,
     config.budgets,
     {
       max_fires_per_hour: config.automationMaxFiresPerHour ?? DEFAULT_HOST_AUTOMATION_LIMITS.max_fires_per_hour,
       max_concurrent: config.automationMaxConcurrent ?? DEFAULT_HOST_AUTOMATION_LIMITS.max_concurrent,
     },
   );
+  // A shadow run opens no pull request, so it has none to follow up.
+  const followUps = shadowMode ? undefined : {
+    ledger: new FileFollowUpLedgerStore(ledgerDirectory(config.dataDirectory, modeDirectory)),
+    pullRequests: new GitHubPullRequestSource({ repositories: config.repositories, token: controllerToken }),
+    policy: followUpPolicy,
+  };
   const notifier = shadowMode || config.notifications === undefined
     ? undefined
     : new HoldingNotifier(new WebhookNotifier({
@@ -341,7 +394,11 @@ export function composeController(config: ControllerConfig, shadowMode = false):
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
     ...(notifier === undefined ? {} : { notifier }),
+    // A shadow run never publishes, so it never proposes knowledge either.
+    ...(shadowMode ? {} : { knowledge: { enabled: config.knowledgeProposals === true, pullRequests: productionIssue } }),
     issue,
+    // The same adapter (or its shadow stand-in, which writes nothing): labels go through the controller token only.
+    pullRequestLabeler: shadow ?? productionIssue,
     runner,
     store: new FileRunStore(stateDirectory),
     artifacts,
@@ -358,6 +415,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     modelDataPolicy: (repository) => config.repositoryModelDataPolicies[repository],
     splitMessages: aiddSplitMessages,
     repositoryConfig: (repository) => repositoryConfigs.get(repository),
+    ...(followUps === undefined ? {} : { followUps }),
     ...(config.budgets === undefined ? {} : { budgets: config.budgets }),
     createRunId: randomUUID,
   });
@@ -398,6 +456,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     ...(shadow === undefined ? {} : { shadow }),
     ...(notifier === undefined ? {} : { notifier }),
     automation: { scheduler, fires, states },
+    ...(shadowMode ? {} : { knowledgePullRequests: productionIssue }),
   };
 }
 
@@ -499,12 +558,14 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         const automations = system.automation === undefined
           ? undefined
           : { states: await system.automation.states.list(), fires: await system.automation.fires.list() };
+        const haltedPullRequests = (await new FileFollowUpLedgerStore(ledgerDirectory(config.dataDirectory, "production")).list())
+          .filter((ledger) => ledger.halted !== undefined && ledger.closed === undefined)
+          .map((ledger) => ({ repository: ledger.repository, number: ledger.number, reason: ledger.halted!.reason }));
         stdout.write(renderStatusReport({
-          records: scan.records,
-          now: now(),
-          emergencyStop: stop,
-          gate,
-          budgets: budgetUsages(config, scan.records, now()),
+          records: scan.records, now: now(), emergencyStop: stop, gate, haltedPullRequests, budgets: budgetUsages(config, scan.records, now()),
+          ...(config.knowledgeProposals === true && system.knowledgePullRequests !== undefined
+            ? { knowledgePullRequests: await openKnowledgePullRequests(system.knowledgePullRequests, config.repositories) }
+            : {}),
           ...(automations === undefined ? {} : { automations }),
         }));
       }
@@ -714,6 +775,8 @@ export interface EmergencyStopRun {
   run_id: string;
   state: string;
   branch: string;
+  /** Set when the run could propose knowledge: that branch may have been pushed before the stop too (Issue #30). */
+  knowledge_branch?: string;
   pull_request_url?: string;
 }
 
@@ -860,6 +923,7 @@ async function runEmergencyStop(input: {
       run_id: record.run_id,
       state: record.state,
       branch: record.request?.workspace.branch ?? "",
+      ...(record.request?.knowledge?.enabled === true ? { knowledge_branch: knowledgeBranchFor(record.request.workspace.branch) } : {}),
       ...(record.pull_request_url === undefined ? {} : { pull_request_url: record.pull_request_url }),
     }));
   return {
@@ -1335,6 +1399,18 @@ function budgetUsages(config: ControllerConfig, records: readonly RunRecord[], n
 }
 
 /** Parses the optional `--json` flag of `status`. Returns undefined for anything else. */
+/** A repository GitHub could not be asked for is shown as unavailable; status still prints the rest. */
+async function openKnowledgePullRequests(
+  source: KnowledgePullRequestSource,
+  repositories: readonly string[],
+): Promise<Array<{ repository: string; open: number | undefined }>> {
+  const counts: Array<{ repository: string; open: number | undefined }> = [];
+  for (const repository of repositories) {
+    counts.push({ repository, open: await source.countOpenKnowledgePullRequests(repository).catch(() => undefined) });
+  }
+  return counts;
+}
+
 function parseStatus(arguments_: string[]): { json: boolean } | undefined {
   if (arguments_.length === 0) return { json: false };
   return arguments_.length === 1 && arguments_[0] === "--json" ? { json: true } : undefined;

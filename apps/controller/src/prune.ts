@@ -9,7 +9,9 @@ import { pruneNotifications } from "./webhook-notifier.js";
 // RunRecord, once the record's last state change is older than the cutoff. The record goes last: if a
 // removal fails, the record stays and the next prune finds and finishes the same run. The run's lock file
 // and worker log are removed with it. Non-terminal runs,
-// the emergency-stop marker, the tick lock, and unreadable records are never touched.
+// the emergency-stop marker, the tick lock, and unreadable records are never touched. A follow-up ledger is kept
+// while its pull request is open (it holds the counts and processed events that outlive the RunRecords), and is
+// deleted once the pull request closed before the cutoff.
 //
 // Runs dispatched in the current UTC month are kept whatever their age: the period caps count spend from the
 // RunRecords on disk, so deleting one would silently give its spend back to the month (and the day). The month
@@ -31,6 +33,8 @@ export interface PruneCounts {
   runs: number;
   artifacts: number;
   workspaces: number;
+  /** Follow-up ledgers of pull requests that closed before the cutoff. */
+  ledgers: number;
 }
 
 export interface PruneResult {
@@ -72,7 +76,7 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
     dry_run: options.dryRun,
     older_than_days: options.olderThanDays,
     cutoff: new Date(cutoffMs).toISOString(),
-    deleted: { runs: 0, artifacts: 0, workspaces: 0 },
+    deleted: { runs: 0, artifacts: 0, workspaces: 0, ledgers: 0 },
     kept_recent: 0,
     kept_budget_period: 0,
     kept_unfinished: 0,
@@ -132,10 +136,31 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
       await rm(join(options.dataDirectory, mode, "logs", `${record.run_id}.log`), { force: true });
       await rm(join(runsDirectory, name), { force: true });
     }
+    const ledgersDirectory = join(options.dataDirectory, mode, "pull-requests");
+    for (const name of await listJsonFiles(ledgersDirectory)) {
+      const closedAt = await ledgerClosedAt(join(ledgersDirectory, name));
+      if (closedAt === undefined || closedAt > cutoffMs) continue;
+      result.deleted.ledgers += 1;
+      if (!options.dryRun) await rm(join(ledgersDirectory, name), { force: true });
+    }
   }
   result.notifications = await pruneNotifications({ dataDirectory: options.dataDirectory, cutoffMs, dryRun: options.dryRun });
   await pruneFires(options, cutoffMs, result);
   return result;
+}
+
+/** When the ledger's pull request was seen closed, or undefined for an open, unreadable, or foreign file. */
+async function ledgerClosedAt(path: string): Promise<number | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(path, "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return undefined;
+    const closed = (parsed as { schema_version?: unknown; closed?: { at?: unknown } }).closed;
+    if ((parsed as { schema_version?: unknown }).schema_version !== 1 || typeof closed?.at !== "string") return undefined;
+    const at = Date.parse(closed.at);
+    return Number.isNaN(at) ? undefined : at;
+  } catch {
+    return undefined;
+  }
 }
 
 const FIRE_ID = /^fire-[A-Za-z0-9-]{1,64}$/;

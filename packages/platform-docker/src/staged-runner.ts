@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import { ALWAYS_HIGH_RISK_PATHS, KNOWLEDGE_BUNDLE_FILE, knowledgeBranchFor, validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   PermanentRunnerError,
   verifyRunArtifactDirectory,
@@ -78,6 +78,9 @@ const ENVELOPE_SCHEMA = "aidd-runner-secrets/v1";
 
 const REQUEST_FILE = "request.json";
 const BRANCH_BUNDLE_FILE = "branch.bundle";
+const KNOWLEDGE_BUNDLE = KNOWLEDGE_BUNDLE_FILE;
+/** At most this many work-branch knowledge paths are passed on to the pull request body. */
+const MAX_TOUCHED_KNOWLEDGE_PATHS = 20;
 const INGEST_REPORT_FILE = "ingest-report.json";
 const LIMITS_FILE = "limits.json";
 const VERIFIED_DIRECTORY = "verified";
@@ -136,6 +139,8 @@ const SETUP_COMMANDS_SCRIPT = [
 
 const DEFAULT_STAGE_TIMEOUT_MS = { seed: 300_000, deps: 900_000, publish: 300_000 } as const;
 const DEFAULT_GRACE_SECONDS = 60;
+/** Publish stage time kept back from the CLI's time budget for starting the container and finishing the CLI. */
+const PUBLISH_STAGE_MARGIN_MS = 30_000;
 /** Clock skew allowance between the host and GitHub on top of the publish stage's own timeout. */
 const CREDENTIAL_EXPIRY_MARGIN_MS = 60_000;
 
@@ -249,10 +254,26 @@ interface RunContext {
   agentStarted: boolean;
   /** The repository's declared deps setup, already within the host limits. Absent when none is declared. */
   setup: RunRequest["setup"];
+  /** Knowledge settings pinned in the request (Issue #30). Absent when the repository declares none. */
+  knowledge: RunRequest["knowledge"];
+  /**
+   * Changes the parent makes to the verified result (Issue #30): knowledge outcomes from ingest and publish. Applied
+   * with the denial record, so the manifest and result.json stay consistent.
+   */
+  resultPatch: { set: Record<string, string>; remove: string[]; dropFiles: string[] };
+  /** The run's pinned `review_risk.high_risk_paths`, handed to ingest so the path match never comes from the agent stage. */
+  highRiskPaths: readonly string[];
+  /** Rules ingest matched, set once its report is read; written into result.json as `risk_path_matches`. */
+  riskPathMatches?: string[];
   /** One entry per proxy stage, read before that proxy is removed. A read that failed is recorded as unavailable. */
   stageLogs: StageLog[];
   /** Credentials issued for this run only. Kept out of arguments and redacted like the configured ones. */
   secrets: string[];
+  /**
+   * Set for a follow-up, which adds commits to an existing pull request branch from its pinned head (the base
+   * commit here). Only a succeeded result is published, and only if the remote branch is still at that head.
+   */
+  followUp: boolean;
 }
 
 interface StageSpec {
@@ -342,6 +363,9 @@ export class StagedDockerRunner implements RunnerLauncher {
   private async start(request: RunRequest): Promise<LaunchedRun> {
     const workingDirectory = resolve(request.workspace.working_dir ?? "");
     const prepared = await readPreparedBase(workingDirectory, request.task.repository);
+    if (request.follow_up !== undefined && prepared.base_sha !== request.follow_up.head_sha) {
+      throw new Error("Prepared base is not the pinned pull request head");
+    }
     await writeContainerRequest(workingDirectory, request);
 
     const resourceId = resourceRunIdFor(request.run_id);
@@ -359,8 +383,12 @@ export class StagedDockerRunner implements RunnerLauncher {
       startedAt: this.now().toISOString(),
       agentStarted: false,
       setup: request.setup,
+      knowledge: request.knowledge,
+      resultPatch: { set: {}, remove: [], dropFiles: [] },
+      highRiskPaths: request.review_risk?.high_risk_paths ?? [],
       stageLogs: [],
       secrets: [],
+      followUp: request.kind === "follow_up",
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -492,8 +520,9 @@ export class StagedDockerRunner implements RunnerLauncher {
     if (ingest.exitCode !== INGEST_OK && ingest.exitCode !== INGEST_REJECT) {
       throw new PermanentRunnerError(`Ingest stage failed with exit ${ingest.exitCode}`);
     }
-    const report = await readIngestReport(quarantine);
+    const report = await readIngestReport(quarantine, context.highRiskPaths);
     if (report === undefined) throw new PermanentRunnerError("Ingest stage wrote no report");
+    if (report.verdict === "accept") context.riskPathMatches = report.riskPathMatches;
 
     if (report.verdict !== "accept") {
       return this.writeBlockedResult(context, blockedCodeFor(agent), report.reason);
@@ -502,6 +531,7 @@ export class StagedDockerRunner implements RunnerLauncher {
     const verifiedDirectory = join(context.root, VERIFIED_DIRECTORY);
     const verified = await this.verifyQuarantine(context, verifiedDirectory);
     await assertNoReservedName(verifiedDirectory);
+    const knowledgeTip = this.applyIngestKnowledge(context, report, verified.status === "succeeded" && !this.options.shadowMode);
     // The record is written and verified before anything is published, so a record that does not fit fails
     // before a branch exists. Publish's own proxy is read only after it runs, so the record is rewritten below.
     await this.recordDenials(context, verifiedDirectory);
@@ -512,10 +542,12 @@ export class StagedDockerRunner implements RunnerLauncher {
       throw new PermanentRunnerError(`${verified.status} result has no verified branch bundle`);
     }
     // Only a verified branch with commits is published; a blocked result publishes its WIP branch
-    // only when the bundle itself was accepted.
-    if (!this.options.shadowMode && bundlePresent && (opensPullRequest || verified.status === "blocked")) {
+    // only when the bundle itself was accepted. A follow-up's branch is an open pull request under review,
+    // so only its succeeded result is published there; no_changes never has a bundle.
+    const publishable = opensPullRequest || (!context.followUp && verified.status === "blocked");
+    if (!this.options.shadowMode && bundlePresent && publishable) {
       if (report.tip === undefined) throw new PermanentRunnerError("Ingest accepted a bundle without a tip");
-      await this.publish(context, verifiedDirectory, report.tip);
+      await this.publish(context, verifiedDirectory, report.tip, knowledgeTip);
     }
 
     await this.recordDenials(context, verifiedDirectory);
@@ -631,6 +663,8 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--max-bundle-bytes", String(limits.maxBundleBytes),
         "--max-files", String(limits.maxArtifactFiles - DENIAL_RESERVE_FILES),
         "--wall-clock-ms", String(limits.ingestTimeoutSeconds * 1000),
+        ...knowledgeIngestArguments(context),
+        ...context.highRiskPaths.flatMap((pattern) => ["--high-risk-path", pattern]),
       ],
       environment: { PATH: CONTAINER_PATH, HOME: CONTAINER_SCRATCH },
       mounts: [bindMount(join(context.root, QUARANTINE_DIRECTORY), CONTAINER_QUARANTINE, false)],
@@ -642,7 +676,14 @@ export class StagedDockerRunner implements RunnerLauncher {
     };
   }
 
-  private publishSpec(context: RunContext, proxyUrl: string, publishDirectory: string, tip: string, credential: RunnerGitHubCredential): StageSpec {
+  private publishSpec(
+    context: RunContext,
+    proxyUrl: string,
+    publishDirectory: string,
+    tip: string,
+    credential: RunnerGitHubCredential,
+    knowledgeTip: string | undefined,
+  ): StageSpec {
     const testing = this.options.testing;
     const localRemote = testing !== undefined && "localPublishRemote" in testing ? testing.localPublishRemote : undefined;
     const testRemote = testing !== undefined && "publishRemote" in testing ? testing.publishRemote : undefined;
@@ -662,7 +703,16 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--bundle", `${CONTAINER_PUBLISH}/${BRANCH_BUNDLE_FILE}`,
         "--branch", context.branch,
         "--expected-tip", tip,
+        ...(context.followUp ? ["--expected-remote-tip", context.baseSha] : []),
         "--remote", remote,
+        ...(knowledgeTip === undefined ? [] : [
+          "--knowledge-bundle", `${CONTAINER_PUBLISH}/${KNOWLEDGE_BUNDLE}`,
+          "--knowledge-branch", knowledgeBranchFor(context.branch),
+          "--knowledge-expected-tip", knowledgeTip,
+          // The knowledge push only uses what is left of the stage, so it cannot get the stage killed after the
+          // work branch was pushed. The margin covers container start and the CLI's own work around the pushes.
+          "--time-budget-ms", String(Math.max(1, this.publishTimeoutMs() - PUBLISH_STAGE_MARGIN_MS)),
+        ]),
         ...testingArguments,
       ],
       environment: {
@@ -684,11 +734,15 @@ export class StagedDockerRunner implements RunnerLauncher {
     };
   }
 
-  private async publish(context: RunContext, verifiedDirectory: string, tip: string): Promise<void> {
+  private async publish(context: RunContext, verifiedDirectory: string, tip: string, knowledgeTip: string | undefined): Promise<void> {
     const publishDirectory = join(context.root, PUBLISH_DIRECTORY);
     await mkdir(publishDirectory, { recursive: true, mode: 0o755 });
     await copyFile(join(verifiedDirectory, BRANCH_BUNDLE_FILE), join(publishDirectory, BRANCH_BUNDLE_FILE), constants.COPYFILE_EXCL);
     await chmod(join(publishDirectory, BRANCH_BUNDLE_FILE), 0o444);
+    if (knowledgeTip !== undefined) {
+      await copyFile(join(verifiedDirectory, KNOWLEDGE_BUNDLE), join(publishDirectory, KNOWLEDGE_BUNDLE), constants.COPYFILE_EXCL);
+      await chmod(join(publishDirectory, KNOWLEDGE_BUNDLE), 0o444);
+    }
     // runStage checks the stop again; this check keeps a credential from being issued under a stop.
     if (await this.options.emergencyStopRequested?.("publish") === true) throw new EmergencyStopError("publish");
     const credential = await this.issueRunnerCredential(context);
@@ -697,17 +751,56 @@ export class StagedDockerRunner implements RunnerLauncher {
       this.assertCredentialLifetime(credential);
       result = await this.withProxy(context, "publish", this.options.egress.publish, (proxy) => this.runStage(
         context,
-        this.publishSpec(context, proxy, publishDirectory, tip, credential),
+        this.publishSpec(context, proxy, publishDirectory, tip, credential, knowledgeTip),
       ));
     } finally {
       await this.options.revokeRunnerGitHubCredential(credential).catch((error: unknown) => {
         (this.options.warn ?? warnOnStderr)(`Runner GitHub credential for run ${context.runId} could not be revoked: ${this.causeOf(error, context)}`);
       });
     }
+    if (knowledgeTip !== undefined && result.exitCode === 0 && result.knowledge !== "published") {
+      // The work branch is published; only the proposal is dropped, so no knowledge pull request is opened.
+      this.rejectKnowledge(context, result.knowledge === "" ? "publish-failed" : `publish-failed:${result.knowledge}`);
+    }
     if (result.exitCode !== 0) {
       const outcome = result.outcome === "" ? "" : ` (${result.outcome})`;
       throw new PermanentRunnerError(`Publish stage failed with exit ${result.exitCode}${outcome}`);
     }
+  }
+
+  /**
+   * Records ingest's knowledge findings in the result patch and returns the knowledge tip to publish, if any. The
+   * work branch's knowledge paths come from ingest, never from the agent. A proposal that ingest rejected, that the
+   * run may not publish (not succeeded, shadow), or that has no accepted tip is dropped with its bundle.
+   */
+  private applyIngestKnowledge(context: RunContext, report: IngestReport, publishable: boolean): string | undefined {
+    const knowledge = report.knowledge;
+    // The branch, its files, and the knowledge paths come only from ingest; whatever the agent wrote for them is removed.
+    context.resultPatch.remove.push("knowledge_branch", "knowledge_paths_touched", "knowledge_files");
+    if (knowledge === undefined) return undefined;
+    if (knowledge.touched_paths.length > 0) {
+      context.resultPatch.set.knowledge_paths_touched = JSON.stringify(knowledge.touched_paths.slice(0, MAX_TOUCHED_KNOWLEDGE_PATHS));
+    }
+    const proposal = knowledge.proposal;
+    if (proposal === undefined) return undefined;
+    if (proposal.verdict !== "accept" || proposal.tip === undefined) {
+      this.rejectKnowledge(context, proposal.reason ?? "ingest-rejected");
+      return undefined;
+    }
+    if (!publishable) {
+      this.rejectKnowledge(context, "not-published");
+      return undefined;
+    }
+    context.resultPatch.set.knowledge_branch = knowledgeBranchFor(context.branch);
+    context.resultPatch.set.knowledge_files = JSON.stringify(proposal.files);
+    return proposal.tip;
+  }
+
+  private rejectKnowledge(context: RunContext, reason: string): void {
+    delete context.resultPatch.set.knowledge_branch;
+    delete context.resultPatch.set.knowledge_files;
+    context.resultPatch.set.knowledge_rejected = reason;
+    if (!context.resultPatch.dropFiles.includes(KNOWLEDGE_BUNDLE)) context.resultPatch.dropFiles.push(KNOWLEDGE_BUNDLE);
   }
 
   /** Issues the run's credential and registers its token for argument checks and redaction. */
@@ -802,7 +895,7 @@ export class StagedDockerRunner implements RunnerLauncher {
   private async runStage(
     context: RunContext,
     spec: StageSpec,
-  ): Promise<{ exitCode: number; timedOut: boolean; stderrTail: string; outcome: string }> {
+  ): Promise<{ exitCode: number; timedOut: boolean; stderrTail: string; outcome: string; knowledge: string }> {
     if (await this.options.emergencyStopRequested?.(spec.stage) === true) throw new EmergencyStopError(spec.stage);
     const name = context.names.stageContainer(spec.stage);
     const memory = this.options.limits.memory;
@@ -858,7 +951,8 @@ export class StagedDockerRunner implements RunnerLauncher {
     const stderrTail = spec.stdin === undefined ? sanitizeTail(exited.stderr) : "";
     // Only the publish stage's stdout is read, and only its refusal code and HTTP status are kept.
     const outcome = spec.stage === "publish" ? publishOutcome(exited.stdout) : "";
-    return { exitCode: exited.exitCode, timedOut, stderrTail, outcome };
+    const knowledge = spec.stage === "publish" ? publishKnowledgeOutcome(exited.stdout) : "";
+    return { exitCode: exited.exitCode, timedOut, stderrTail, outcome, knowledge };
   }
 
   /** Reads the effective HostConfig before removal. Config.Env is never read or stored. */
@@ -911,6 +1005,13 @@ export class StagedDockerRunner implements RunnerLauncher {
    */
   private async recordDenials(context: RunContext, verifiedDirectory: string): Promise<void> {
     const reference = await readReferencedManifest(verifiedDirectory);
+    for (const name of context.resultPatch.dropFiles) {
+      await rm(join(verifiedDirectory, name), { force: true });
+      delete reference.manifest.artifacts[name];
+    }
+    const resultArtifacts = { ...(reference.result.artifacts as Record<string, string>) };
+    for (const key of context.resultPatch.remove) delete resultArtifacts[key];
+    Object.assign(resultArtifacts, context.resultPatch.set);
     const record = renderEgressDenials(context.stageLogs);
     await rm(join(verifiedDirectory, EGRESS_DENIAL_ARTIFACT), { force: true });
     await writeFile(join(verifiedDirectory, EGRESS_DENIAL_ARTIFACT), record.bytes, { flag: "wx", mode: 0o600 });
@@ -924,7 +1025,13 @@ export class StagedDockerRunner implements RunnerLauncher {
     }
     await writeFile(
       reference.resultPath,
-      `${JSON.stringify({ ...reference.result, manifest: { file, sha256 }, egress_denied_count: record.count })}\n`,
+      `${JSON.stringify({
+        ...reference.result,
+        artifacts: resultArtifacts,
+        manifest: { file, sha256 },
+        egress_denied_count: record.count,
+        ...(context.riskPathMatches === undefined ? {} : { risk_path_matches: context.riskPathMatches }),
+      })}\n`,
     );
     await verifyRunArtifactDirectory(verifiedDirectory, context.runId, this.artifactLimits());
   }
@@ -1165,9 +1272,14 @@ interface IngestReport {
   verdict: "accept" | "reject";
   tip?: string;
   reason?: string;
+  knowledge?: {
+    touched_paths: string[];
+    proposal?: { verdict: "accept" | "reject"; tip?: string; reason?: string; files: Array<{ path: string; added_lines: number }> };
+  };
+  riskPathMatches: string[];
 }
 
-async function readIngestReport(quarantine: string): Promise<IngestReport | undefined> {
+async function readIngestReport(quarantine: string, highRiskPaths: readonly string[]): Promise<IngestReport | undefined> {
   let bytes: Buffer;
   try {
     bytes = await readBounded(join(quarantine, INGEST_REPORT_FILE), 256 * 1024);
@@ -1180,7 +1292,74 @@ async function readIngestReport(quarantine: string): Promise<IngestReport | unde
   const tip = typeof value.tip === "string" && /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(value.tip) ? value.tip : undefined;
   const reasons = Array.isArray(value.reasons) ? value.reasons.filter((reason): reason is string => typeof reason === "string") : [];
   const reason = reasons.length > 0 ? sanitizeReason(reasons[0]!) : undefined;
-  return { verdict: value.verdict, ...(tip === undefined ? {} : { tip }), ...(reason === undefined ? {} : { reason }) };
+  const knowledge = readKnowledgeReport(value.knowledge);
+  // Only rules this run handed to ingest (or the always-high ones) can come back, each once.
+  const allowed = new Set([...ALWAYS_HIGH_RISK_PATHS, ...highRiskPaths]);
+  const matches = value.risk_path_matches ?? [];
+  if (!Array.isArray(matches) || !matches.every((rule) => typeof rule === "string" && allowed.has(rule)) || new Set(matches).size !== matches.length) {
+    throw new PermanentRunnerError("Ingest report has invalid risk path matches");
+  }
+  return {
+    verdict: value.verdict,
+    ...(tip === undefined ? {} : { tip }),
+    ...(reason === undefined ? {} : { reason }),
+    riskPathMatches: matches as string[],
+    ...(knowledge === undefined ? {} : { knowledge }),
+  };
+}
+
+/**
+ * Ingest's knowledge findings, re-checked here: only knowledge-file paths, bounded counts, and a full commit id reach
+ * the result. Anything malformed is dropped, which leaves no knowledge branch and no marked work pull request.
+ */
+function readKnowledgeReport(value: unknown): IngestReport["knowledge"] {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const isPath = (path: unknown): path is string => typeof path === "string" && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\.md$/.test(path) && !path.includes("/.");
+  const touched = Array.isArray(record.touched_paths) ? record.touched_paths.filter(isPath) : [];
+  const proposalValue = record.proposal as Record<string, unknown> | undefined;
+  let proposal: NonNullable<IngestReport["knowledge"]>["proposal"];
+  if (typeof proposalValue === "object" && proposalValue !== null && (proposalValue.verdict === "accept" || proposalValue.verdict === "reject")) {
+    const tip = typeof proposalValue.tip === "string" && /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(proposalValue.tip) ? proposalValue.tip : undefined;
+    const reasons = Array.isArray(proposalValue.reasons) ? proposalValue.reasons.filter((reason): reason is string => typeof reason === "string") : [];
+    const reason = reasons.length > 0 ? sanitizeReason(reasons[0]!) : undefined;
+    const files = Array.isArray(proposalValue.files)
+      ? proposalValue.files.flatMap((file: unknown) => {
+        const entry = file as Record<string, unknown> | null;
+        return entry !== null && isPath(entry.path) && Number.isSafeInteger(entry.added_lines) && (entry.added_lines as number) >= 0
+          ? [{ path: entry.path, added_lines: entry.added_lines as number }]
+          : [];
+      }).slice(0, 20)
+      : [];
+    proposal = { verdict: proposalValue.verdict, ...(tip === undefined ? {} : { tip }), ...(reason === undefined ? {} : { reason }), files };
+  }
+  return { touched_paths: touched, ...(proposal === undefined ? {} : { proposal }) };
+}
+
+/** Ingest flags for the request's knowledge settings: the paths always, the proposal limits only when enabled. */
+function knowledgeIngestArguments(context: RunContext): string[] {
+  const knowledge = context.knowledge;
+  if (knowledge === undefined) return [];
+  return [
+    ...knowledge.paths.flatMap((pattern) => ["--knowledge-path", pattern]),
+    ...(knowledge.enabled ? [
+      "--knowledge-branch", knowledgeBranchFor(context.branch),
+      "--knowledge-max-added-lines", String(knowledge.max_added_lines),
+      "--knowledge-max-bytes", String(knowledge.max_bytes),
+    ] : []),
+  ];
+}
+
+/** "published", a refusal code, or "" from the knowledge part of the publish stage's one-line JSON. */
+function publishKnowledgeOutcome(stdout: string): string {
+  const line = stdout.trim().split("\n").at(-1) ?? "";
+  try {
+    const knowledge = (JSON.parse(line) as Record<string, unknown>).knowledge as Record<string, unknown> | undefined;
+    if (knowledge?.status === "published") return "published";
+    return knowledge?.status === "refused" && typeof knowledge.code === "string" && /^[a-z-]{1,40}$/.test(knowledge.code) ? knowledge.code : "";
+  } catch {
+    return "";
+  }
 }
 
 /** `code=<refusal code> http_status=<n>` from the publish stage's one-line JSON, or "" when it has none. */

@@ -87,6 +87,12 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 
 - Controller is the only component allowed to mutate Issue state or create a pull request. Its run workers
   (`controller run-worker <run_id>`, detached host processes the tick spawns) are part of the controller.
+- Review risk (`review_risk`) only routes human review. The path match comes from the ingest stage (every commit) via
+  the runner parent's `risk_path_matches` in `result.json`, never from the agent stage. The controller re-validates the
+  untrusted model assessment in the `review_risk` artifact, treats anything missing or invalid as high, and in `label`
+  mode applies only `aidd:risk-low` / `aidd:risk-high`. It never approves, merges, or assigns reviewers. A risk-phase
+  failure never blocks a run, with one exception: the risk phase is read-only, and a commit or tree change there
+  blocks the run as `risk_phase_modified_workspace`. A label failure is retried by reconcile like any GitHub step.
 - The tick lock is held only for the tick's short section: scan, adoption, gates, the dispatch decision, writing
   `queued` RunRecords, and starting workers. It never waits for a run. Each run is advanced by exactly one worker,
   which holds the run lock (a flock on `<mode>/locks/<run_id>.lock`) for its whole life; the kernel drops it when
@@ -139,6 +145,13 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   label, and counts the leftovers afterwards.
 - Workspaces are isolated per run. The workspace is a fixed copy of the base commit, transferred as
   a git bundle, and the host never runs git inside the source workspace.
+- A knowledge proposal (Issue #30) is a separate branch, `<work branch>-knowledge`, made from the base commit by the
+  workflow code (the knowledge phase has read-only tools). Ingest verifies its thin bundle on its own: every commit of
+  `base..tip` may only append to regular `.md` files within the pinned `knowledge.paths` (no line removed, even one a
+  later commit restores), within the line and byte limits. The knowledge push only uses what is left of the publish
+  stage's time. A rejected proposal or a failed knowledge push drops only the proposal; the work branch's outcome never
+  changes. The controller opens the `aidd:knowledge` pull request after the work pull request and before the done mark,
+  under the same emergency-stop checks, and never approves or merges it.
 - A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
   branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
 - Automations (`automations` in that file) only make the controller open an Issue; the Issue then takes the normal
@@ -154,9 +167,18 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 - An automation Issue's text is the repository owner's template plus escaped structured values the controller read
   from GitHub (never CI logs). An Issue counts as an automation Issue only when it carries the marker and this App's bot
   authored it.
+- A follow-up run (`kind: "follow_up"`) adds commits to an existing autopilot pull request. Only a pull request with a
+  ledger under `<data>/<mode>/pull-requests/` is one; the controller creates it before `markDone`. The trigger is a
+  "changes requested" review from `OWNER|MEMBER|COLLABORATOR` only, and the review text enters the prompt as delimited
+  untrusted data. Event ids are saved in the RunRecord before the ledger, so a crash between the two never starts the
+  same event twice. The run starts from the PR head pinned at dispatch; publish pushes fast-forward only, after checking
+  that the remote tip still equals that head (`branch-moved` otherwise), and never forces. Only a `succeeded` follow-up
+  is published; `blocked` and `no_changes` push nothing. Caps (runs, total budget, consecutive failures) and a merge
+  conflict comment once and start nothing. Follow-ups use the same stop, cleanup, reconcile, concurrency, and prune
+  paths as Issue runs; a ledger is pruned only after its pull request closed.
 - Period caps (`budgets`, UTC day and month, overall and per repository) are checked in dispatch under the tick lock.
   A run is charged to the period of its `started_at` for its whole life, retries included; an unfinished run reserves
-  its task budget less `consumed_usd`. A new Issue run is dispatched only if every applicable cap keeps
+  its task budget less `consumed_usd`. A new Issue run or follow-up run is dispatched only if every applicable cap keeps
   spent + reserved + its budget within the cap, its `max_usd` is lowered to the period's remainder, and less than
   `MIN_RUN_BUDGET_USD` left holds it (no label change, no comment; status shows it and the notifier gets `budget_cap_reached`, once per cap and period by its id). Due retries are
   never held: they spend from the budget their run reserved. A repository's declared caps may only narrow the host's.

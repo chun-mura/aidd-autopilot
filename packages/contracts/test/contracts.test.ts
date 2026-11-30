@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { validateRepositoryConfig, validateRunEvent, validateRunRequest, validateRunResult } from "../src/index.js";
+import {
+  stripInvisibleCharacters,
+  validateRepositoryConfig,
+  validateRiskAssessment,
+  validateRunEvent,
+  validateRunRequest,
+  validateRunResult,
+} from "../src/index.js";
 
 describe("artifact contracts", () => {
   it("accepts a version 1 request", () => {
@@ -252,6 +259,62 @@ describe("deps setup contract", () => {
   });
 });
 
+describe("follow-up contracts", () => {
+  const request = {
+    schema_version: 1,
+    run_id: "run-2",
+    task: { provider: "github", repository: "o/r", issue_number: 7 },
+    issue_context: { title: "x", body: "", comments: [] },
+    workflow: { id: "aidd", version: "1" },
+    limits: { max_usd: 3, max_wall_clock_seconds: 7200, max_attempts: 1 },
+    workspace: { branch: "aidd/o-r-issue-7-run-1", artifact_dir: "/artifacts", base_branch: "main" },
+  };
+  const followUp = {
+    pull_request: { number: 12, url: "https://github.com/o/r/pull/12" },
+    head_sha: "a".repeat(40),
+    findings: [
+      { id: "review-1", kind: "review", author: "maintainer", body: "Please rename" },
+      { id: "comment-2", kind: "review_comment", author: "maintainer", path: "src/a.ts", line: 3, body: "typo" },
+    ],
+  };
+
+  it("accepts a follow-up request with its section", () => {
+    expect(validateRunRequest({ ...request, kind: "follow_up", follow_up: followUp })).toMatchObject({ ok: true });
+    expect(validateRunRequest({ ...request, kind: "issue" })).toMatchObject({ ok: true });
+  });
+
+  it("requires the follow-up section exactly when the kind is follow_up", () => {
+    expect(validateRunRequest({ ...request, kind: "follow_up" }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, follow_up: followUp }).ok).toBe(false);
+    expect(validateRunRequest({ ...request, kind: "issue", follow_up: followUp }).ok).toBe(false);
+  });
+
+  it("refuses a malformed head sha, finding id, or finding kind", () => {
+    expect(validateRunRequest({ ...request, kind: "follow_up", follow_up: { ...followUp, head_sha: "main" } }).ok).toBe(false);
+    expect(validateRunRequest({
+      ...request, kind: "follow_up", follow_up: { ...followUp, findings: [{ id: "has space", kind: "review", body: "x" }] },
+    }).ok).toBe(false);
+    expect(validateRunRequest({
+      ...request, kind: "follow_up", follow_up: { ...followUp, findings: [{ id: "ci-1", kind: "ci", body: "x" }] },
+    }).ok).toBe(false);
+  });
+
+  it("accepts the no_changes result status", () => {
+    expect(validateRunResult({
+      schema_version: 1, run_id: "run-2", status: "no_changes", finished_at: "2026-11-30T00:00:00.000Z", artifacts: {},
+    })).toMatchObject({ ok: true });
+  });
+
+  it("accepts a repository follow_up section and refuses unknown keys", () => {
+    expect(validateRepositoryConfig({
+      schema_version: 1,
+      follow_up: { review: false, max_runs_per_pull_request: 1, max_usd_per_pull_request: 2, max_consecutive_failures: 1 },
+    })).toMatchObject({ ok: true });
+    expect(validateRepositoryConfig({ schema_version: 1, follow_up: { max_runs_per_pull_request: 0 } }).ok).toBe(false);
+    expect(validateRepositoryConfig({ schema_version: 1, follow_up: { poll_interval_seconds: 60 } }).ok).toBe(false);
+  });
+});
+
 describe("harness verification contract", () => {
   const verify = { commands: ["npm run lint", "npm test"], timeout_seconds: 600 };
   const request = {
@@ -294,5 +357,42 @@ describe("harness verification contract", () => {
     expect(validateRepositoryConfig({ schema_version: 1, verify: {} }).ok).toBe(false);
     expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: [] } }).ok).toBe(false);
     expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: ["x"], unknown: true } }).ok).toBe(false);
+  });
+});
+
+describe("review risk contract", () => {
+  const assessment = { level: "low", reasons: ["理由"], checklist: ["観点"] };
+
+  it.each([
+    ["a bidi override", "safe‮"],
+    ["a zero-width space", "a​b"],
+    ["a byte order mark", "﻿a"],
+    ["a line break", "a\nb"],
+    ["tool-call markup", "</invoke>"],
+    ["whitespace only", "   "],
+  ])("rejects a line with %s", (_name, line) => {
+    expect(validateRiskAssessment({ ...assessment, reasons: [line] }).ok).toBe(false);
+    expect(validateRiskAssessment({ ...assessment, checklist: [line] }).ok).toBe(false);
+  });
+
+  it("accepts an ordinary assessment", () => {
+    expect(validateRiskAssessment(assessment).ok).toBe(true);
+  });
+
+  it.each([["a leading hyphen", "-x/**"], ["a backtick", "a`b"], ["a bidi override", "src/‮"]])(
+    "rejects a high-risk path pattern with %s",
+    (_name, pattern) => {
+      expect(validateRepositoryConfig({ schema_version: 1, review_risk: { high_risk_paths: [pattern] } }).ok).toBe(false);
+    },
+  );
+
+  it("strips invisible characters, including Unicode tags outside the BMP", () => {
+    expect(stripInvisibleCharacters("a​b‮c\u{e0041}d")).toBe("abcd");
+  });
+
+  it("accepts risk_path_matches written by the runner parent, and refuses duplicates", () => {
+    const result = { schema_version: 1, run_id: "r", status: "succeeded", finished_at: "2026-11-30T00:00:00.000Z", artifacts: {} };
+    expect(validateRunResult({ ...result, risk_path_matches: ["src/auth/**"] }).ok).toBe(true);
+    expect(validateRunResult({ ...result, risk_path_matches: ["a/**", "a/**"] }).ok).toBe(false);
   });
 });

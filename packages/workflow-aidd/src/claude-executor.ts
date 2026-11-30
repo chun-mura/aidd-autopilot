@@ -116,20 +116,43 @@ function runClaude(
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
+    let settled = false;
+    const settle = (exitCode: number | null, note = ""): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") + note });
+    };
+    // Resolves at the limit without waiting for "close": a process the CLI started may still hold the pipes open.
+    const timer = input.timeoutMs === undefined ? undefined : setTimeout(() => {
+      child.kill("SIGKILL");
+      settle(null, `\nClaude was stopped after ${input.timeoutMs} ms`);
+    }, input.timeoutMs);
     child.stdout.on("data", (chunk: Buffer) => { stdout.push(chunk); });
     child.stderr.on("data", (chunk: Buffer) => { stderr.push(chunk); });
-    child.once("error", reject);
-    child.once("close", (exitCode) => {
-      resolve({ exitCode, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
     });
+    child.once("close", (exitCode) => { settle(exitCode); });
     child.stdin.end(input.prompt);
   });
 }
 
-export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number; jsonSchema: JsonSchema }): string[] {
+export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number; jsonSchema: JsonSchema; readOnly?: boolean; knowledgeTools?: boolean }): string[] {
   if (!Number.isFinite(input.maxBudgetUsd) || input.maxBudgetUsd <= 0) {
     throw new Error("Claude max budget must be positive");
   }
+  // A read-only phase gets no Write, Edit, Skill, or Agent. Bash stays for `git diff`, so the workflow's HEAD
+  // and tree comparison after the phase remains the real guard.
+  // The knowledge phase needs Skill to run aidd:knowledge-proposal and nothing that writes, runs a command, or starts an agent.
+  const tools = input.knowledgeTools === true
+    ? ["--tools", "Read,Glob,Grep,Skill", "--allowedTools", "Read,Glob,Grep"]
+    : input.readOnly === true
+    ? ["--tools", "Read,Glob,Grep,Bash", "--allowedTools", "Read,Glob,Grep,Bash"]
+    : ["--tools", "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent", "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash"];
   return [
     "-p", "--output-format", "json",
     // The schema is one argv element, never shell-split. The artifact comes back as structured_output.
@@ -139,8 +162,7 @@ export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: nu
     "--permission-mode", "acceptEdits",
     // --allowedTools only skips permission prompts; it does not limit which tools exist. --tools does.
     // Skill and Agent stay available because the phase prompts run plugin skills and the reviewer agent.
-    "--tools", "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent",
-    "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash",
+    ...tools,
     "--disallowedTools", "WebFetch,WebSearch",
     // No MCP server may be attached: the workflow has no connector, browser, or network tool.
     "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",

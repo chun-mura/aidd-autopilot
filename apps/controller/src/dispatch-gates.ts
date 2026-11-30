@@ -16,7 +16,7 @@ import {
   assertOutputSize,
   type ControllerConfig,
 } from "./config.js";
-import { readEmergencyStop } from "./emergency-stop.js";
+import { isUnfinished, readEmergencyStop } from "./emergency-stop.js";
 import type { RefusedGate } from "./status-report.js";
 
 export interface DispatchGate {
@@ -170,7 +170,9 @@ async function walkDispatchGates(input: DispatchGateInput, mode: { stopAtRefusal
   let records: readonly RunRecord[] = [];
   await runGroup([{ name: "run_records", check: async () => { records = await input.readRecords(); } }]);
   for (const record of records) {
-    if (record.state === "retry_wait" && record.request !== undefined) {
+    // An unfinished follow-up pushes to a pull request whose base it pinned at dispatch; that base is gated like a retry's.
+    const unfinishedFollowUp = record.kind === "follow_up" && isUnfinished(record);
+    if ((record.state === "retry_wait" || unfinishedFollowUp) && record.request !== undefined) {
       addTarget(record.request.task.repository, record.request.workspace.base_branch ?? LEGACY_PULL_REQUEST_BASE);
     }
   }

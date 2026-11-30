@@ -11,13 +11,85 @@ const maxUsdBySize = {
   },
 } as const;
 
+/** knowledge.paths entries. Their form is checked by knowledgePathPatternProblem when the config is resolved. */
+const knowledgePaths = { type: "array", minItems: 1, maxItems: 20, items: { type: "string", minLength: 1, maxLength: 200 } } as const;
+const knowledgeMaxAddedLines = { type: "integer", minimum: 1, maximum: 200 } as const;
+const knowledgeMaxBytes = { type: "integer", minimum: 1, maximum: 16384 } as const;
+
 /** One deps-stage command. Control characters are refused: each command is passed as one argv entry. */
 const setupCommand = { type: "string", minLength: 1, maxLength: 1000, pattern: "^[^\\u0000-\\u001f\\u007f]+$" } as const;
 const MAX_SETUP_COMMANDS = 20;
+/** A follow-up finding id is copied into replies and idempotency markers, so it is a short token. */
+const followUpFindingId = { type: "string", pattern: "^[A-Za-z0-9_.-]{1,64}$" } as const;
+/** Upper bounds on what a follow-up request carries from GitHub. The controller truncates to these. */
+export const MAX_FOLLOW_UP_FINDINGS = 100;
+export const MAX_FOLLOW_UP_FINDING_BODY = 8000;
+
+/**
+ * What a follow-up run is asked to address on an existing pull request. Every `body` is untrusted text
+ * written on GitHub; the workflow passes it to the model only inside a delimited data block.
+ */
+const followUpSection = {
+  type: "object", additionalProperties: false,
+  required: ["pull_request", "head_sha", "findings"],
+  properties: {
+    pull_request: {
+      type: "object", additionalProperties: false,
+      required: ["number", "url"],
+      properties: { number: { type: "integer", minimum: 1 }, url: nonEmptyString },
+    },
+    /** The pull request head the run starts from. The workspace's base commit, and the remote tip publish expects. */
+    head_sha: { type: "string", pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    findings: {
+      type: "array", maxItems: MAX_FOLLOW_UP_FINDINGS,
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["id", "kind", "body"],
+        properties: {
+          id: followUpFindingId,
+          kind: { enum: ["review", "review_comment"] },
+          author: nonEmptyString,
+          path: nonEmptyString,
+          line: { type: "integer", minimum: 1 },
+          body: { type: "string", maxLength: MAX_FOLLOW_UP_FINDING_BODY },
+        },
+      },
+    },
+  },
+} as const;
 /** One harness verification command, bounded like a setup command: it is run as `sh -c <command>`. */
 const verifyCommand = setupCommand;
 const MAX_VERIFY_COMMANDS = 20;
 const MAX_AUTOMATIONS = 10;
+
+/**
+ * Tool-call markup that leaked into model text, such as the closing tags of a tool call. Free text that
+ * reaches a PR body, an Issue comment, or validation_summary must not carry it.
+ */
+export const toolMarkupPattern = "</?(?:antml:)?(?:invoke|parameter|function_calls)\\b";
+
+/**
+ * Invisible characters that can hide or reorder text: zero-width, bidi controls, word joiners, BOM, and Unicode
+ * tags. Stripped from command output before a prompt and from model text before the PR body.
+ */
+export function stripInvisibleCharacters(text: string): string {
+  return text.replace(/[​-‏‪-‮⁠-⁩﻿\u{e0000}-\u{e007f}]/gu, "");
+}
+
+/** The BMP part of the same set, as a JSON Schema character class body (schema patterns stay in the BMP). */
+const invisibleCharacterClass = "\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2069\\ufeff";
+
+/**
+ * A high-risk path pattern of the review risk policy (matchesAnyPattern syntax). It is rendered into the PR body
+ * and passed to the ingest stage as one argv value, so it cannot start with "-" (it would read as a flag).
+ */
+const riskPathPattern = {
+  type: "string", minLength: 1, maxLength: 200,
+  pattern: `^[^\\u0000-\\u001f\\u007f\`${invisibleCharacterClass}-][^\\u0000-\\u001f\\u007f\`${invisibleCharacterClass}]*$`,
+} as const;
+const MAX_RISK_PATH_PATTERNS = 50;
+/** `shadow` computes and shows the classification in the pull request body only; `label` also applies the risk label. */
+const reviewRiskMode = { enum: ["shadow", "label"] } as const;
 
 export const runRequestSchema = {
   $id: "https://aidd.dev/autopilot/run-request-1.json",
@@ -27,6 +99,9 @@ export const runRequestSchema = {
   properties: {
     schema_version: { const: 1 },
     run_id: nonEmptyString,
+    /** Absent means "issue". A follow_up run adds commits to an existing autopilot pull request; it carries `follow_up`. */
+    kind: { enum: ["issue", "follow_up"] },
+    follow_up: followUpSection,
     task: {
       type: "object", additionalProperties: false,
       required: ["provider", "repository", "issue_number"],
@@ -75,6 +150,21 @@ export const runRequestSchema = {
         base_branch: nonEmptyString,
       },
     },
+    /**
+     * Knowledge proposal settings pinned at dispatch (Issue #30). Absent when the repository declares no `knowledge`.
+     * `paths` also marks a work pull request that changes a knowledge file; `enabled` lets the run propose additions.
+     */
+    knowledge: {
+      type: "object", additionalProperties: false,
+      required: ["enabled", "paths", "max_added_lines", "max_bytes", "max_usd"],
+      properties: {
+        enabled: { type: "boolean" },
+        paths: knowledgePaths,
+        max_added_lines: knowledgeMaxAddedLines,
+        max_bytes: knowledgeMaxBytes,
+        max_usd: { type: "number", minimum: 0 },
+      },
+    },
     /** Resolved deps-stage setup. Absent when the repository declares none, which keeps the npm default. */
     setup: {
       type: "object", additionalProperties: false,
@@ -98,6 +188,15 @@ export const runRequestSchema = {
         timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
+    /** Resolved review risk policy from the default branch. Absent when the repository declares none: shadow mode, no paths. */
+    review_risk: {
+      type: "object", additionalProperties: false,
+      required: ["mode", "high_risk_paths"],
+      properties: {
+        mode: reviewRiskMode,
+        high_risk_paths: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS, items: riskPathPattern },
+      },
+    },
   },
 } as const;
 
@@ -107,7 +206,8 @@ export const runResultSchema = {
   required: ["schema_version", "run_id", "status", "finished_at", "artifacts"],
   properties: {
     schema_version: { const: 1 }, run_id: nonEmptyString,
-    status: { enum: ["succeeded", "needs_info", "blocked", "failed", "split_proposed"] },
+    /** `no_changes` is valid only for a follow_up run: every finding was answered without a commit. The controller enforces it. */
+    status: { enum: ["succeeded", "no_changes", "needs_info", "blocked", "failed", "split_proposed"] },
     finished_at: { type: "string", format: "date-time" },
     artifacts: { type: "object", additionalProperties: { type: "string" } },
     manifest: {
@@ -120,6 +220,12 @@ export const runResultSchema = {
     },
     /** Egress proxy denials across the run's stages. Written by the runner parent, so it is absent on the agent's own result. */
     egress_denied_count: { type: "integer", minimum: 0 },
+    /**
+     * High-risk path rules that a path touched by any commit matched, as the ingest stage found them. Written by the
+     * runner parent from ingest's report, replacing anything the agent wrote, so the controller's review risk level
+     * never rests on the agent stage alone. Absent when no branch was ingested.
+     */
+    risk_path_matches: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS + 1, uniqueItems: true, items: riskPathPattern },
   },
 } as const;
 
@@ -128,6 +234,8 @@ export const artifactDiagnosticFields = [
   "$", "ambiguous", "questions", "size", "needs_design", "design_reason", "summary", "doc_path", "critical", "findings", "split_needed", "findings[]",
   "findings[].finding_id", "findings[].status", "findings[].evidence", "findings[].rationale",
   "fixed", "status", "details", "checks", "pr", "pr.title", "pr.body",
+  "dispositions", "dispositions[]", "dispositions[].finding_id", "dispositions[].status", "dispositions[].evidence",
+  "dispositions[].rationale",
 ] as const;
 export const artifactDiagnosticReasons = [
   "missing", "not_object", "not_string", "not_boolean", "not_array", "not_string_array", "empty",
@@ -222,6 +330,18 @@ export const repositoryConfigSchema = {
         timeout_seconds: { type: "integer", minimum: 1 },
       },
     },
+    knowledge: {
+      type: "object", additionalProperties: false,
+      properties: {
+        enabled: { type: "boolean" },
+        paths: knowledgePaths,
+        max_added_lines: knowledgeMaxAddedLines,
+        max_bytes: knowledgeMaxBytes,
+        max_usd: { type: "number", minimum: 0 },
+        /** Open aidd:knowledge pull requests at which dispatch stops proposing more. */
+        max_open_pull_requests: { type: "integer", minimum: 1, maximum: 3 },
+      },
+    },
     verify: {
       type: "object", additionalProperties: false,
       required: ["commands"],
@@ -286,6 +406,65 @@ export const repositoryConfigSchema = {
         },
       },
     },
+    /** Follow-up runs on this repository's autopilot pull requests. Values may only narrow the host's. */
+    follow_up: {
+      type: "object", additionalProperties: false,
+      properties: {
+        /** Start a follow-up on a trusted "changes requested" review. Defaults to true. */
+        review: { type: "boolean" },
+        max_runs_per_pull_request: { type: "integer", minimum: 1 },
+        max_usd_per_pull_request: { type: "number", minimum: 0 },
+        max_consecutive_failures: { type: "integer", minimum: 1 },
+      },
+    },
+    review_risk: {
+      type: "object", additionalProperties: false,
+      properties: {
+        mode: reviewRiskMode,
+        high_risk_paths: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS, items: riskPathPattern },
+      },
+    },
+  },
+} as const;
+
+/** Paths that make a pull request high risk whatever the repository declares: the policy file itself. */
+export const ALWAYS_HIGH_RISK_PATHS: readonly string[] = [".aidd/autopilot.json"];
+
+/** One line of model-written text that reaches the PR body: bounded, single line, no tool-call markup. */
+const riskText = (maxLength: number) => ({
+  type: "string", minLength: 1, maxLength,
+  // One line with visible text, and no bidi control or zero-width character that could hide or reorder it.
+  pattern: `^[^\\u0000-\\u001f\\u007f${invisibleCharacterClass}]*[^\\s\\u0000-\\u001f\\u007f${invisibleCharacterClass}][^\\u0000-\\u001f\\u007f${invisibleCharacterClass}]*$`,
+  not: { pattern: toolMarkupPattern },
+}) as const;
+
+/**
+ * The risk phase's model output: aidd autonomous-review's high-risk areas applied to the branch. Untrusted: the
+ * workflow and the controller both validate it, and only its level and these bounded lines are used.
+ */
+export const riskAssessmentSchema = {
+  type: "object", additionalProperties: false,
+  required: ["level", "reasons", "checklist"],
+  properties: {
+    level: { enum: ["low", "high"] },
+    reasons: { type: "array", minItems: 1, maxItems: 10, items: riskText(300) },
+    checklist: { type: "array", minItems: 1, maxItems: 10, items: riskText(200) },
+  },
+} as const;
+
+/**
+ * The `review_risk` result artifact. `matched_rules` are the policy patterns (or ALWAYS_HIGH_RISK_PATHS entries)
+ * that a changed path matched; the workflow computed them without the model. `level` is high when the model said
+ * high or any rule matched.
+ */
+export const reviewRiskSchema = {
+  $id: "https://aidd.dev/autopilot/review-risk-1.json",
+  type: "object", additionalProperties: false,
+  required: ["level", "model", "matched_rules"],
+  properties: {
+    level: { enum: ["low", "high"] },
+    model: riskAssessmentSchema,
+    matched_rules: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS + 1, uniqueItems: true, items: riskPathPattern },
   },
 } as const;
 
@@ -327,6 +506,8 @@ export const harnessVerificationSchema = {
 } as const;
 
 export type RunRequest = FromSchema<typeof runRequestSchema>;
+export type RiskAssessment = FromSchema<typeof riskAssessmentSchema>;
+export type ReviewRisk = FromSchema<typeof reviewRiskSchema>;
 export type HarnessVerification = FromSchema<typeof harnessVerificationSchema>;
 export type RunResult = FromSchema<typeof runResultSchema>;
 export type RunEvent = FromSchema<typeof runEventSchema>;

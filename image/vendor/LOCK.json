@@ -4,10 +4,10 @@
     {
       "name": "aidd",
       "repository": "https://github.com/chun-mura/aidd.git",
-      "commit": "ee3092fcb3ce9b2298564e45288581c22c342ce7",
-      "git_tree": "d7a4dcbf7cc02568396f13b179efdbae052d9c42",
+      "commit": "714752f23eeee6bb974d29b4be11ef224840b6ff",
+      "git_tree": "563a6cc9cf9102b1d238bf2273cd8b8022922c55",
       "commit_object": "provenance/aidd.commit",
-      "version": "0.109.0",
+      "version": "0.122.0",
       "directory": "aidd"
     },
     {

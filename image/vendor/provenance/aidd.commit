@@ -1,9 +1,26 @@
-tree d7a4dcbf7cc02568396f13b179efdbae052d9c42
-parent 07ece2c0f600eef86b3920bdfdd88e648e5bc5de
-parent 6d87b00859f7a6a39469ae759cc03c067ed709d3
-author chun-mura <42920380+chun-mura@users.noreply.github.com> 1795908675 +0900
-committer GitHub <noreply@github.com> 1795908675 +0900
+tree 563a6cc9cf9102b1d238bf2273cd8b8022922c55
+parent bbb988554a249b8e46fe2cc721f51b7e6cea65de
+parent a82903c7d6bd5477b85f2f03e46708647e715a2e
+author nakamurakohki <42920380+chun-mura@users.noreply.github.com> 1796000364 +0900
+committer GitHub <noreply@github.com> 1796000364 +0900
+gpgsig -----BEGIN PGP SIGNATURE-----
+ 
+ wsFcBAABCAAQBQJrDMpsCRC1aQ7uu5UhlAAAvuYQAHKKm7zTopA7pzTYDiAneeOl
+ Ga/KE3OixrldakLXwZT09NdO5QYc3GCho7gGM1ReynAQ5qqBKcuSzUb/rnrTj5a7
+ BrAOnWp8ZcNj4T7/oJ0AYMlEdoen5DA7CkxwUNfIP68MqlxZn70hF1etQ2U9ElvS
+ GlsW4vl4ghhBsG4JHJt0VPhoHhq7zNj6A7pFlC/mTIL/XJvHOOHSx/KXjuSkydcB
+ 54M2nZzHxvHcrFyXShzUR50WkXZ3xHz6GMgJpFnrEtuU+iXL1YYsIZVoOzB4d/HR
+ TY06iU91f+vLFgf/ZzBpmvcB/Kqvu69DOHR2GZVM363Ql6aKPKP2ZjZIST0W/6Gz
+ Tsuqnoa8bkll04FZ1bku1q6VRlFL2TcJUJ6C4sAszazdpZr/9zdh5g7fZZtQOFSJ
+ OtXHq+U6tHYkwWIakip93gicNFRIsCpbviIGYWgQOLSxLriwpNeXGhT/m1rmwt8j
+ 4xudCv/x8xNOmFYB4F1LD9O8u+f6dSIDFLYjVhNWDpho52Zdmyqn7jCdKkNqRaFX
+ i5p+hMT4U3hqpWqePoXMpheOiQ2ZqbKI27UwVF0i9fYbawy9XUB1DPJekcVi5dSg
+ ilZcLYfeclYXtcERZHr8xYSGTbmv2BzlzlxuGvr21wbb5Y0F77O/a65H4fJ5YCLn
+ YMbF5Dwp2ImfJqwZLrnI
+ =tU7R
+ -----END PGP SIGNATURE-----
+ 
 
-Merge pull request #242 from chun-mura/docs/assurance-qualification
+Merge pull request #269 from chun-mura/feat/run-knowledge-skill
 
-対応構成の適合判定と導入から公開までの受け入れ実証を整える (#161)
+aidd-autopilot 向けの headless の知見の抽出 skill (knowledge-proposal) を追加

@@ -58,6 +58,17 @@ interface FakeBehavior {
   agentDeclaresDenialArtifact?: boolean;
   /** The agent's own result claims a denial count. */
   agentClaimsDenialCount?: number;
+  /** Knowledge settings pinned in the request (Issue #30). */
+  requestKnowledge?: RunRequest["knowledge"];
+  /** The knowledge part of the ingest report. */
+  ingestKnowledge?: unknown;
+  /** Extra artifacts in the agent's result, and whether a knowledge.bundle is in its manifest. */
+  agentArtifacts?: Record<string, string>;
+  knowledgeBundle?: boolean;
+  /** The agent's own result claims risk path matches. */
+  agentClaimsRiskPathMatches?: string[];
+  /** What the ingest report says about risk path matches (default: the field is absent). */
+  ingestRiskPathMatches?: unknown;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -167,12 +178,13 @@ async function writeQuarantine(
   status: RunResult["status"],
   artifacts: Record<string, string>,
   withBundle: boolean,
-  extra: { declareDenialArtifact?: boolean; claimedDenialCount?: number } = {},
+  extra: { declareDenialArtifact?: boolean; claimedDenialCount?: number; claimedRiskPathMatches?: string[]; ingestRiskPathMatches?: unknown; knowledgeBundle?: boolean; ingestKnowledge?: unknown } = {},
 ): Promise<void> {
   const events = `${JSON.stringify({ schema_version: 1, run_id: RUN_ID, type: "phase_completed", occurred_at: "2026-11-28T00:00:00.000Z", phase: "workflow" })}\n`;
   const files: Record<string, Buffer> = { "events.ndjson": Buffer.from(events) };
   if (withBundle) files["branch.bundle"] = Buffer.from("bundle-bytes");
   if (extra.declareDenialArtifact === true) files["egress-denials.json"] = Buffer.from("{}\n");
+  if (extra.knowledgeBundle === true) files["knowledge.bundle"] = Buffer.from("knowledge-bundle-bytes");
   const manifest = `${JSON.stringify({
     schema_version: 1,
     artifacts: Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")])),
@@ -183,6 +195,7 @@ async function writeQuarantine(
     ...runResult(status, artifacts),
     manifest: { file: manifestFile, sha256: manifestSha },
     ...(extra.claimedDenialCount === undefined ? {} : { egress_denied_count: extra.claimedDenialCount }),
+    ...(extra.claimedRiskPathMatches === undefined ? {} : { risk_path_matches: extra.claimedRiskPathMatches }),
   };
   await mkdir(directory, { recursive: true });
   for (const [name, bytes] of Object.entries(files)) await writeFile(join(directory, name), bytes);
@@ -191,6 +204,8 @@ async function writeQuarantine(
   await writeFile(join(directory, "ingest-report.json"), `${JSON.stringify({
     schema_version: 1, verdict: "accept", reasons: [], base: BASE, branch: "aidd/issue-1", status, tip: TIP,
     counts: { files: 3, total_bytes: 10, commits: 1 }, limits: {},
+    ...(extra.ingestKnowledge === undefined ? {} : { knowledge: extra.ingestKnowledge }),
+    ...(extra.ingestRiskPathMatches === undefined ? {} : { risk_path_matches: extra.ingestRiskPathMatches }),
   })}\n`);
 }
 
@@ -202,7 +217,7 @@ async function writeIngestReject(directory: string): Promise<void> {
   })}\n`);
 }
 
-async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"]; runnerGitHubCredential?: StagedRunnerOptions["runnerGitHubCredential"]; revokeRunnerGitHubCredential?: StagedRunnerOptions["revokeRunnerGitHubCredential"]; warn?: StagedRunnerOptions["warn"] } = {}) {
+async function fixture(options: { reviewRisk?: RunRequest["review_risk"]; shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"]; runnerGitHubCredential?: StagedRunnerOptions["runnerGitHubCredential"]; revokeRunnerGitHubCredential?: StagedRunnerOptions["revokeRunnerGitHubCredential"]; warn?: StagedRunnerOptions["warn"]; followUp?: { headSha: string } } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
   temporaryDirectories.push(root);
   const artifactRoot = join(root, "artifacts");
@@ -227,6 +242,12 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     workflow: { id: "aidd", version: "1" },
     limits: { max_usd: 10, max_wall_clock_seconds: options.maxWallClockSeconds ?? 60, max_attempts: 1 },
     workspace: { branch: "aidd/issue-1", artifact_dir: artifactDirectory, working_dir: prepared },
+    ...(options.behavior?.requestKnowledge === undefined ? {} : { knowledge: options.behavior.requestKnowledge }),
+    ...(options.followUp === undefined ? {} : {
+      kind: "follow_up" as const,
+      follow_up: { pull_request: { number: 12, url: "https://github.com/owner/repo/pull/12" }, head_sha: options.followUp.headSha, findings: [] },
+    }),
+    ...(options.reviewRisk === undefined ? {} : { review_risk: options.reviewRisk }),
   };
   const requestPath = join(artifactDirectory, "request.json");
   await writeFile(requestPath, `${JSON.stringify(request)}\n`);
@@ -243,9 +264,13 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
         await writeIngestReject(quarantine);
         return;
       }
-      await writeQuarantine(quarantine, behavior.resultStatus ?? "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
+      await writeQuarantine(quarantine, behavior.resultStatus ?? "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B", ...behavior.agentArtifacts }, behavior.omitBundle !== true, {
+        knowledgeBundle: behavior.knowledgeBundle === true,
+        ingestKnowledge: behavior.ingestKnowledge,
         declareDenialArtifact: behavior.agentDeclaresDenialArtifact === true,
         ...(behavior.agentClaimsDenialCount === undefined ? {} : { claimedDenialCount: behavior.agentClaimsDenialCount }),
+        ...(behavior.agentClaimsRiskPathMatches === undefined ? {} : { claimedRiskPathMatches: behavior.agentClaimsRiskPathMatches }),
+        ...(behavior.ingestRiskPathMatches === undefined ? {} : { ingestRiskPathMatches: behavior.ingestRiskPathMatches }),
       });
     },
     async () => undefined,
@@ -676,6 +701,120 @@ describe("StagedDockerRunner", () => {
   });
 });
 
+describe("StagedDockerRunner knowledge proposals", () => {
+  const knowledge = { enabled: true, paths: ["CLAUDE.md", "docs/agents/**"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5 };
+  const KNOWLEDGE_TIP = "d".repeat(40);
+  const accepted = { touched_paths: [], proposal: { verdict: "accept", reasons: [], tip: KNOWLEDGE_TIP, files: [{ path: "CLAUDE.md", added_lines: 2 }] } };
+
+  async function knowledgeRun(behavior: FakeBehavior, options: { shadowMode?: boolean } = {}) {
+    const run = await fixture({ ...options, behavior: { requestKnowledge: knowledge, agentArtifacts: { knowledge_branch: "aidd/issue-1-knowledge", knowledge_summary: "要約" }, knowledgeBundle: true, ...behavior } });
+    const collected = await run.launcher.collect(await run.launcher.launch(run.requestPath)) as RunResult;
+    const manifest = JSON.parse(await readFile(join(run.artifactDirectory, collected.manifest!.file), "utf8")) as { artifacts: Record<string, string> };
+    return { ...run, collected, manifest };
+  }
+
+  it("passes the knowledge settings to ingest, and only the paths when proposals are disabled", async () => {
+    const enabled = await knowledgeRun({ ingestKnowledge: accepted });
+    const ingestArguments = enabled.docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingestArguments.join(" ")).toContain("--knowledge-path CLAUDE.md --knowledge-path docs/agents/** --knowledge-branch aidd/issue-1-knowledge --knowledge-max-added-lines 40 --knowledge-max-bytes 4096");
+    const disabled = await knowledgeRun({ requestKnowledge: { ...knowledge, enabled: false }, ingestKnowledge: { touched_paths: [] }, knowledgeBundle: false, agentArtifacts: {} });
+    const disabledArguments = disabled.docker.stageRuns("ingest")[0]!.arguments;
+    expect(disabledArguments).toContain("--knowledge-path");
+    expect(disabledArguments).not.toContain("--knowledge-branch");
+  });
+
+  it("publishes an accepted knowledge branch with the work branch and records its files", async () => {
+    const { docker, collected, manifest } = await knowledgeRun({
+      ingestKnowledge: accepted,
+      publishStdout: `${JSON.stringify({ status: "published", branch: "aidd/issue-1", tip: TIP, knowledge: { status: "published", branch: "aidd/issue-1-knowledge", tip: KNOWLEDGE_TIP } })}\n`,
+    });
+    const publishArguments = docker.stageRuns("publish")[0]!.arguments.join(" ");
+    expect(publishArguments).toContain(`--knowledge-bundle /run/aidd-publish/knowledge.bundle --knowledge-branch aidd/issue-1-knowledge --knowledge-expected-tip ${KNOWLEDGE_TIP} --time-budget-ms 270000`);
+    expect(collected).toMatchObject({
+      status: "succeeded",
+      artifacts: { knowledge_branch: "aidd/issue-1-knowledge", knowledge_files: '[{"path":"CLAUDE.md","added_lines":2}]', knowledge_summary: "要約" },
+    });
+    expect(manifest.artifacts).toHaveProperty("knowledge.bundle");
+  });
+
+  it("drops the proposal and keeps the work branch when the knowledge push fails", async () => {
+    const { collected, manifest } = await knowledgeRun({
+      ingestKnowledge: accepted,
+      publishStdout: `${JSON.stringify({ status: "published", branch: "aidd/issue-1", tip: TIP, knowledge: { status: "refused", code: "push-failed" } })}\n`,
+    });
+    expect(collected.status).toBe("succeeded");
+    expect(collected.artifacts).not.toHaveProperty("knowledge_branch");
+    expect(collected.artifacts.knowledge_rejected).toBe("publish-failed:push-failed");
+    expect(manifest.artifacts).not.toHaveProperty("knowledge.bundle");
+  });
+
+  it("drops a proposal ingest rejected, and does not pass it to publish", async () => {
+    const { docker, collected, manifest } = await knowledgeRun({
+      ingestKnowledge: { touched_paths: [], proposal: { verdict: "reject", reasons: ["knowledge-not-knowledge-file:src/x.md"], tip: null, files: [] } },
+    });
+    expect(collected.status).toBe("succeeded");
+    expect(collected.artifacts).not.toHaveProperty("knowledge_branch");
+    expect(collected.artifacts.knowledge_rejected).toBe("knowledge-not-knowledge-file:src/x.md");
+    expect(docker.stageRuns("publish")[0]!.arguments).not.toContain("--knowledge-bundle");
+    expect(manifest.artifacts).not.toHaveProperty("knowledge.bundle");
+  });
+
+  it("never publishes a knowledge branch on a shadow run", async () => {
+    const { collected } = await knowledgeRun({ ingestKnowledge: accepted }, { shadowMode: true });
+    expect(collected.artifacts).not.toHaveProperty("knowledge_branch");
+    expect(collected.artifacts.knowledge_rejected).toBe("not-published");
+  });
+
+  it("takes the work branch's knowledge paths from ingest and removes the agent's own claims", async () => {
+    const { collected } = await knowledgeRun({
+      requestKnowledge: { ...knowledge, enabled: false },
+      knowledgeBundle: false,
+      agentArtifacts: { knowledge_paths_touched: '["README.md"]', knowledge_files: "[]" },
+      ingestKnowledge: { touched_paths: ["CLAUDE.md", "src/x.ts", ".claude/x.md"] },
+    });
+    expect(collected.artifacts.knowledge_paths_touched).toBe('["CLAUDE.md"]');
+    expect(collected.artifacts).not.toHaveProperty("knowledge_files");
+  });
+});
+
+describe("StagedDockerRunner follow-up runs", () => {
+  it("publishes onto the pull request branch only if the remote is still at the pinned head", async () => {
+    const { launcher, docker, requestPath } = await fixture({ followUp: { headSha: BASE } });
+
+    expect(await launcher.collect(await launcher.launch(requestPath))).toMatchObject({ status: "succeeded" });
+
+    const publish = docker.stageRuns("publish")[0]!.arguments;
+    expect(publish).toEqual(expect.arrayContaining(["--expected-tip", TIP, "--expected-remote-tip", BASE, "--branch", "aidd/issue-1"]));
+  });
+
+  it("refuses to launch when the prepared base is not the pinned pull request head", async () => {
+    const { launcher, requestPath } = await fixture({ followUp: { headSha: "d".repeat(40) } });
+
+    await expect(launcher.launch(requestPath)).rejects.toThrow("pull request head");
+  });
+
+  it("never publishes a blocked follow-up, even with an accepted bundle", async () => {
+    const { launcher, docker, requestPath } = await fixture({ followUp: { headSha: BASE }, behavior: { resultStatus: "blocked" } });
+
+    expect(await launcher.collect(await launcher.launch(requestPath))).toMatchObject({ status: "blocked" });
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it("starts no publish stage for a no_changes result", async () => {
+    const { launcher, docker, requestPath } = await fixture({ followUp: { headSha: BASE }, behavior: { omitBundle: true, resultStatus: "no_changes" } });
+
+    expect(await launcher.collect(await launcher.launch(requestPath))).toMatchObject({ status: "no_changes" });
+    expect(docker.stageRuns("ingest")).toHaveLength(1);
+    expect(docker.stageRuns("publish")).toEqual([]);
+  });
+
+  it("passes no expected remote tip for an Issue run", async () => {
+    const { launcher, docker, requestPath } = await fixture();
+    await launcher.collect(await launcher.launch(requestPath));
+    expect(docker.stageRuns("publish")[0]!.arguments).not.toContain("--expected-remote-tip");
+  });
+});
+
 describe("StagedDockerRunner bundle and volume sizing", () => {
   it("passes the bundle size cap to the ingest stage, separately from the per-file cap", async () => {
     const { launcher, docker, requestPath } = await fixture({ limits: { maxBundleBytes: 300 * 1024 * 1024 } });
@@ -948,6 +1087,46 @@ describe("StagedDockerRunner outcome is never changed by the denial record", () 
     const ingest = docker.stageRuns("ingest")[0]!.arguments;
     expect(ingest).toEqual(expect.arrayContaining(["--max-files", String(MAX_FILES - 1)]));
     expect(ingest).toEqual(expect.arrayContaining(["--max-total-bytes", String(MAX_BYTES - 64 * 1024)]));
+  });
+
+  it("hands the pinned high-risk paths to ingest and writes ingest's matches into the result, over the agent's claim", async () => {
+    const { launcher, requestPath, docker } = await fixture({
+      reviewRisk: { mode: "label", high_risk_paths: ["src/auth/**", "**/migrations/**"] },
+      behavior: { agentClaimsRiskPathMatches: [], ingestRiskPathMatches: ["src/auth/**"] },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    const ingest = docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingest.slice(-4)).toEqual(["--high-risk-path", "src/auth/**", "--high-risk-path", "**/migrations/**"]);
+    expect(collected).toMatchObject({ status: "succeeded", risk_path_matches: ["src/auth/**"] });
+  });
+
+  it("drops an agent's own risk_path_matches when ingest reports none", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { agentClaimsRiskPathMatches: ["src/auth/**"] } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "succeeded", risk_path_matches: [] });
+  });
+
+  it.each([
+    ["a rule the run did not declare", ["infra/**"]],
+    ["a non-array", "src/auth/**"],
+    ["a repeated rule", ["src/auth/**", "src/auth/**"]],
+  ])("fails the run when ingest reports %s as a risk path match", async (_name, matches) => {
+    const { launcher, requestPath } = await fixture({
+      reviewRisk: { mode: "shadow", high_risk_paths: ["src/auth/**"] },
+      behavior: { ingestRiskPathMatches: matches },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "failed" });
+    expect(collected.artifacts.message).toContain("invalid risk path matches");
   });
 
   it("refuses limits too small to leave room for the denial record, when the runner is built", async () => {

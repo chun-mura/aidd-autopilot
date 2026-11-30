@@ -212,6 +212,72 @@ describe("resolveRepositoryConfig setup", () => {
   });
 });
 
+describe("resolveRepositoryConfig follow_up", () => {
+  const hostFollowUp = { review: true, max_runs_per_pull_request: 3, max_usd_per_pull_request: 10, max_consecutive_failures: 2, poll_interval_seconds: 300 };
+
+  it("leaves follow_up out when the repository declares none, so the host policy applies", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, hostFollowUp, snapshot: present({ schema_version: 1 }) }))
+      .not.toHaveProperty("follow_up");
+  });
+
+  it("narrows the host policy with the declared values", () => {
+    expect(resolveRepositoryConfig({
+      hostLimits, hostMaxConcurrentRuns, hostFollowUp,
+      snapshot: present({ schema_version: 1, follow_up: { review: false, max_runs_per_pull_request: 1, max_usd_per_pull_request: 4 } }),
+    })).toMatchObject({
+      ok: true,
+      follow_up: { review: false, max_runs_per_pull_request: 1, max_usd_per_pull_request: 4, max_consecutive_failures: 2, poll_interval_seconds: 300 },
+    });
+  });
+
+  it("rejects a value larger than the host's instead of clamping it", () => {
+    const resolution = resolveRepositoryConfig({
+      hostLimits, hostMaxConcurrentRuns, hostFollowUp,
+      snapshot: present({ schema_version: 1, follow_up: { max_runs_per_pull_request: 4, max_usd_per_pull_request: 10.5, max_consecutive_failures: 3 } }),
+    });
+    expect(resolution).toMatchObject({ ok: false });
+    expect(resolution.ok ? [] : resolution.errors).toEqual([
+      "/follow_up/max_runs_per_pull_request 4 exceeds the host limit 3",
+      "/follow_up/max_usd_per_pull_request 10.5 exceeds the host limit 10",
+      "/follow_up/max_consecutive_failures 3 exceeds the host limit 2",
+    ]);
+  });
+
+  it("defaults the host policy from the task budget when none is given", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, follow_up: { max_usd_per_pull_request: 10 } }) }))
+      .toMatchObject({ ok: true, follow_up: { max_runs_per_pull_request: 3, max_usd_per_pull_request: 10, max_consecutive_failures: 2 } });
+  });
+});
+
+describe("resolveRepositoryConfig review_risk", () => {
+  const resolve = (config: Record<string, unknown>) =>
+    resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, ...config }) });
+
+  it("leaves the policy out when the file declares none, which the controller treats as shadow with no paths", () => {
+    expect(resolve({})).not.toHaveProperty("reviewRisk");
+  });
+
+  it("defaults the mode to shadow and the paths to none", () => {
+    expect(resolve({ review_risk: {} })).toMatchObject({ ok: true, reviewRisk: { mode: "shadow", high_risk_paths: [] } });
+  });
+
+  it("pins the declared mode and paths", () => {
+    expect(resolve({ review_risk: { mode: "label", high_risk_paths: ["src/auth/**", "**/migrations/**"] } }))
+      .toMatchObject({ ok: true, reviewRisk: { mode: "label", high_risk_paths: ["src/auth/**", "**/migrations/**"] } });
+  });
+
+  it.each([
+    ["an unknown mode", { mode: "approve" }],
+    ["an unknown key", { auto_merge: true }],
+    ["a path with a control character", { high_risk_paths: ["src/\nauth"] }],
+    ["a path with a backtick", { high_risk_paths: ["src/`auth`"] }],
+    ["an oversized path", { high_risk_paths: ["a".repeat(201)] }],
+    ["too many paths", { high_risk_paths: Array.from({ length: 51 }, (_, index) => `dir${index}/**`) }],
+  ])("refuses %s", (_name, reviewRisk) => {
+    expect(resolve({ review_risk: reviewRisk })).toMatchObject({ ok: false });
+  });
+});
+
 describe("resolveRepositoryConfig verify", () => {
   it("leaves verify out of the resolution when the file declares none", () => {
     expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1 }) })).not.toHaveProperty("verify");
@@ -239,5 +305,50 @@ describe("resolveRepositoryConfig verify", () => {
         errors: [`/verify/timeout_seconds ${HOST_VERIFY_TIMEOUT_SECONDS + 1} exceeds the host limit ${HOST_VERIFY_TIMEOUT_SECONDS}`],
         blob_sha: "blob-1",
       });
+  });
+});
+
+describe("resolveRepositoryConfig knowledge", () => {
+  it("leaves knowledge out when the repository declares none", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1 }) }))
+      .not.toHaveProperty("knowledge");
+  });
+
+  it("fills the defaults: disabled, CLAUDE.md and AGENTS.md, 40 lines, 4096 bytes, 0.5 USD, one open pull request", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, knowledge: {} }) }))
+      .toMatchObject({
+        ok: true,
+        knowledge: { enabled: false, paths: ["CLAUDE.md", "AGENTS.md"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5, max_open_pull_requests: 1 },
+      });
+  });
+
+  it("lowers the default phase budget to 20% of a small host budget", () => {
+    expect(resolveRepositoryConfig({ hostLimits: { ...hostLimits, max_usd: 1 }, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, knowledge: {} }) }))
+      .toMatchObject({ ok: true, knowledge: { max_usd: 0.2 } });
+  });
+
+  it("rejects a phase budget above 20% of the host budget", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, knowledge: { max_usd: 2.01 } }) }))
+      .toMatchObject({ ok: false, errors: ["/knowledge/max_usd 2.01 exceeds 20% of the host max_usd 10"] });
+  });
+
+  it.each([".claude/**", ".github/workflows/x.md", ".aidd/autopilot.json", "docs/../CLAUDE.md", "/CLAUDE.md", "src/**"])(
+    "rejects the knowledge path %s as a configuration error",
+    (pattern) => {
+      const resolution = resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, knowledge: { paths: ["CLAUDE.md", pattern] } }) });
+      expect(resolution).toMatchObject({ ok: false });
+      expect(resolution.ok ? "" : resolution.errors[0]).toContain("/knowledge/paths/1");
+    },
+  );
+
+  it("keeps declared values", () => {
+    expect(resolveRepositoryConfig({
+      hostLimits,
+      hostMaxConcurrentRuns,
+      snapshot: present({ schema_version: 1, knowledge: { enabled: true, paths: ["docs/agents/**"], max_added_lines: 10, max_bytes: 100, max_usd: 1, max_open_pull_requests: 2 } }),
+    })).toMatchObject({
+      ok: true,
+      knowledge: { enabled: true, paths: ["docs/agents/**"], max_added_lines: 10, max_bytes: 100, max_usd: 1, max_open_pull_requests: 2 },
+    });
   });
 });

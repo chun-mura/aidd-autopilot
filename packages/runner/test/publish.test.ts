@@ -280,6 +280,72 @@ describe("publishBranch", () => {
   });
 });
 
+describe("publishBranch onto an existing branch (follow-up)", () => {
+  /** The remote already has BRANCH at the workspace base; the bundle adds one commit on top of it. */
+  async function followUpFixture(): Promise<Fixture & { base: string; workspace: string }> {
+    const scratch = await temporaryDirectory(roots);
+    const workspace = join(scratch, "work");
+    const { base } = await makeRepository(workspace);
+    const remote = join(scratch, "remote.git");
+    await mkdir(remote);
+    git(remote, ["init", "-q", "--bare", "."]);
+    git(workspace, ["push", "-q", remote, `${base}:refs/heads/${BRANCH}`]);
+    git(workspace, ["checkout", "-q", "-b", BRANCH]);
+    await commitFile(workspace, "src/fix.txt", "fix\n", "fix");
+    const tip = git(workspace, ["rev-parse", "HEAD"]);
+    const bundlePath = join(scratch, "branch.bundle");
+    await createBranchBundle({ workspace, baseSha: base, branch: BRANCH, outFile: bundlePath });
+    return { bundlePath, tip, remote, scratch, base, workspace };
+  }
+
+  /** Moves the remote branch to a commit the bundle does not contain, as a person pushing meanwhile would. */
+  async function moveRemote(fx: Fixture & { base: string; workspace: string }): Promise<string> {
+    git(fx.workspace, ["checkout", "-q", "-b", "aidd/other", fx.base]);
+    await commitFile(fx.workspace, "src/human.txt", "human\n", "human change");
+    const moved = git(fx.workspace, ["rev-parse", "HEAD"]);
+    git(fx.workspace, ["push", "-q", "--force", fx.remote, `${moved}:refs/heads/${BRANCH}`]);
+    return moved;
+  }
+
+  const remoteTip = (remote: string) => git(remote, ["rev-parse", `refs/heads/${BRANCH}`]);
+
+  it("fast-forwards the branch when the remote is still at the expected tip", async () => {
+    const fx = await followUpFixture();
+
+    await expect(publishBranch(optionsFor(fx, { expectedRemoteTip: fx.base }))).resolves.toEqual({ branch: BRANCH, tip: fx.tip });
+    expect(remoteTip(fx.remote)).toBe(fx.tip);
+  });
+
+  it("refuses with branch-moved, and pushes nothing, when the remote branch moved", async () => {
+    const fx = await followUpFixture();
+    const moved = await moveRemote(fx);
+
+    expect(await codeOf(publishBranch(optionsFor(fx, { expectedRemoteTip: fx.base })))).toBe("branch-moved");
+    expect(remoteTip(fx.remote)).toBe(moved);
+  });
+
+  it("refuses with branch-moved when the remote branch is gone", async () => {
+    const fx = await followUpFixture();
+    git(fx.remote, ["update-ref", "-d", `refs/heads/${BRANCH}`]);
+
+    expect(await codeOf(publishBranch(optionsFor(fx, { expectedRemoteTip: fx.base })))).toBe("branch-moved");
+    expect(refsOf(fx.remote)).toBe("");
+  });
+
+  it("is still refused by the remote when the push would not fast-forward", async () => {
+    const fx = await followUpFixture();
+    const moved = await moveRemote(fx);
+
+    expect(await codeOf(publishBranch(optionsFor(fx)))).toBe("push-failed");
+    expect(remoteTip(fx.remote)).toBe(moved);
+  });
+
+  it("refuses a malformed expected remote tip before any git command", async () => {
+    const fx = await followUpFixture();
+    expect(await codeOf(publishBranch(optionsFor(fx, { expectedRemoteTip: "main" })))).toBe("invalid-input");
+  });
+});
+
 describe("isProductionRemote", () => {
   it("accepts only https://github.com/<owner>/<repo>.git", () => {
     expect(isProductionRemote("https://github.com/owner/repo.git")).toBe(true);
