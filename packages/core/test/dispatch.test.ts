@@ -73,6 +73,7 @@ class ListingIssueSource implements IssueSource {
   }
   async publishPullRequest(_task: TaskRef, input: PullRequestInput): Promise<string> { return `https://example.test/pull/${input.idempotency_key}`; }
   async markDone(task: TaskRef): Promise<void> { this.calls.push(`markDone:${task.repository}#${task.issue_number}`); }
+  async markSplitProposed(task: TaskRef): Promise<void> { this.calls.push(`markSplitProposed:${task.repository}#${task.issue_number}`); }
 }
 
 function same(first: TaskRef, second: TaskRef): boolean {
@@ -122,6 +123,7 @@ function system(options: {
     limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 },
     workspace: (_task, runId) => ({ branch: `aidd/${runId}`, artifact_dir: `/artifacts/${runId}` }),
     modelDataPolicy: () => policy,
+    splitMessages: { pullRequest: () => ({ title: "t", body: "b" }), comment: () => "c" },
     createRunId: () => `run-${++sequence}`,
     now: () => NOW,
     ...(options.repositoryConfig === undefined ? {} : { repositoryConfig: options.repositoryConfig }),

@@ -1056,7 +1056,7 @@ describe("Controller split proposals", () => {
   it("opens the design-document pull request, comments, and ends the run as split_proposed", async () => {
     const ports = makePorts(splitResult({ ...valid, pr_title: "model title", pr_body: "model body" }));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markSplitProposed"]);
     expect(ports.issue.pullRequests).toEqual([{
@@ -1084,7 +1084,7 @@ describe("Controller split proposals", () => {
   ])("blocks a split_proposed result without %s", async (name, artifacts) => {
     const ports = makePorts(splitResult(artifacts));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.pullRequests).toEqual([]);
     expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: `Invalid split proposal: missing ${name}` })]);
@@ -1102,7 +1102,7 @@ describe("Controller split proposals", () => {
   ])("blocks a split_proposed result whose %s fails the check, naming only the check", async (name, artifacts) => {
     const ports = makePorts(splitResult(artifacts));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.pullRequests).toEqual([]);
     expect(ports.issue.blocked).toEqual([expect.objectContaining({ message: `Invalid split proposal: ${name}` })]);
@@ -1112,7 +1112,7 @@ describe("Controller split proposals", () => {
     const ports = makePorts(splitResult(valid), { issue: { markSplitProposedFailures: 1 } });
     const controller = new Controller(ports);
 
-    await controller.tick().catch(() => undefined);
+    await tick(controller).catch(() => undefined);
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "collecting", pull_request_url: "https://example.test/o/r/pull/1" });
 
     await controller.reconcile("run-1");
@@ -1130,7 +1130,7 @@ describe("Controller split proposals", () => {
       return undefined;
     };
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.pullRequests).toEqual([]);
     expect(ports.issue.splitComments).toEqual([]);

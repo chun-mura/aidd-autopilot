@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { aiddSplitMessages } from "@aidd-autopilot/workflow-aidd";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -98,6 +99,7 @@ class QueueIssueSource implements IssueSource {
     return `https://example.test/pull/${task.issue_number}`;
   }
   async markDone(task: TaskRef): Promise<void> { this.calls.push(`done:${task.issue_number}`); }
+  async markSplitProposed(task: TaskRef): Promise<void> { this.calls.push(`split:${task.issue_number}`); }
 }
 
 /**
@@ -169,6 +171,7 @@ async function fixture(queued: TaskRef[]) {
     limits: config.limits,
     workspace: (_task, runId) => ({ branch: `aidd/${runId}`, artifact_dir: join(directory, "artifacts", runId) }),
     modelDataPolicy: () => config.repositoryModelDataPolicies["owner/repo"],
+    splitMessages: aiddSplitMessages,
     createRunId: () => `run-${++sequence}`,
   });
   const system = () => ({
