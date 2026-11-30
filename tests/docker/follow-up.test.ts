@@ -169,8 +169,8 @@ describe.skipIf(!DOCKER_ENABLED)("follow-up runs on real Docker", () => {
     const collected = await run.runner.collect(run.launched) as { status: string; artifacts: Record<string, string> };
     await run.runner.cleanup(run.launched);
 
+    // The message depends on where the removal lands (container vanished, or its state could not be inspected).
     expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
-    expect(collected.artifacts.message).toContain("vanished during the agent stage");
 
     expect(git(repository.remote, ["rev-parse", `refs/heads/${run.branch}`])).toBe(run.head);
     expect(await countLabeled(run.runId)).toEqual(ZERO);

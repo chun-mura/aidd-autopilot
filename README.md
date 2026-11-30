@@ -225,6 +225,8 @@ controller は同じ PR の branch に修正の commit を足す run (follow-up 
 - 指摘ごとに fixed (直した commit の sha)・deferred・rejected と根拠を PR に返信する。inline コメントにはそのスレッドへ、review 本文への返事は PR へのコメント1件にまとめる
 - commit が要らなかった (全部 deferred か rejected) ときは push せず、返信だけを書く (`no_changes`)
 - `.aidd/autopilot.json` に `verify.commands` があれば、Issue の run と同じくハーネス検証を通す。通らなければ push しない
+- リスク判定 (`review_risk`) は follow-up run では行わない。リスク判定の phase もラベルの付け直しも無く、PR には Issue の run が付けた判定がそのまま残る。
+  follow-up の commit がリスクの高いパスに触れても判定は変わらないので、レビューする人が差分を見て判断する
 - follow-up run が止まった (`blocked`・`failed`・質問) ときは PR にコメントする。Issue のラベルは変えない (`aidd:done` のまま)。
   実行中は PR に `aidd:running` が付く
 - 上限: PR ごとに3回 (`max_runs_per_pull_request`)、合計 `max_usd_per_task` 分の予算 (`max_usd_per_pull_request`)、連続2回の失敗 (`max_consecutive_failures`)。

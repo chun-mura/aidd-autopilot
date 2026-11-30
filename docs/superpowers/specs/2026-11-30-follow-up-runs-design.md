@@ -231,6 +231,8 @@
 - #68 の `harness_verification` をそのまま使う。リポジトリの `verify` を follow-up の request にも固定し、出力の整形 (`sanitizeOutputTail`) は review の本文と同じ `sanitizeUntrustedText` を使う。
 - 指摘は 1 run あたり 100 件、本文は 1 件 8000 文字まで。
 - follow-up の review phase の `pr` は使わない (PR のタイトルと本文は書き換えない)。
+- リスク判定 (#24、`review_risk`) は follow-up では行わない。request に `review_risk` を入れないので、risk phase も ingest のパス照合もラベルも無い。PR には Issue の run の判定が残る。follow-up の commit を判定し直すことは、必要になったら別 Issue で扱う。
+- 期間予算 (#74) は follow-up の dispatch にも効く。上限で止めたときは PR にコメントせず、レビューは未処理のまま次の polling で判断し直す。
 
 ## 設計のレビューで所有者が決めたこと (2026-11-30)
 
