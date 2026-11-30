@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type FieldFailure, diagnoseVerificationArtifact, validateFailureDiagnostics } from "../src/artifact-diagnostics.js";
+import { type FieldFailure, diagnoseFollowUpArtifact, diagnoseVerificationArtifact, validateFailureDiagnostics } from "../src/artifact-diagnostics.js";
 
 describe("validateFailureDiagnostics", () => {
   it("counts every distinct failure but lists at most ten", () => {
@@ -17,6 +17,18 @@ describe("validateFailureDiagnostics", () => {
     const failures = diagnoseVerificationArtifact({ status: "pass", details: "ok</parameter>", checks: ["npm test"] });
 
     expect(failures).toEqual([{ field: "details", reason: "tool_markup" }]);
+  });
+
+  it("names follow-up disposition fields, markup in a rationale, and a set that does not match the findings", () => {
+    const diagnose = diagnoseFollowUpArtifact(["review-1", "comment-2"]);
+
+    expect(diagnose({ dispositions: [{ finding_id: "review-1", status: "rejected", rationale: "x</invoke>" }], summary: "s" }))
+      .toEqual([{ field: "dispositions[].rationale", reason: "tool_markup" }]);
+    expect(diagnose({ dispositions: [{ finding_id: "review-1", status: "fixed" }], summary: "s" }))
+      .toEqual([{ field: "dispositions[].evidence", reason: "missing" }]);
+    expect(diagnose({ dispositions: [{ finding_id: "review-1", status: "rejected", rationale: "x" }], summary: "s" }))
+      .toEqual([{ field: "dispositions", reason: "invalid_format" }]);
+    expect(diagnose({ dispositions: [] })).toEqual([{ field: "dispositions", reason: "invalid_format" }, { field: "summary", reason: "missing" }]);
   });
 
   it("reports an unidentified failure rather than an empty list when no field was named", () => {

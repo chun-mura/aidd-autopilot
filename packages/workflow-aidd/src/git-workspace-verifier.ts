@@ -32,6 +32,10 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
       && isAllowedRegularFileMode(indexMode);
   }
 
+  async commitsSince(input: { cwd: string; base: string }): Promise<string[]> {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(input.base)) throw new Error("Base must be a full commit id");
+    return (await git(input.cwd, ["rev-list", "--reverse", `${input.base}..HEAD`])).split("\n").filter((line) => line.length > 0);
+  }
 }
 
 function isContainedPath(root: string, candidate: string): boolean {
