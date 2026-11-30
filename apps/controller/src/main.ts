@@ -45,9 +45,12 @@ import { pruneTerminalRuns } from "./prune.js";
 import { buildRunReport, parseReportArguments, renderRunReportMarkdown } from "./run-report.js";
 import { loadReportRuns } from "./run-report-source.js";
 import { workspacePathFor } from "./run-paths.js";
+import { HoldingNotifier } from "./holding-notifier.js";
+import { WebhookNotifier } from "./webhook-notifier.js";
 import { assertRunId, isRunLockHeld, reportWorkerHandshake, runLockPath, spawnDetachedWorker, withRunLock, workerLogPath } from "./run-worker.js";
 import {
   activeEmergencyStopMessage,
+  emergencyStopId,
   emergencyStopMessage,
   isUnfinished,
   readEmergencyStop,
@@ -123,6 +126,8 @@ interface ControllerSystem {
   repositoryConfigs: RepositoryConfigLoader;
   stateDirectory: string;
   shadow?: ShadowIssueSource;
+  /** Absent when no notification is configured, and always in shadow mode (dry-run notifies no one). */
+  notifier?: HoldingNotifier;
 }
 
 /**
@@ -300,8 +305,16 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     config.limits,
     config.maxConcurrentRuns,
   );
+  const notifier = shadowMode || config.notifications === undefined
+    ? undefined
+    : new HoldingNotifier(new WebhookNotifier({
+      urlFile: config.notifications.webhookUrlFile,
+      ...(config.notifications.events === undefined ? {} : { events: config.notifications.events }),
+      dataDirectory: config.dataDirectory,
+    }));
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
+    ...(notifier === undefined ? {} : { notifier }),
     issue,
     runner,
     store: new FileRunStore(stateDirectory),
@@ -321,7 +334,14 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     repositoryConfig: (repository) => repositoryConfigs.get(repository),
     createRunId: randomUUID,
   });
-  return { controller, pullRequestPolicy: branchProtection, repositoryConfigs, stateDirectory, ...(shadow === undefined ? {} : { shadow }) };
+  return {
+    controller,
+    pullRequestPolicy: branchProtection,
+    repositoryConfigs,
+    stateDirectory,
+    ...(shadow === undefined ? {} : { shadow }),
+    ...(notifier === undefined ? {} : { notifier }),
+  };
 }
 
 export interface CliDependencies {
@@ -448,14 +468,17 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       if (outcome.markerWriteError !== undefined || outcome.failures.length > 0 || outcome.pending.length > 0) return 1;
     } else if (command === "resume") {
       const countLabeled = dependencies.countLabeledResources ?? (() => countLabeledRunResources({ runtime: config.containerRuntime, runtimeArgv0: config.containerRuntimeArgv0 }));
-      const { resumed, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
+      const { resumedStop, unreadable } = await withTickLockWithin(config.dataDirectory, "resume", waitOptions, async () => {
         const scan = await readStatuses(system.stateDirectory);
         return {
-          resumed: await resumeController({ dataDirectory: config.dataDirectory, records: scan.records, countLabeledResources: countLabeled }),
+          resumedStop: await resumeController({ dataDirectory: config.dataDirectory, records: scan.records, countLabeledResources: countLabeled }),
           unreadable: scan.unreadable,
         };
       });
-      stdout.write(`${JSON.stringify({ resumed })}\n`);
+      if (resumedStop !== undefined) {
+        await system.notifier?.notify({ type: "emergency_resume", id: `emergency_resume:${resumedStop}`, occurred_at: (dependencies.now ?? (() => new Date()))().toISOString() });
+      }
+      stdout.write(`${JSON.stringify({ resumed: resumedStop !== undefined })}\n`);
       for (const failure of unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "prune") {
       const result = await withTickLockWithin(config.dataDirectory, "prune", waitOptions, () => pruneTerminalRuns({
@@ -683,6 +706,9 @@ async function runEmergencyStop(input: {
     }
     ownedByWorkers = owned;
   };
+  // The blocks this stop delivers are notified only after every pass, so a slow webhook never delays cutting
+  // off in-flight work.
+  system.notifier?.hold();
   await assertMarker();
   // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
   const initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
@@ -713,6 +739,14 @@ async function runEmergencyStop(input: {
       markerReadUnderLock = markerWriteError === undefined;
     });
   }
+  // Every pass of this stop and a repeated stop keep the marker's id, so the event is sent once. A stop whose
+  // marker could not be written is notified too: dispatch may not be blocked, which is what most needs a human.
+  await system.notifier?.release([{
+    type: "emergency_stop",
+    id: `emergency_stop:${emergencyStopId(marker)}`,
+    occurred_at: input.now().toISOString(),
+    ...(markerWriteError === undefined ? {} : { marker_write_failed: true as const }),
+  }]);
   const finalScan = await readStatuses(system.stateDirectory, { quarantine: false });
   const pending = finalScan.records.filter(isUnfinished).map((record) => record.run_id);
   const runs = finalScan.records

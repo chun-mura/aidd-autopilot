@@ -9,8 +9,11 @@ import {
   type FakeRunnerOptions,
 } from "../../../fixtures/workflows/fake-runner.js";
 import {
+  BLOCK_REASONS,
   Controller,
   type IssueContext,
+  type NotificationEvent,
+  type Notifier,
   type IssueSource,
   type ModelDataPolicy,
   type PullRequestInput,
@@ -1077,6 +1080,23 @@ describe("Controller split proposals", () => {
     });
   });
 
+  it("notifies the split proposal with its design pull request, and no pull_request_created", async () => {
+    const events: NotificationEvent[] = [];
+    const ports = makePorts(splitResult(valid));
+
+    await tick(new Controller({ ...ports, notifier: { notify: async (event) => { events.push(event); } } }));
+
+    expect(events).toEqual([{
+      type: "split_proposed",
+      id: "run-1:split_proposed",
+      occurred_at: "2026-07-31T00:00:00.000Z",
+      repository: "o/r",
+      issue_number: 7,
+      run_id: "run-1",
+      pull_request_url: "https://example.test/o/r/pull/1",
+    }]);
+  });
+
   it.each([
     ["branch", { doc_path: valid.doc_path, split_trigger: "review" }],
     ["doc_path", { branch: valid.branch, split_trigger: "review" }],
@@ -1135,5 +1155,148 @@ describe("Controller split proposals", () => {
     expect(ports.issue.pullRequests).toEqual([]);
     expect(ports.issue.splitComments).toEqual([]);
     expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+});
+
+describe("Controller notifications", () => {
+  class RecordingNotifier implements Notifier {
+    readonly events: NotificationEvent[] = [];
+    constructor(private readonly failure?: Error) {}
+    async notify(event: NotificationEvent): Promise<void> {
+      this.events.push(structuredClone(event));
+      if (this.failure !== undefined) throw this.failure;
+    }
+  }
+  const at = "2026-07-31T00:00:00.000Z";
+
+  it("notifies a created pull request with the run id as its idempotent id", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "secret body" } }));
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([{
+      type: "pull_request_created",
+      id: "run-1:pull_request_created",
+      occurred_at: at,
+      repository: "o/r",
+      issue_number: 7,
+      run_id: "run-1",
+      pull_request_url: "https://example.test/o/r/pull/1",
+    }]);
+    expect(JSON.stringify(notifier.events)).not.toContain("secret body");
+  });
+
+  it("notifies needs-info without the questions", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(needsInfoResult(["What is the private detail?"]));
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([{ type: "needs_info", id: "run-1:needs_info", occurred_at: at, repository: "o/r", issue_number: 7, run_id: "run-1" }]);
+  });
+
+  it("notifies a runner-reported block with a controller-authored reason, never the runner message", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts({
+      schema_version: 1,
+      run_id: "run-1",
+      status: "blocked",
+      finished_at: at,
+      artifacts: { message: "model output that must not leave" },
+    });
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([{
+      type: "blocked",
+      id: "run-1:blocked",
+      occurred_at: at,
+      repository: "o/r",
+      issue_number: 7,
+      run_id: "run-1",
+      reason_code: "workflow_blocked",
+      reason: BLOCK_REASONS.workflow_blocked,
+    }]);
+  });
+
+  it("notifies a controller block with its reason code once the notice is delivered", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { launchError: new Error("runner launch timeout") },
+    });
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toEqual([expect.objectContaining({ type: "blocked", id: "run-1:blocked", reason_code: "launch_failed", reason: BLOCK_REASONS.launch_failed })]);
+  });
+
+  it("does not notify a block GitHub has not accepted yet, and notifies it once delivered", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { launchError: new Error("runner launch timeout") },
+      issue: { markBlockedFailures: 1 },
+    });
+    const controller = new Controller({ ...ports, notifier });
+
+    await expect(tick(controller)).rejects.toThrow("GitHub timeout");
+    expect(notifier.events).toEqual([]);
+
+    await controller.reconcile("run-1");
+    expect(notifier.events.map((event) => event.id)).toEqual(["run-1:blocked"]);
+  });
+
+  it("notifies an emergency-stop block with the emergency_stop code", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(retryableModelFailure("model overloaded"));
+    await tick(new Controller(ports));
+
+    await new Controller({ ...ports, notifier }).stopRun("run-1", "Emergency stop: operator text");
+
+    expect(notifier.events).toEqual([expect.objectContaining({ type: "blocked", run_id: "run-1", reason_code: "emergency_stop", reason: BLOCK_REASONS.emergency_stop })]);
+  });
+
+  it("derives a code for a pending notice recorded before notices had codes", async () => {
+    const notifier = new RecordingNotifier();
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), {
+      runner: { launchError: new Error("runner launch timeout") },
+      issue: { markBlockedFailures: 1 },
+    });
+    await expect(tick(new Controller(ports))).rejects.toThrow("GitHub timeout");
+    const { code: _code, ...legacyNotice } = ports.store.records.get("run-1")!.pending_notice!;
+    ports.store.records.set("run-1", { ...ports.store.records.get("run-1")!, pending_notice: legacyNotice });
+
+    await new Controller({ ...ports, notifier }).reconcile("run-1");
+
+    expect(notifier.events).toEqual([expect.objectContaining({ type: "blocked", reason_code: "reconcile_failed", reason: BLOCK_REASONS.reconcile_failed })]);
+  });
+
+  it("notifies an Issue blocked before any run with the block's idempotency key", async () => {
+    const notifier = new RecordingNotifier();
+    const conflict: TaskRef = { provider: "github", repository: "o/r", issue_number: 9 };
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }), { issue: { sizeConflicts: [conflict] } });
+
+    await new Controller({ ...ports, notifier }).dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 0 });
+
+    expect(notifier.events).toEqual([{
+      type: "blocked",
+      id: "issue:size-conflict:o/r:9",
+      occurred_at: at,
+      repository: "o/r",
+      issue_number: 9,
+      reason_code: "size_conflict",
+      reason: BLOCK_REASONS.size_conflict,
+    }]);
+  });
+
+  it("finishes every transition when the notifier throws", async () => {
+    const notifier = new RecordingNotifier(new Error("webhook down"));
+    const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
+
+    await tick(new Controller({ ...ports, notifier }));
+
+    expect(notifier.events).toHaveLength(1);
+    expect(ports.issue.calls).toContain("markDone");
+    expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
   });
 });
