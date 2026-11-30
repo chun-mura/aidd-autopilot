@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -52,6 +52,21 @@ describe("systemd installation", () => {
     expect(result.code).toBe(0);
     const service = await readFile(join(home, ".config", "systemd", "user", "aidd-autopilot-watcher.service"), "utf8");
     expect(service).toContain(`Environment="PATH=${installPath.replaceAll("%", "%%").replaceAll("\"", "\\\"")}"`);
+  });
+
+  it("doubles $ in ExecStart, where systemd expands variables, and keeps it literal in Environment, where it does not", async () => {
+    const { home, stubs, log } = await installerFixture();
+    const nodeDirectory = join(dirname(stubs), "node$HOME");
+    await mkdir(nodeDirectory);
+    await symlink(process.execPath, join(nodeDirectory, "node"));
+    const installPath = `${nodeDirectory}:${stubs}:/usr/bin:/bin`;
+
+    const result = await install({ home, stubs, log, PATH: installPath });
+
+    expect(result.code).toBe(0);
+    const service = await readFile(join(home, ".config", "systemd", "user", "aidd-autopilot-watcher.service"), "utf8");
+    expect(service).toContain(`ExecStart="${nodeDirectory.replaceAll("$", "$$$$")}/node" `);
+    expect(service).toContain(`Environment="PATH=${installPath}"`);
   });
 });
 
