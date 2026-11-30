@@ -75,12 +75,17 @@ export type NotificationEvent =
   | (EventBase & { type: "emergency_resume" })
   | (EventBase & {
     type: "budget_cap_reached";
-    /** The period whose cap was reached, for example "day" or "month". */
-    period: string;
+    /** Which cap: UTC day or month. */
+    period: "daily" | "monthly";
+    /** The UTC day (2026-11-30) or month (2026-11) the cap applies to. */
+    period_key: string;
     /** Absent for a host-wide cap. */
     repository?: string;
-    /** A short sentence the controller wrote. */
-    reason: string;
+    cap_usd: number;
+    /** Consumed by runs charged to the period. */
+    spent_usd: number;
+    /** What unfinished runs charged to the period may still spend. */
+    reserved_usd: number;
   });
 
 export type NotificationEventType = NotificationEvent["type"];

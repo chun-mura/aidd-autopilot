@@ -106,7 +106,8 @@ export function parseReportArguments(arguments_: readonly string[], now: Date): 
   return { since, until, format };
 }
 
-function parseInstant(value: string, now: Date): Date | undefined {
+/** Reads `<ISO date | Nd | Nh>`. A date or date-time without an offset is UTC. Undefined when it is not one. */
+export function parseInstant(value: string, now: Date): Date | undefined {
   const duration = DURATION.exec(value);
   if (duration !== null) {
     const unitMs = duration[2] === "d" ? 24 * 60 * 60 * 1000 : 60 * 60 * 1000;

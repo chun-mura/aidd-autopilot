@@ -42,3 +42,23 @@ export {
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";
 export { isRiskLabel, RISK_LABELS, reviewRiskOutcome, type ReviewRiskOutcome, type RiskLabel } from "./review-risk.js";
+export {
+  budgetCapReachedEvent,
+  budgetCapReason,
+  chargedAt,
+  isCapReached,
+  MIN_RUN_BUDGET_USD,
+  periodKey,
+  RecordBudgetLedger,
+  runCharge,
+  summarizeSpending,
+  type BudgetCheckInput,
+  type BudgetDecision,
+  type BudgetLedger,
+  type BudgetPeriod,
+  type CapUsage,
+  type HostBudgets,
+  type PeriodCaps,
+  type RunOrigin,
+  type SpendingRow,
+} from "./budget.js";

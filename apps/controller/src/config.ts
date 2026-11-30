@@ -5,8 +5,10 @@ import { basename, isAbsolute } from "node:path";
 import {
   DEFAULT_RUN_ARTIFACT_LIMITS,
   NOTIFICATION_EVENT_TYPES,
+  type HostBudgets,
   type ModelDataPolicy,
   type NotificationEventType,
+  type PeriodCaps,
   type RunArtifactLimits,
 } from "@aidd-autopilot/core";
 import { parseDockerSize, runResourceDemand, type HostResources } from "@aidd-autopilot/platform-docker";
@@ -68,6 +70,8 @@ export interface ControllerConfig {
   ingestTimeoutSeconds: number;
   /** Runs that may hold a slot at once across every repository. A repository config may only narrow it. */
   maxConcurrentRuns: number;
+  /** Daily and monthly USD caps (UTC periods), overall and per repository. Absent: no period caps. */
+  budgets?: HostBudgets;
   /** Absent when no notification is configured. */
   notifications?: NotificationsConfig;
   limits: {
@@ -109,6 +113,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "max_wall_clock_seconds",
   "max_attempts",
   "max_concurrent_runs",
+  "budgets",
   "notifications",
 ]);
 
@@ -159,6 +164,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     throw new Error("egress=open requires allow_open_egress: true");
   }
   const egressAllowlist = egressAllowlistStages(value.egress_allowlist);
+  const budgets = value.budgets === undefined ? undefined : hostBudgets(value.budgets, repositories);
   const notifications = notificationsConfig(value.notifications);
 
   return {
@@ -186,6 +192,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     maxArtifactFiles: optionalPositiveInteger(value.max_artifact_files, 2000, "max_artifact_files"),
     ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
     maxConcurrentRuns: optionalPositiveInteger(value.max_concurrent_runs, 1, "max_concurrent_runs"),
+    ...(budgets === undefined ? {} : { budgets }),
     ...(notifications === undefined ? {} : { notifications }),
     limits: {
       max_usd: optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task"),
@@ -407,6 +414,34 @@ function isCalendarDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+/** `budgets: { daily_usd?, monthly_usd?, per_repository?: { "<owner/repo>": { daily_usd?, monthly_usd? } } }` */
+function hostBudgets(value: unknown, repositories: readonly string[]): HostBudgets {
+  if (!isRecord(value)) throw new Error("budgets must be an object");
+  for (const key of Object.keys(value)) {
+    if (!["daily_usd", "monthly_usd", "per_repository"].includes(key)) throw new Error(`budgets has unknown key: ${key}`);
+  }
+  const perRepository = value.per_repository ?? {};
+  if (!isRecord(perRepository)) throw new Error("budgets.per_repository must be an object");
+  const repositoryCaps: Record<string, PeriodCaps> = {};
+  for (const [repository, caps] of Object.entries(perRepository)) {
+    if (!repositories.includes(repository)) throw new Error(`budgets.per_repository names an unconfigured repository: ${repository}`);
+    repositoryCaps[repository] = periodCaps(caps, `budgets.per_repository.${repository}`);
+  }
+  return { ...periodCaps({ daily_usd: value.daily_usd, monthly_usd: value.monthly_usd }, "budgets"), per_repository: repositoryCaps };
+}
+
+function periodCaps(value: unknown, name: string): PeriodCaps {
+  if (!isRecord(value)) throw new Error(`${name} must be an object`);
+  const caps: PeriodCaps = {};
+  for (const [key, cap] of Object.entries(value)) {
+    if (key !== "daily_usd" && key !== "monthly_usd") throw new Error(`${name} has unknown key: ${key}`);
+    if (cap === undefined) continue;
+    if (typeof cap !== "number" || !Number.isFinite(cap) || cap < 0) throw new Error(`${name}.${key} must be a non-negative number`);
+    caps[key] = cap;
+  }
+  return caps;
 }
 
 function egressAllowlistStages(value: unknown): EgressAllowlist {
