@@ -3,10 +3,41 @@ export { transition, type TransitionEvent } from "./state.js";
 export { FileRunStore, type FileRunStoreDependencies } from "./file-run-store.js";
 export { DEFAULT_RUN_ARTIFACT_LIMITS, FileRunArtifacts, readVerifiedRunArtifact, verifyRunArtifactDirectory, type RunArtifactLimits } from "./file-run-artifacts.js";
 export { PermanentRunnerError, isPermanentFailure } from "./failure.js";
-export { Controller, LEGACY_PULL_REQUEST_BASE, type ControllerDependencies, type DispatchInput } from "./controller.js";
+export { Controller, holdsSlot, LEGACY_PULL_REQUEST_BASE, type ControllerDependencies, type DispatchInput } from "./controller.js";
+export {
+  boundJobNames,
+  decideTrigger,
+  escapeBodyValue,
+  escapeTitleValue,
+  FIRE_ID_PREFIX,
+  initialAutomationState,
+  isFireId,
+  isTerminalFire,
+  MAX_DISCARD_ENTRIES,
+  renderAutomationIssue,
+  templateErrors,
+  type AutomationState,
+  type AutomationTrigger,
+  type DiscardEntry,
+  type DiscardReason,
+  type FireRecord,
+  type FireState,
+  type ResolvedAutomation,
+  type TriggerData,
+  type WorkflowRunSummary,
+} from "./automation.js";
+export {
+  AutomationScheduler,
+  type AutomationDecision,
+  type AutomationEvaluation,
+  type AutomationSchedulerDependencies,
+  type AutomationSlots,
+} from "./automation-scheduler.js";
+export { latestSlotAtOrBefore, parseCron, type CronSchedule } from "./cron.js";
 export {
   BLOCK_REASONS,
   NOTIFICATION_EVENT_TYPES,
+  type AutomationDiscardCode,
   type BlockReasonCode,
   type NotificationEvent,
   type NotificationEventType,
@@ -14,6 +45,13 @@ export {
   type Notifier,
 } from "./notifications.js";
 export type {
+  AutomationIssueSink,
+  AutomationPreflight,
+  AutomationStateStore,
+  FireStore,
+  PendingAutomationIssue,
+  PreflightOutcome,
+  WorkflowRunSource,
   PullRequestPolicySource,
   IssueContext,
   IssueSource,
@@ -26,7 +64,9 @@ export type {
   TaskRef,
 } from "./ports.js";
 export {
+  DEFAULT_HOST_AUTOMATION_LIMITS,
   HOST_VERIFY_TIMEOUT_SECONDS,
+  type HostAutomationLimits,
   isValidBranchName,
   REPOSITORY_CONFIG_PATH,
   RepositoryConfigTable,
@@ -42,7 +82,9 @@ export {
 export {
   budgetCapReachedEvent,
   budgetCapReason,
+  budgetLedgerFor,
   chargedAt,
+  hasAutomationCap,
   isCapReached,
   MIN_RUN_BUDGET_USD,
   periodKey,

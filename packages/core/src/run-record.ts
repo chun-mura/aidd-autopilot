@@ -1,4 +1,5 @@
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import type { RunOrigin } from "./budget.js";
 import type { BlockReasonCode } from "./notifications.js";
 
 export type RunState =
@@ -37,6 +38,8 @@ export interface RunRecord {
   proxy_image_digest?: string;
   adapter_versions: Record<string, string>;
   request?: RunRequest;
+  /** Who asked for the run. Absent: an Issue a human queued (records written before origins existed included). */
+  origin?: RunOrigin;
   execution_ids?: string[];
   /** Commit the run's workspace was prepared from (host-verified fixed copy). */
   base_sha?: string;

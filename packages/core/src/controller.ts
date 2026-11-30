@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
-import { budgetCapReachedEvent, RecordBudgetLedger, type HostBudgets } from "./budget.js";
+import { budgetCapReachedEvent, budgetLedgerFor, type HostBudgets, type RecordBudgetLedger, type RunOrigin } from "./budget.js";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES } from "./failure.js";
 import type { IssueSource, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
 import { BLOCK_REASONS, type BlockReasonCode, type NotificationEvent, type Notifier } from "./notifications.js";
@@ -68,6 +68,8 @@ export interface DispatchInput {
   owned: ReadonlySet<string>;
   /** Host bound on runs holding a slot at once. */
   maxConcurrentRuns: number;
+  /** One repository per unfinished automation fire: each holds a slot like a run does. */
+  reservedSlots?: readonly string[];
 }
 
 export class Controller {
@@ -103,6 +105,10 @@ export class Controller {
       if (!holdsSlot(record, input.owned)) continue;
       free -= 1;
       if (task !== undefined) activeByRepository.set(task.repository, (activeByRepository.get(task.repository) ?? 0) + 1);
+    }
+    for (const repository of input.reservedSlots ?? []) {
+      free -= 1;
+      activeByRepository.set(repository, (activeByRepository.get(repository) ?? 0) + 1);
     }
     const fits = (repository: string): boolean => (activeByRepository.get(repository) ?? 0) < this.repositoryBound(repository);
     const take = (repository: string): void => {
@@ -165,24 +171,23 @@ export class Controller {
     await this.launch(record.request.task, starting, requestPath, true);
   }
 
-  private repositoryBound(repository: string): number {
+  /** The repository's own bound on runs holding a slot, or infinity when it declares none. */
+  repositoryBound(repository: string): number {
     const resolution = this.dependencies.repositoryConfig?.(repository);
     return resolution?.ok === true && resolution.max_concurrent_runs !== undefined ? resolution.max_concurrent_runs : Number.POSITIVE_INFINITY;
   }
 
   /**
    * Built even when the host sets no caps: a repository may declare its own caps in its config file, and those
-   * must hold too. With no cap anywhere, every check allows the full request.
+   * must hold too. With no cap anywhere, every check allows the full request. Automations check against the
+   * same ledger before they fire.
    */
-  private budgetLedger(records: readonly RunRecord[]): RecordBudgetLedger {
-    const budgets = this.dependencies.budgets ?? { per_repository: {} };
-    return new RecordBudgetLedger({
-      global: budgets,
-      // The repository's resolved (possibly narrowed) caps; the host's when its config is not resolved. An invalid config blocks the Issue first.
-      repository: (repository) => {
-        const resolution = this.dependencies.repositoryConfig?.(repository);
-        return resolution?.ok === true ? resolution.budgets ?? {} : budgets.per_repository[repository] ?? {};
-      },
+  budgetLedger(records: readonly RunRecord[]): RecordBudgetLedger {
+    const budgets = this.dependencies.budgets;
+    // The repository's resolved (possibly narrowed) caps; the host's when its config is not resolved. An invalid config blocks the Issue first.
+    return budgetLedgerFor(budgets, (repository) => {
+      const resolution = this.dependencies.repositoryConfig?.(repository);
+      return resolution?.ok === true ? resolution.budgets ?? {} : budgets?.per_repository[repository] ?? {};
     }, records);
   }
 
@@ -212,9 +217,10 @@ export class Controller {
       );
       return undefined;
     }
-    const requested = repositoryConfig?.limits ?? this.dependencies.limits;
+    const origin: RunOrigin = task.origin === undefined ? { kind: "issue" } : { kind: "automation", automation_id: task.origin.automation_id };
+    const requested = automationLimits(repositoryConfig?.limits ?? this.dependencies.limits, repositoryConfig, task);
     const now = this.now();
-    const decision = await ledger.check({ repository: task.repository, origin: { kind: "issue" }, requested_usd: requested.max_usd, now });
+    const decision = await ledger.check({ repository: task.repository, origin, requested_usd: requested.max_usd, now });
     if (!decision.allowed) {
       for (const cap of decision.reached) {
         const event = budgetCapReachedEvent(cap, now);
@@ -238,7 +244,7 @@ export class Controller {
       }
       await this.dependencies.issue.markQueued(task);
     }
-    const queued = await this.recordQueued(task, context, policy, repositoryConfig, limits);
+    const queued = await this.recordQueued(task, context, policy, repositoryConfig, limits, origin);
     ledger.add(queued);
     return queued.run_id;
   }
@@ -392,14 +398,17 @@ export class Controller {
     modelDataPolicy: ModelDataPolicy,
     repositoryConfig: ResolvedRepositoryConfig | undefined,
     limits: RunRequest["limits"],
+    origin: RunOrigin,
   ): Promise<RunRecord> {
     const runId = this.createRunId();
     const startedAt = this.now().toISOString();
     const workspace = this.dependencies.workspace(task, runId);
+    // The origin is the controller's own knowledge; the run request (and the runner) never carries it.
+    const { origin: _taskOrigin, ...requestTask } = task;
     const request: RunRequest = {
       schema_version: 1,
       run_id: runId,
-      task,
+      task: requestTask,
       issue_context: context,
       workflow: this.dependencies.workflow,
       limits,
@@ -417,6 +426,7 @@ export class Controller {
       ...(this.dependencies.proxyImageDigest === undefined ? {} : { proxy_image_digest: this.dependencies.proxyImageDigest }),
       adapter_versions: this.dependencies.adapterVersions,
       request,
+      ...(origin.kind === "issue" ? {} : { origin }),
       execution_ids: [runId],
       started_at: startedAt,
       task_limits: limits,
@@ -846,6 +856,18 @@ export class Controller {
   }
 }
 
+/**
+ * An automation Issue's run budget is narrowed to its automation's `max_usd`, which config resolution already
+ * holds within the task budget. An automation no longer declared keeps the repository's limits; its run is
+ * still charged to the automation caps by its origin.
+ */
+function automationLimits(limits: RunRequest["limits"], config: ResolvedRepositoryConfig | undefined, task: TaskRef): RunRequest["limits"] {
+  if (task.origin === undefined) return limits;
+  const automationId = task.origin.automation_id;
+  const maxUsd = config?.automations?.find((automation) => automation.id === automationId)?.limits.max_usd;
+  return maxUsd === undefined || maxUsd >= limits.max_usd ? limits : { ...limits, max_usd: maxUsd };
+}
+
 /** The last retryable failure's message is the only cause the operator can see once retries stop. */
 function retryExhaustedMessage(record: RunRecord): string {
   const cause = record.result?.artifacts.message;
@@ -906,7 +928,7 @@ function issueKey(task: TaskRef): string {
 }
 
 /** Containers are in use, or about to be, for a run in these states, and for any run a worker owns. */
-function holdsSlot(record: RunRecord, owned: ReadonlySet<string>): boolean {
+export function holdsSlot(record: RunRecord, owned: ReadonlySet<string>): boolean {
   return record.state === "queued" || record.state === "starting" || record.state === "running" || record.state === "collecting"
     || owned.has(record.run_id);
 }

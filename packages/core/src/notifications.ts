@@ -81,12 +81,23 @@ export type NotificationEvent =
     period_key: string;
     /** Absent for a host-wide cap. */
     repository?: string;
+    /** Set for the host's automation cap, which counts automation runs only. */
+    automation?: true;
     cap_usd: number;
     /** Consumed by runs charged to the period. */
     spent_usd: number;
     /** What unfinished runs charged to the period may still spend. */
     reserved_usd: number;
+  })
+  | (EventBase & {
+    type: "automation_discarded";
+    repository: string;
+    automation_id: string;
+    /** Why the automation did not open its Issue this time. The trigger's data and any preflight output stay local. */
+    reason: AutomationDiscardCode;
   });
+
+export type AutomationDiscardCode = "stale_slot" | "rate_limited" | "concurrency_limited" | "budget_exhausted" | "preflight_failed";
 
 export type NotificationEventType = NotificationEvent["type"];
 
@@ -98,4 +109,5 @@ export const NOTIFICATION_EVENT_TYPES: readonly NotificationEventType[] = [
   "emergency_stop",
   "emergency_resume",
   "budget_cap_reached",
+  "automation_discarded",
 ];

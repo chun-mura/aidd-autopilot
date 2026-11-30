@@ -6,14 +6,15 @@ export type GitHubPermissions = Readonly<Record<string, GitHubPermissionLevel>>;
 
 /**
  * The controller's own token: labels and comments (issues), pull requests, the default-branch config
- * file (contents read), and ruleset bypass actors, which GitHub returns only to a caller with write
- * access to the ruleset (administration write).
+ * file (contents read), ruleset bypass actors, which GitHub returns only to a caller with write
+ * access to the ruleset (administration write), and completed GitHub Actions runs (actions read).
  */
 export const CONTROLLER_PERMISSIONS: GitHubPermissions = Object.freeze({
   issues: "write",
   pull_requests: "write",
   contents: "read",
   administration: "write",
+  actions: "read",
 });
 
 /** The publish stage's token: push to the working branch of the one run repository. */
@@ -61,6 +62,7 @@ export class GitHubApp {
   private readonly now: () => Date;
   private readonly controllerTokens = new Map<string, Promise<{ token: string; expiresAtMs: number }>>();
   private key: Promise<KeyObject> | undefined;
+  private bot: Promise<string> | undefined;
 
   constructor(private readonly options: GitHubAppOptions) {
     if (!Number.isInteger(options.appId) || options.appId < 1) throw new Error("GitHub App id must be a positive integer");
@@ -81,6 +83,29 @@ export class GitHubApp {
     }));
     const signature = sign("sha256", Buffer.from(`${header}.${payload}`), privateKey).toString("base64url");
     return `${header}.${payload}.${signature}`;
+  }
+
+  /**
+   * The login of the App's bot user (`<slug>[bot]`), which authors every Issue the controller opens. Read once
+   * from GET /app with the App JWT and kept; a failed read is tried again next time.
+   */
+  botLogin(): Promise<string> {
+    if (this.bot === undefined) {
+      const loading = (async () => {
+        const response = await this.fetch(`${API_BASE_URL}/app`, {
+          headers: { accept: "application/vnd.github+json", authorization: `Bearer ${await this.appJwt()}`, "x-github-api-version": "2022-11-28" },
+        });
+        if (response.status !== 200) throw new Error(`GitHub App lookup failed with HTTP ${response.status}`);
+        const value = await response.json() as unknown;
+        if (!isRecord(value) || typeof value.slug !== "string" || !/^[a-z0-9][a-z0-9-]{0,99}$/.test(value.slug)) {
+          throw new Error("GitHub App lookup returned no valid slug");
+        }
+        return `${value.slug}[bot]`;
+      })();
+      this.bot = loading;
+      loading.catch(() => { if (this.bot === loading) this.bot = undefined; });
+    }
+    return this.bot;
   }
 
   /** Revokes an installation token with that token. A refusal is reported by HTTP status only. */

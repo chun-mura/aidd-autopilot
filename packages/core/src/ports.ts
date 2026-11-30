@@ -1,4 +1,5 @@
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import type { AutomationState, FireRecord, WorkflowRunSummary } from "./automation.js";
 
 export interface TaskRef {
   provider: string;
@@ -6,6 +7,11 @@ export interface TaskRef {
   issue_number: number;
   display_name?: string;
   size?: "S" | "M" | "L";
+  /**
+   * Set only for an Issue this controller opened for an automation: the Issue carries the automation marker and
+   * its author is this controller's own App bot. Never written into a run request.
+   */
+  origin?: { kind: "automation"; automation_id: string; fire_id: string };
 }
 
 export interface IssueContext {
@@ -73,4 +79,66 @@ export interface RunArtifacts {
   writeRequest(request: RunRequest): Promise<string>;
   readResult(runId: string): Promise<unknown>;
   writeResult(result: RunResult): Promise<void>;
+}
+
+/** An open automation Issue that has not reached a pull request yet (no aidd:done or aidd:split-proposed). */
+export interface PendingAutomationIssue {
+  issue_number: number;
+  automation_id: string;
+  fire_id: string;
+}
+
+/** The GitHub side of automations. Only the controller calls it; a preflight never does. */
+export interface AutomationIssueSink {
+  listPendingAutomationIssues(repository: string): Promise<PendingAutomationIssue[]>;
+  /**
+   * Opens the Issue with the aidd:run and aidd:automation labels and the fire's marker, or returns the Issue a
+   * previous attempt of the same fire opened (created at or after `created_after`).
+   */
+  createAutomationIssue(input: {
+    repository: string;
+    automation_id: string;
+    fire_id: string;
+    title: string;
+    body: string;
+    created_after: string;
+  }): Promise<number>;
+}
+
+/** Completed GitHub Actions runs, read with the controller's actions:read permission. */
+export interface WorkflowRunSource {
+  /** The most recent completed push runs on one branch. */
+  listCompletedRuns(input: { repository: string; branch: string }): Promise<WorkflowRunSummary[]>;
+  /** Names of the failed jobs of one run's latest attempt. Untrusted text: the caller bounds and escapes it. */
+  listFailedJobNames(input: { repository: string; run_id: number }): Promise<string[]>;
+}
+
+export interface PreflightOutcome {
+  exit_code: number;
+  timed_out: boolean;
+  /** Sanitized, at most 1 KiB. Kept in the controller's own state only, never sent to GitHub. */
+  output_tail: string;
+}
+
+/** Runs a fire's preflight in a container without network or secrets, on the base commit's fixed copy. */
+export interface AutomationPreflight {
+  /** Writes the fixed copy of the base branch's head for the fire. */
+  prepare(input: { fire_id: string; repository: string; base_branch: string }): Promise<void>;
+  run(input: { fire_id: string; repository: string; commands: string[]; timeout_seconds: number }): Promise<PreflightOutcome>;
+  /** Removes the fire's containers and its fixed copy. Throws when a labeled resource remains. */
+  cleanup(fireId: string): Promise<void>;
+}
+
+export interface AutomationStateStore {
+  load(repository: string, automationId: string): Promise<AutomationState | undefined>;
+  /** Read-modify-write under a per-automation lock, so a tick and a worker never lose each other's change. */
+  update(repository: string, automationId: string, change: (current: AutomationState | undefined) => AutomationState | undefined): Promise<void>;
+  list(): Promise<AutomationState[]>;
+  remove(repository: string, automationId: string): Promise<void>;
+}
+
+export interface FireStore {
+  load(fireId: string): Promise<FireRecord | undefined>;
+  save(record: FireRecord): Promise<void>;
+  list(): Promise<FireRecord[]>;
 }
