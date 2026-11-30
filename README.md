@@ -472,6 +472,8 @@ config.json の値で動く。
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 | verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
 | verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
+| review_risk.mode | | PR のリスク判定の運用。`shadow` (既定: PR 本文に判定を書くだけ) か `label` (加えて `aidd:risk-low` / `aidd:risk-high` を付ける) |
+| review_risk.high_risk_paths | | 変更されたら高リスクとみなすパスのパターン (最大50件、各200文字以内、制御文字とバッククォートは不可)。書式は ingest の自動実行パスと同じ (`dir/**`、完全一致、先頭 `**/` で任意の深さ)。大文字小文字は区別しない |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
   runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
@@ -492,7 +494,7 @@ config.json の値で動く。
 - 未知のキー、config.json の値を超える limits、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds`・`verify.timeout_seconds` の host 上限超え、
   64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
   default branch で直してから `aidd:run` を付け直す
-- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` と `verify` は run request
+- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup`・`verify`・`review_risk` は run request
   (RunRecord の `request`) に残る。retry は読み直さない
 - 解決した `max_usd_by_size` は run request の `limits.max_usd_by_size` と RunRecord の `task_limits` に固定される。
   request の契約が増えたので、これを使う controller に更新するときも runner image を作り直す
@@ -522,6 +524,25 @@ config.json の値で動く。
   `harness_verification` が宣言と合わない、または最後の実行が全コマンド成功でなければ、run の結果が succeeded でも PR を作らずに止める
 - `verify` を書かないリポジトリは、今までどおりモデルが検証を判定する。PR 本文の「## 検証」節には、ハーネス検証が宣言されていないことを書く
 - コマンドは作業ツリーを書き換えないこと。未追跡の生成物が残ると、レビュー後の clean 検査で `workspace_not_ready` になる
+
+### リスク判定 (review_risk)
+
+人のレビューを速くするための振り分けだけを行う。**承認 (approve)・自動マージ・レビュアーの自動割り当ては行わない** (割り当ては CODEOWNERS に任せる)。
+
+- review のあとの `risk` フェーズで、モデルが aidd `autonomous-review` の「リスク別の最終判定」にある高リスク領域 (runner image に vendor した
+  SKILL.md から読む) を作業ブランチに当て、`low` / `high`・理由・人が確認すべき観点を返す。出力は schema で検査する
+  (理由・観点は各1〜10件、1行、300 / 200 文字以内、ツール呼び出しの記法は不可)
+- workflow はモデルとは別に、base commit からの変更パスを `.aidd/autopilot.json` (常に高リスク) と `review_risk.high_risk_paths` に照らす。
+  どれかに一致すれば、モデルの判定にかかわらず `high`。結果は成果物 `review_risk` に残る
+- 方針は run request (controller が default branch から読んで固定したもの) からだけ取る。作業ブランチで `.aidd/autopilot.json` を書き換えても判定には効かず、
+  その変更自体が `high` になる (ingest もこのファイルの変更を拒否する)
+- controller は PR 本文の「## 検証」の後に固定書式の「## リスク判定」節 (判定・運用・理由・一致した規則・「### 確認観点」のチェックリスト) を書く。
+  成果物をもう一度 schema で検査し、一致した規則が固定した方針に含まれること、判定がモデルの判定と一致から導けることを確かめる。
+  成果物が無い・読めない・矛盾する場合は高リスクとして扱い、理由の区分だけを書く。モデルの文の `<` は無害化する
+- 判定は振り分けのためだけなので、`risk` フェーズの失敗 (モデル・不正な出力・予算) で run は止めない。成果物 `review_risk_error` に区分を残し、高リスクとして扱う
+- `label` モードでは、PR を作ったあと Issue を done にする前に、controller がラベルを付ける。付けるのは `aidd:risk-low` / `aidd:risk-high` だけで、
+  リポジトリに無ければ作る (作成・付与とも繰り返しても同じ結果)。必要な権限は既存の Issues write だけ
+- `risk` フェーズはモデルを1回多く呼ぶ (上限 40 turn)。費用はタスクの予算に数える
 
 ## 実行の境界 (staged runner)
 

@@ -1,4 +1,5 @@
 import type { RunRequest, RunResult } from "@aidd-autopilot/contracts";
+import type { RiskLabel } from "./review-risk.js";
 
 export interface TaskRef {
   provider: string;
@@ -40,6 +41,14 @@ export interface IssueSource {
   markDone(task: TaskRef, pullRequestUrl: string, idempotencyKey: string): Promise<void>;
   /** Posts `comment` once per idempotency key, then sets the aidd:split-proposed state label. The adapter adds no text. */
   markSplitProposed(task: TaskRef, comment: string, idempotencyKey: string): Promise<void>;
+}
+
+/**
+ * Applies a review risk label to a pull request the controller opened. Only labels from RISK_LABELS are passed;
+ * creating a missing label and adding one already present are both no-ops on retry. Nothing is approved or merged.
+ */
+export interface PullRequestLabeler {
+  applyRiskLabel(task: TaskRef, pullRequestUrl: string, label: RiskLabel): Promise<void>;
 }
 
 export type SplitTrigger = "review" | "size_label";

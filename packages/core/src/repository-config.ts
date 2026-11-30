@@ -24,6 +24,9 @@ export type RepositorySetup = NonNullable<RunRequest["setup"]>;
 /** The resolved harness verification pinned into the run request. Present only when the repository declares `verify`. */
 export type RepositoryVerify = NonNullable<RunRequest["verify"]>;
 
+/** The resolved review risk policy pinned into the run request. Present only when the repository declares `review_risk`. */
+export type RepositoryReviewRisk = NonNullable<RunRequest["review_risk"]>;
+
 export type ResolvedRepositoryConfig = {
   ok: true;
   base_branch: string;
@@ -33,6 +36,7 @@ export type ResolvedRepositoryConfig = {
   blob_sha: string | null;
   setup?: RepositorySetup;
   verify?: RepositoryVerify;
+  reviewRisk?: RepositoryReviewRisk;
 };
 
 export type RepositoryConfigResolution =
@@ -140,6 +144,10 @@ function resolveUnbounded(input: {
   }
   const setup = resolveSetup(declared.setup, errors);
   const verify = resolveVerify(declared.verify, errors);
+  // Default shadow: the classification is shown in the pull request body, and no label is applied.
+  const reviewRisk: RepositoryReviewRisk | undefined = declared.review_risk === undefined
+    ? undefined
+    : { mode: declared.review_risk.mode ?? "shadow", high_risk_paths: [...(declared.review_risk.high_risk_paths ?? [])] };
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
   return {
     ok: true,
@@ -149,6 +157,7 @@ function resolveUnbounded(input: {
     blob_sha: file.blob_sha,
     ...(setup === undefined ? {} : { setup }),
     ...(verify === undefined ? {} : { verify }),
+    ...(reviewRisk === undefined ? {} : { reviewRisk }),
   };
 }
 

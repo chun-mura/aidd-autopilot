@@ -182,6 +182,35 @@ describe("resolveRepositoryConfig setup", () => {
   });
 });
 
+describe("resolveRepositoryConfig review_risk", () => {
+  const resolve = (config: Record<string, unknown>) =>
+    resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, ...config }) });
+
+  it("leaves the policy out when the file declares none, which the controller treats as shadow with no paths", () => {
+    expect(resolve({})).not.toHaveProperty("reviewRisk");
+  });
+
+  it("defaults the mode to shadow and the paths to none", () => {
+    expect(resolve({ review_risk: {} })).toMatchObject({ ok: true, reviewRisk: { mode: "shadow", high_risk_paths: [] } });
+  });
+
+  it("pins the declared mode and paths", () => {
+    expect(resolve({ review_risk: { mode: "label", high_risk_paths: ["src/auth/**", "**/migrations/**"] } }))
+      .toMatchObject({ ok: true, reviewRisk: { mode: "label", high_risk_paths: ["src/auth/**", "**/migrations/**"] } });
+  });
+
+  it.each([
+    ["an unknown mode", { mode: "approve" }],
+    ["an unknown key", { auto_merge: true }],
+    ["a path with a control character", { high_risk_paths: ["src/\nauth"] }],
+    ["a path with a backtick", { high_risk_paths: ["src/`auth`"] }],
+    ["an oversized path", { high_risk_paths: ["a".repeat(201)] }],
+    ["too many paths", { high_risk_paths: Array.from({ length: 51 }, (_, index) => `dir${index}/**`) }],
+  ])("refuses %s", (_name, reviewRisk) => {
+    expect(resolve({ review_risk: reviewRisk })).toMatchObject({ ok: false });
+  });
+});
+
 describe("resolveRepositoryConfig verify", () => {
   it("leaves verify out of the resolution when the file declares none", () => {
     expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1 }) })).not.toHaveProperty("verify");

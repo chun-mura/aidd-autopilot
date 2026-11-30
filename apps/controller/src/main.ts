@@ -16,6 +16,8 @@ import {
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
+  type PullRequestLabeler,
+  type RiskLabel,
   type RunRecord,
   type RunnerLauncher,
   type TaskRef,
@@ -94,7 +96,7 @@ export interface ShadowProjection {
   validation_summary: string;
 }
 
-export class ShadowIssueSource implements IssueSource {
+export class ShadowIssueSource implements IssueSource, PullRequestLabeler {
   private predicted: PredictedTerminalResult = { state: undefined };
 
   constructor(private readonly source: Pick<IssueSource, "listQueued" | "listSizeConflicts" | "listResumable" | "questionRoundCount" | "fetchContext">) {}
@@ -113,6 +115,8 @@ export class ShadowIssueSource implements IssueSource {
     return `shadow://pull-request/${encodeURIComponent(input.idempotency_key)}`;
   }
   async markDone(_task: TaskRef, _pullRequestUrl: string, _idempotencyKey: string): Promise<void> {}
+  /** The label choice is already in the predicted pull request body; shadow execution writes nothing to GitHub. */
+  async applyRiskLabel(_task: TaskRef, _pullRequestUrl: string, _label: RiskLabel): Promise<void> {}
   async markSplitProposed(_task: TaskRef, _comment: string, _idempotencyKey: string): Promise<void> {
     this.predicted = { ...this.predicted, state: "split_proposed" };
   }
@@ -316,6 +320,8 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
     ...(notifier === undefined ? {} : { notifier }),
     issue,
+    // The same adapter (or its shadow stand-in, which writes nothing): labels go through the controller token only.
+    pullRequestLabeler: shadow ?? productionIssue,
     runner,
     store: new FileRunStore(stateDirectory),
     artifacts,
