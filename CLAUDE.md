@@ -44,6 +44,7 @@ bin/aidd-autopilot controller resume                      # only after no unfini
 bin/aidd-autopilot controller verify-images               # runner/proxy digests exist locally and match; dispatch runs the same check
 bin/aidd-autopilot controller report --since <date|7d> [--until <date>] [--format markdown|json]   # aggregate runs (numbers/codes only); run before prune
 bin/aidd-autopilot controller prune --older-than <days> [--dry-run]   # delete terminal runs' records, artifacts, and workspaces
+bin/aidd-autopilot controller cost [--since <date|Nd|Nh>] [--until <date>] [--by repository|day|month] [--json]   # spending as the period caps count it
 scripts/install-launchd.sh     # macOS; scripts/install-systemd.sh on Linux
 ```
 
@@ -129,6 +130,13 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   a git bundle, and the host never runs git inside the source workspace.
 - A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
   branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
+- Period caps (`budgets`, UTC day and month, overall and per repository) are checked in dispatch under the tick lock.
+  A run is charged to the period of its `started_at` for its whole life, retries included; an unfinished run reserves
+  its task budget less `consumed_usd`. A new Issue run is dispatched only if every applicable cap keeps
+  spent + reserved + its budget within the cap, its `max_usd` is lowered to the period's remainder, and less than
+  `MIN_RUN_BUDGET_USD` left holds it (no label change, no comment; `budget_cap_reached` is emitted). Due retries are
+  never held: they spend from the budget their run reserved. A repository's declared caps may only narrow the host's.
+  `controller cost` sums with the same attribution (`summarizeSpending`); `report` windows by `state_changed_at`.
 
 ## Egress and credentials
 

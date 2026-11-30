@@ -17,7 +17,7 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 - [前提](#前提)
 - [セットアップ](#セットアップ)
 - [使い方](#使い方)
-- [運用](#運用) (緊急停止・解除・image の検証・集計レポート・保持期間・認証情報の失効)
+- [運用](#運用) (緊急停止・解除・image の検証・期間予算・集計レポート・保持期間・認証情報の失効)
 - [設定項目 (config.json)](#設定項目-configjson)
 - [リポジトリ設定 (.aidd/autopilot.json)](#リポジトリ設定-aiddautopilotjson)
 - [実行の境界 (staged runner)](#実行の境界-staged-runner)
@@ -192,7 +192,7 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 |---|---|
 | `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
 | `bin/aidd-autopilot controller run-worker <run-id>` | tick が内部で起動する。1つの run を run lock の下で進める。手で起動する必要はない |
-| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・release 設定・container runtime・image pin・host の資源) だけ確認し、workspace と GitHub 側は `dry-run` で確認する |
+| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、`budgets` があれば上限ごとの使用・予約・残り (上限で止まっていれば `budget_cap reached: daily` など。リポジトリの `.aidd/autopilot.json` で狭めた上限は GitHub を読まないので出ない)、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・release 設定・container runtime・image pin・host の資源) だけ確認し、workspace と GitHub 側は `dry-run` で確認する |
 | `bin/aidd-autopilot controller status --json` | RunRecord の JSON 配列を出す (従来の出力と同じ) |
 | `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
 
@@ -200,7 +200,7 @@ shadow 実行は request、event、予測 result を owner-only の artifact dir
 branch push、PR 作成は行わない。移行時の比較経路は削除済みである。移行判断と、未実施の private smoke に
 伴う残存リスクは `docs/verification/2026-07-31-modular-core-cutover.md` に記録している。
 
-運用のためのコマンド (`stop`・`resume`・`verify-images`・`report`・`prune`) は次の節にある。
+運用のためのコマンド (`stop`・`resume`・`verify-images`・`cost`・`report`・`prune`) は次の節にある。
 
 ## 運用
 
@@ -275,6 +275,36 @@ dispatch (`tick` / `dry-run`) も、container を起動する前に同じ検査�
 rollback: 設定の `runner_image` / `proxy_image` を以前に固定した digest に戻し、`verify-images` が通ることを
 確かめる。設定を戻すだけで、コードは戻さない。ただし `workspace.base_branch` が入る前に build した runner image は
 新しい request を拒否するため、runner の digest をこの変更より前へ戻すときは controller も戻す。
+
+### 期間予算と消費の表示 (`budgets`・`controller cost`)
+
+config.json の `budgets` で、日次・月次の上限 (USD) を全体とリポジトリごとに置ける。
+
+```json
+"budgets": { "daily_usd": 20, "monthly_usd": 300, "per_repository": { "owner/repo": { "daily_usd": 8 } } }
+```
+
+- 期間は UTC の暦日と暦月。run は **dispatch した時刻** (`started_at`) の日・月に、その run の全体 (retry を含む全 execution) が
+  計上される。終わっていない run は、まだ使える額 (タスク予算 − `consumed_usd`) を予約として数える。期間をまたいで動く run の
+  支出は dispatch した期間に入り、その期間が dispatch の時点で予約済みである。run がいつまで使えるかは `max_wall_clock_seconds` で決まる
+- dispatch は tick lock の中で、当てはまる上限ごとに「その期間の消費 + 予約 + 新しい run の予算」が上限を超えないかを見る。
+  新しい run の予算 (`max_usd`) は期間の残りで頭打ちにし、run request と RunRecord の `task_limits` に固定する。
+  残りが 0.5 USD 未満 (run の予算がそれより小さいときはその予算未満) なら dispatch しない
+- 上限で止まった Issue はラベルを変えず、コメントもしない。期間が変われば次の tick で自動で dispatch される。
+  `controller status` に `budget_cap reached: daily` などと出る。controller は `budget_cap_reached` イベントを出す
+  (通知の購読先、`key` は上限と期間ごとに同じ値)
+- 期限の来た `retry_wait` は上限で止めない。retry が使うのは、その run が dispatch の時に予約したタスク予算の残りだけである
+- リポジトリの `.aidd/autopilot.json` の `budgets` は、そのリポジトリの上限を狭めることだけができる (下の表)
+- 計上は `consumed_usd` による。result を残さずに終わった execution (起動の失敗、緊急停止、読めない result) の支出は数えられない
+
+```bash
+bin/aidd-autopilot controller cost [--since <ISO 日付 | 7d | 12h>] [--until <ISO 日付>] [--by repository|day|month] [--json]
+```
+
+- 既定: 今の UTC の月の初めから現在まで、日ごと。dispatch の時刻が `[since, until)` に入る run を、上限と同じ計上のしかたで集計する
+  (日ごとの行は、その日の日次上限が数えた額と一致する)。行ごとに run 数、消費額、予約を出す
+- `report` は最後の状態変更の時刻で run を選ぶ (結果の振り返り用) ため、費用の欄は `cost` と一致しないことがある
+- 読むだけで、tick lock を取らず、読めない RunRecord も隔離しない (stderr に出す)
 
 ### 集計レポート (`controller report`)
 
@@ -355,6 +385,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
+| budgets | (なし) | 期間の上限 (USD、UTC)。`daily_usd`・`monthly_usd` は全 run の合計、`per_repository.<owner/repo>.daily_usd`・`.monthly_usd` はそのリポジトリの run の合計。`per_repository` に書けるのは `repositories` にあるものだけ。詳細は [期間予算](#期間予算と消費の表示-budgetscontroller-cost) |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
 
@@ -372,6 +403,7 @@ config.json の値で動く。
 | limits.max_attempts | | runner の総試行回数。config.json の `max_attempts` 以下 |
 | limits.max_concurrent_runs | | このリポジトリの run が同時に使える枠の数。config.json の `max_concurrent_runs` 以下 |
 | limits.max_usd_by_size | | 規模ごとのタスク予算 (USD)。`{"S": 2, "M": 4, "L": 6}` のように一部だけでもよい。各値は実効の `max_usd` (`limits.max_usd`、省略時は config.json の `max_usd_per_task`) 以下。triage の後に規模 (`aidd:size-*` ラベル、無ければ triage の判定) が決まった時点で、残予算を「今の残予算」と「その規模の予算 − それまでの消費額」の小さい方にする。この時点で規模の予算を使い切っていれば `budget_exceeded` で blocked。retry でもタスク全体の消費額を差し引いて効く |
+| budgets.daily_usd / budgets.monthly_usd | | このリポジトリの日次・月次の上限 (USD、UTC)。config.json の `budgets.per_repository` のこのリポジトリの値と、全体の `budgets.daily_usd` / `monthly_usd` のうち小さい方以下 (超えたら不正、丸めない)。省略した期間は config.json のリポジトリの値。全体の上限はこれとは別にいつも効く |
 | setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
@@ -392,7 +424,7 @@ config.json の値で動く。
   書いた人が信頼できるリポジトリだけで使う。`allow_install_scripts` は npm の lifecycle script だけを止める。
   pip の sdist の build は止まらない
 - `setup` を書かないリポジトリは、今と同じく lockfile があれば `npm ci --ignore-scripts` を実行する
-- 未知のキー、config.json の値を超える limits、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
+- 未知のキー、config.json の値を超える limits と budgets、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds` の host 上限超え、
   64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
   default branch で直してから `aidd:run` を付け直す
 - 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` は run request

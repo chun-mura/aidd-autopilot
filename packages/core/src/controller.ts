@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import { RecordBudgetLedger, type HostBudgets } from "./budget.js";
+import { budgetCapReachedEvent, type ControllerEventSink } from "./events.js";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES } from "./failure.js";
 import type { IssueSource, RunArtifacts, RunnerLauncher, TaskRef } from "./ports.js";
 import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type ResolvedRepositoryConfig } from "./repository-config.js";
@@ -36,6 +38,13 @@ export interface ControllerDependencies {
    * arrives at any point ends the run as blocked instead of publishing it.
    */
   emergencyStop?: () => Promise<string | undefined>;
+  /**
+   * The host's period caps. A new Issue run is dispatched only when it fits every cap that applies, and its
+   * budget is lowered to what the period has left. Absent: no period caps.
+   */
+  budgets?: HostBudgets;
+  /** Receives `budget_cap_reached` when a cap holds an Issue. */
+  events?: ControllerEventSink;
   createRunId?: () => string;
   now?: () => Date;
 }
@@ -70,6 +79,8 @@ export class Controller {
    */
   async dispatch(input: DispatchInput): Promise<string[]> {
     await this.blockSizeConflicts();
+    const ledger = this.budgetLedger(input.records);
+    const emitted = new Set<string>();
     const dispatched: string[] = [];
     const activeByRepository = new Map<string, number>();
     let free = input.maxConcurrentRuns;
@@ -92,6 +103,7 @@ export class Controller {
       .filter((record) => record.state === "retry_wait" && record.request !== undefined && !input.owned.has(record.run_id)
         && (record.next_attempt_at === undefined || Date.parse(record.next_attempt_at) <= now))
       .sort((first, second) => (first.next_attempt_at ?? first.state_changed_at).localeCompare(second.next_attempt_at ?? second.state_changed_at));
+    // A retry spends from the task budget its run reserved at dispatch, so a period cap never holds it.
     for (const record of dueRetries) {
       if (free <= 0) return dispatched;
       const repository = record.request!.task.repository;
@@ -106,7 +118,7 @@ export class Controller {
       for (const task of tasks) {
         if (free <= 0) return dispatched;
         if (unfinishedIssues.has(issueKey(task)) || !fits(task.repository)) continue;
-        const runId = await this.dispatchIssue(task, resumed);
+        const runId = await this.dispatchIssue(task, resumed, ledger, emitted);
         if (runId === undefined) continue;
         unfinishedIssues.add(issueKey(task));
         take(task.repository);
@@ -146,8 +158,31 @@ export class Controller {
     return resolution?.ok === true && resolution.max_concurrent_runs !== undefined ? resolution.max_concurrent_runs : Number.POSITIVE_INFINITY;
   }
 
-  /** Records one Issue as dispatched, or blocks it. Returns the new run id, or undefined when the Issue was blocked. */
-  private async dispatchIssue(task: TaskRef, resumed: boolean): Promise<string | undefined> {
+  /** Undefined when no period cap is configured. */
+  private budgetLedger(records: readonly RunRecord[]): RecordBudgetLedger | undefined {
+    const budgets = this.dependencies.budgets;
+    if (budgets === undefined) return undefined;
+    return new RecordBudgetLedger({
+      global: budgets,
+      // The repository's resolved (possibly narrowed) caps; the host's when its config is not resolved. An invalid config blocks the Issue first.
+      repository: (repository) => {
+        const resolution = this.dependencies.repositoryConfig?.(repository);
+        return resolution?.ok === true ? resolution.budgets ?? {} : budgets.per_repository[repository] ?? {};
+      },
+    }, records);
+  }
+
+  /**
+   * Records one Issue as dispatched, blocks it, or holds it for a period cap. Returns the new run id, or
+   * undefined when the Issue was blocked or held. A held Issue is not read or changed: it stays queued (or
+   * answered needs-info), and a later tick dispatches it once the period has room again.
+   */
+  private async dispatchIssue(
+    task: TaskRef,
+    resumed: boolean,
+    ledger: RecordBudgetLedger | undefined,
+    emitted: Set<string>,
+  ): Promise<string | undefined> {
     const policy = this.dependencies.modelDataPolicy(task.repository);
     if (policy === undefined) throw new Error(`Dispatch refused: no model data policy for ${task.repository}`);
     const repositoryConfig = this.dependencies.repositoryConfig?.(task.repository);
@@ -162,6 +197,21 @@ export class Controller {
       );
       return undefined;
     }
+    let limits = repositoryConfig?.limits ?? this.dependencies.limits;
+    if (ledger !== undefined) {
+      const now = this.now();
+      const decision = await ledger.check({ repository: task.repository, origin: { kind: "issue" }, requested_usd: limits.max_usd, now });
+      if (!decision.allowed) {
+        for (const cap of decision.reached) {
+          const event = budgetCapReachedEvent(cap, now);
+          if (emitted.has(event.key)) continue;
+          emitted.add(event.key);
+          await this.dependencies.events?.emit(event);
+        }
+        return undefined;
+      }
+      limits = { ...limits, max_usd: decision.max_usd };
+    }
     const context = await this.dependencies.issue.fetchContext(task);
     if (resumed) {
       if (await this.dependencies.issue.questionRoundCount(task) >= 2) {
@@ -174,7 +224,9 @@ export class Controller {
       }
       await this.dependencies.issue.markQueued(task);
     }
-    return this.recordQueued(task, context, policy, repositoryConfig);
+    const queued = await this.recordQueued(task, context, policy, repositoryConfig, limits);
+    ledger?.add(queued);
+    return queued.run_id;
   }
 
   /**
@@ -290,10 +342,10 @@ export class Controller {
     context: RunRequest["issue_context"],
     modelDataPolicy: ModelDataPolicy,
     repositoryConfig: ResolvedRepositoryConfig | undefined,
-  ): Promise<string> {
+    limits: RunRequest["limits"],
+  ): Promise<RunRecord> {
     const runId = this.createRunId();
     const startedAt = this.now().toISOString();
-    const limits = repositoryConfig?.limits ?? this.dependencies.limits;
     const workspace = this.dependencies.workspace(task, runId);
     const request: RunRequest = {
       schema_version: 1,
@@ -326,7 +378,7 @@ export class Controller {
         : { repository_config: { blob_sha: repositoryConfig.blob_sha, base_branch: repositoryConfig.base_branch } }),
     };
     await this.dependencies.store.save(queued);
-    return runId;
+    return queued;
   }
 
   private async launch(task: TaskRef, starting: RunRecord, requestPath: string, markRunning: boolean): Promise<void> {

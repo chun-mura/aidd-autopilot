@@ -128,6 +128,41 @@ describe("resolveRepositoryConfig", () => {
   });
 });
 
+describe("resolveRepositoryConfig budgets", () => {
+  const hostBudgets = { daily_usd: 20, monthly_usd: 200, per_repository: { "o/a": { daily_usd: 8 } } };
+  const resolve = (value: unknown, repository = "o/a") =>
+    resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, hostBudgets, repository, snapshot: present(value) });
+
+  it("uses the host's repository caps when the file declares none", () => {
+    expect(resolve({ schema_version: 1 })).toMatchObject({ ok: true, budgets: { daily_usd: 8 } });
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, hostBudgets, repository: "o/a", snapshot: { default_branch: "trunk", file: { kind: "absent" } } }))
+      .toMatchObject({ ok: true, budgets: { daily_usd: 8 } });
+    expect(resolve({ schema_version: 1 }, "o/b")).not.toHaveProperty("budgets");
+  });
+
+  it("applies caps that narrow the host's repository and global caps, up to equal", () => {
+    expect(resolve({ schema_version: 1, budgets: { daily_usd: 8, monthly_usd: 50 } }))
+      .toMatchObject({ ok: true, budgets: { daily_usd: 8, monthly_usd: 50 } });
+    expect(resolve({ schema_version: 1, budgets: { daily_usd: 2 } })).toMatchObject({ ok: true, budgets: { daily_usd: 2 } });
+  });
+
+  it("rejects a cap wider than the host's instead of clamping it", () => {
+    expect(resolve({ schema_version: 1, budgets: { daily_usd: 8.5, monthly_usd: 201 } })).toEqual({
+      ok: false,
+      errors: ["/budgets/daily_usd 8.5 exceeds the host cap 8", "/budgets/monthly_usd 201 exceeds the host cap 200"],
+      blob_sha: "blob-1",
+    });
+    // Without a repository cap, the global cap bounds it.
+    expect(resolve({ schema_version: 1, budgets: { daily_usd: 21 } }, "o/b"))
+      .toMatchObject({ ok: false, errors: ["/budgets/daily_usd 21 exceeds the host cap 20"] });
+  });
+
+  it("accepts any cap when the host sets none for that period", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, repository: "o/a", snapshot: present({ schema_version: 1, budgets: { daily_usd: 1000 } }) }))
+      .toMatchObject({ ok: true, budgets: { daily_usd: 1000 } });
+  });
+});
+
 describe("RepositoryConfigTable", () => {
   it("loads every repository once and serves the loaded resolution", async () => {
     const reads: string[] = [];

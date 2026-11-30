@@ -1,0 +1,234 @@
+import type { RunRecord } from "./run-record.js";
+
+/**
+ * Period budgets: daily and monthly USD caps for all runs together and for each repository.
+ *
+ * Periods are UTC calendar days and months. A run is charged to the period that contains its dispatch time
+ * (`started_at`, the time its RunRecord was first written), for its whole life: every execution, retries
+ * included. While a run is unfinished it also reserves what it may still spend (its task budget less what it
+ * has consumed), so the cap check sees the worst case. A run's spend therefore never moves between periods,
+ * and every run's task budget was inside its period's cap when it was dispatched. Money a run started
+ * yesterday spends today counts against yesterday, which reserved it. The task's wall-clock limit bounds how
+ * long after dispatch that can happen.
+ */
+
+export interface PeriodCaps {
+  daily_usd?: number;
+  monthly_usd?: number;
+}
+
+/** The host's period caps. `per_repository` caps apply to one repository's runs only. */
+export interface HostBudgets extends PeriodCaps {
+  per_repository: Record<string, PeriodCaps>;
+}
+
+export type BudgetPeriod = "daily" | "monthly";
+
+/** Who asked for a run. Runs without a recorded origin are Issue runs. */
+export type RunOrigin = { kind: "issue" } | { kind: "automation"; automation_id: string } | { kind: "follow_up" };
+
+/** A run is not dispatched with less than this: it could not finish anything useful. */
+export const MIN_RUN_BUDGET_USD = 0.5;
+
+export interface CapUsage {
+  scope: "global" | "repository";
+  /** Set for repository caps. */
+  repository?: string;
+  period: BudgetPeriod;
+  /** UTC day (2026-11-30) or month (2026-11). */
+  period_key: string;
+  cap_usd: number;
+  /** Consumed by runs charged to this period. */
+  spent_usd: number;
+  /** What unfinished runs charged to this period may still spend. */
+  reserved_usd: number;
+  remaining_usd: number;
+}
+
+export interface BudgetCheckInput {
+  repository: string;
+  origin: RunOrigin;
+  /** The run's own budget before the period caps. */
+  requested_usd: number;
+  now: Date;
+}
+
+export type BudgetDecision =
+  | { allowed: true; max_usd: number }
+  | { allowed: false; reason: string; reached: CapUsage[] };
+
+/** Decides whether a new run fits the period caps, and how large its budget may be. */
+export interface BudgetLedger {
+  check(input: BudgetCheckInput): Promise<BudgetDecision>;
+}
+
+/** The UTC day or month that contains `at`. */
+export function periodKey(period: BudgetPeriod, at: Date): string {
+  const iso = at.toISOString();
+  return period === "daily" ? iso.slice(0, 10) : iso.slice(0, 7);
+}
+
+/** The instant a run's spend is charged at: its dispatch time. Undefined when the record has no readable time. */
+export function chargedAt(record: Pick<RunRecord, "started_at" | "state_changed_at">): Date | undefined {
+  const at = new Date(record.started_at ?? record.state_changed_at);
+  return Number.isNaN(at.getTime()) ? undefined : at;
+}
+
+/** What one run counts against its period: what it consumed, and what it may still spend while unfinished. */
+export function runCharge(record: RunRecord): { spent_usd: number; reserved_usd: number } {
+  const spent = finiteNonNegative(record.consumed_usd) ?? 0;
+  if (isTerminal(record.state)) return { spent_usd: spent, reserved_usd: 0 };
+  const budget = finiteNonNegative((record.task_limits ?? record.request?.limits)?.max_usd) ?? 0;
+  return { spent_usd: spent, reserved_usd: Math.max(0, budget - spent) };
+}
+
+export function repositoryOfRun(record: RunRecord): string | undefined {
+  return record.request?.task.repository;
+}
+
+/**
+ * The ledger over a set of RunRecords. The caller holds the tick lock while it checks and records, so two
+ * dispatches never decide from the same records. A run dispatched after construction is added with `add`.
+ */
+export class RecordBudgetLedger implements BudgetLedger {
+  private readonly records: RunRecord[];
+
+  constructor(
+    private readonly caps: { global: PeriodCaps; repository: (repository: string) => PeriodCaps },
+    records: readonly RunRecord[],
+  ) {
+    this.records = [...records];
+  }
+
+  add(record: RunRecord): void {
+    this.records.push(record);
+  }
+
+  /**
+   * Allows the run when every cap that applies has at least MIN_RUN_BUDGET_USD left (or the whole request,
+   * when that is smaller), and grants the request lowered to the smallest remainder. `origin` selects no
+   * extra cap yet; automation caps are scoped by it.
+   */
+  async check(input: BudgetCheckInput): Promise<BudgetDecision> {
+    const usages = this.capsFor(input.repository).map((cap) => this.usage(cap, input.now));
+    const remaining = Math.min(input.requested_usd, ...usages.map((usage) => usage.remaining_usd));
+    const needed = Math.min(MIN_RUN_BUDGET_USD, input.requested_usd);
+    const reached = usages.filter((usage) => usage.remaining_usd < needed);
+    if (reached.length > 0) return { allowed: false, reason: budgetCapReason(reached), reached };
+    return { allowed: true, max_usd: roundUsd(Math.max(0, remaining)) };
+  }
+
+  /** Every configured cap for these repositories, as of `now`. */
+  usages(repositories: readonly string[], now: Date): CapUsage[] {
+    const caps = [...this.capsFor(undefined), ...repositories.flatMap((repository) => this.repositoryCaps(repository))];
+    return caps.map((cap) => this.usage(cap, now));
+  }
+
+  private capsFor(repository: string | undefined): Cap[] {
+    return [...capsOf(this.caps.global, "global"), ...(repository === undefined ? [] : this.repositoryCaps(repository))];
+  }
+
+  private repositoryCaps(repository: string): Cap[] {
+    return capsOf(this.caps.repository(repository), "repository", repository);
+  }
+
+  private usage(cap: Cap, now: Date): CapUsage {
+    const key = periodKey(cap.period, now);
+    let spent = 0;
+    let reserved = 0;
+    for (const record of this.records) {
+      if (cap.repository !== undefined && repositoryOfRun(record) !== cap.repository) continue;
+      const at = chargedAt(record);
+      if (at === undefined || periodKey(cap.period, at) !== key) continue;
+      const charge = runCharge(record);
+      spent += charge.spent_usd;
+      reserved += charge.reserved_usd;
+    }
+    return {
+      scope: cap.scope,
+      ...(cap.repository === undefined ? {} : { repository: cap.repository }),
+      period: cap.period,
+      period_key: key,
+      cap_usd: cap.cap_usd,
+      spent_usd: roundUsd(spent),
+      reserved_usd: roundUsd(reserved),
+      remaining_usd: roundUsd(cap.cap_usd - spent - reserved),
+    };
+  }
+}
+
+interface Cap {
+  scope: CapUsage["scope"];
+  repository?: string;
+  period: BudgetPeriod;
+  cap_usd: number;
+}
+
+function capsOf(caps: PeriodCaps, scope: Cap["scope"], repository?: string): Cap[] {
+  const result: Cap[] = [];
+  const base = { scope, ...(repository === undefined ? {} : { repository }) };
+  if (caps.daily_usd !== undefined) result.push({ ...base, period: "daily", cap_usd: caps.daily_usd });
+  if (caps.monthly_usd !== undefined) result.push({ ...base, period: "monthly", cap_usd: caps.monthly_usd });
+  return result;
+}
+
+/** `budget_cap reached: daily`, `budget_cap reached: repository monthly (owner/repo)`, joined by "; ". */
+export function budgetCapReason(reached: readonly CapUsage[]): string {
+  return reached
+    .map((usage) => `budget_cap reached: ${usage.scope === "global" ? usage.period : `repository ${usage.period} (${usage.repository})`}`)
+    .join("; ");
+}
+
+/** True when this cap no longer admits a run of the minimum budget. */
+export function isCapReached(usage: CapUsage): boolean {
+  return usage.remaining_usd < MIN_RUN_BUDGET_USD;
+}
+
+export interface SpendingRow {
+  key: string;
+  runs: number;
+  spent_usd: number;
+  reserved_usd: number;
+}
+
+/**
+ * Sums the charge of the runs charged in [since, until), grouped by repository, UTC day, or UTC month. It uses
+ * the same attribution as the caps, so a day's row is what the daily cap counted for that day.
+ */
+export function summarizeSpending(input: {
+  records: readonly RunRecord[];
+  since: Date;
+  until: Date;
+  by: "repository" | "day" | "month";
+}): { rows: SpendingRow[]; total: SpendingRow } {
+  const rows = new Map<string, SpendingRow>();
+  const total: SpendingRow = { key: "total", runs: 0, spent_usd: 0, reserved_usd: 0 };
+  for (const record of input.records) {
+    const at = chargedAt(record);
+    if (at === undefined || at.getTime() < input.since.getTime() || at.getTime() >= input.until.getTime()) continue;
+    const key = input.by === "repository"
+      ? repositoryOfRun(record) ?? "(unknown)"
+      : periodKey(input.by === "day" ? "daily" : "monthly", at);
+    const row = rows.get(key) ?? { key, runs: 0, spent_usd: 0, reserved_usd: 0 };
+    const charge = runCharge(record);
+    for (const target of [row, total]) {
+      target.runs += 1;
+      target.spent_usd = roundUsd(target.spent_usd + charge.spent_usd);
+      target.reserved_usd = roundUsd(target.reserved_usd + charge.reserved_usd);
+    }
+    rows.set(key, row);
+  }
+  return { rows: [...rows.values()].sort((first, second) => first.key.localeCompare(second.key)), total };
+}
+
+function isTerminal(state: RunRecord["state"]): boolean {
+  return state === "succeeded" || state === "needs_info" || state === "blocked" || state === "failed";
+}
+
+function finiteNonNegative(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
