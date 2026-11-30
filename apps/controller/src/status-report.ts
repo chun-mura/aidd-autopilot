@@ -29,6 +29,47 @@ export interface StatusReportInput {
   automations?: { states: readonly AutomationState[]; fires: readonly FireRecord[] };
   /** Open aidd:knowledge pull requests per repository; `open` is undefined when GitHub could not be asked. Absent: knowledge proposals are off. */
   knowledgePullRequests?: ReadonlyArray<{ repository: string; open: number | undefined }>;
+  /** The stage each live run's runner parent last started, by run id. A live run without an entry shows as unknown. */
+  progress?: ReadonlyMap<string, StageProgress>;
+}
+
+/** What the runner parent recorded when it started a stage container (see readRunProgress). */
+export interface StageProgress {
+  stage: string;
+  started_at: string;
+}
+
+/** The stage view `status --json` adds to a live run: null when the progress is unknown. */
+export interface StageProgressView {
+  stage: string;
+  stage_started_at: string;
+  stage_elapsed_seconds: number;
+}
+
+const LIVE_STATES: ReadonlySet<RunState> = new Set(["starting", "running", "collecting"]);
+const UNKNOWN = "不明";
+
+/** True while a runner may be executing stages for the run. Only these runs have a stage. */
+export function isLiveRun(record: Pick<RunRecord, "state">): boolean {
+  return LIVE_STATES.has(record.state);
+}
+
+/** A live run's stage and time in it, null when its progress is unknown, undefined when the run is not live. */
+export function stageProgressOf(
+  record: Pick<RunRecord, "run_id" | "state">,
+  progress: ReadonlyMap<string, StageProgress> | undefined,
+  now: Date,
+): StageProgressView | null | undefined {
+  if (!isLiveRun(record)) return undefined;
+  const entry = progress?.get(record.run_id);
+  if (entry === undefined) return null;
+  const startedAt = Date.parse(entry.started_at);
+  if (Number.isNaN(startedAt)) return null;
+  return {
+    stage: entry.stage,
+    stage_started_at: entry.started_at,
+    stage_elapsed_seconds: Math.max(0, Math.floor((now.getTime() - startedAt) / 1000)),
+  };
 }
 
 /** Terminal runs that still need a human look are listed for this long after they change state. */
@@ -234,11 +275,14 @@ export function renderStatusReport(input: StatusReportInput): string {
     lines.push("対象の run はありません");
     return `${lines.join("\n")}\n`;
   }
-  const table: string[][] = [["対象", "状態", "経過", "消費額", "run", "理由"]];
+  const table: string[][] = [["対象", "状態", "stage", "stage 経過", "経過", "消費額", "run", "理由"]];
   for (const record of rows) {
+    const stage = stageProgressOf(record, input.progress, input.now);
     table.push([
       targetOf(record),
       record.state,
+      stage === undefined ? NOT_RECORDED : stage === null ? UNKNOWN : stage.stage,
+      stage === undefined ? NOT_RECORDED : stage === null ? UNKNOWN : formatDuration(stage.stage_elapsed_seconds * 1000),
       elapsedOf(record, input.now),
       record.consumed_usd === undefined ? NOT_RECORDED : `$${record.consumed_usd.toFixed(2)}`,
       record.run_id,

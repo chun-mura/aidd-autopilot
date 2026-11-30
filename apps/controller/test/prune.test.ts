@@ -49,6 +49,8 @@ async function writeRun(root: string, run: Fixture): Promise<{ artifacts: string
     await writeFile(join(artifacts, "request.json"), "{}");
     await mkdir(workspace, { recursive: true });
     await writeFile(join(workspace, "limits.json"), "{}");
+    // The runner parent's stage record for status lives in the workspace too.
+    await writeFile(join(workspace, "progress.json"), "{}");
   }
   await writeFile(join(root, mode, "runs", `${run.run_id}.json`), JSON.stringify({
     run_id: run.run_id,
@@ -125,6 +127,7 @@ describe("pruneTerminalRuns", () => {
     expect(await exists(join(root, "production", "runs", "old-blocked.json"))).toBe(false);
     expect(await exists(old.artifacts)).toBe(false);
     expect(await exists(old.workspace)).toBe(false);
+    expect(await exists(join(old.workspace, "progress.json"))).toBe(false);
   });
 
   it("deletes the run lock file and worker log of a pruned run, and keeps those of a run it keeps", async () => {
