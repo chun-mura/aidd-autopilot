@@ -1,6 +1,6 @@
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { RunRecord } from "@aidd-autopilot/core";
+import { chargedAt, periodKey, type RunRecord } from "@aidd-autopilot/core";
 import { isUnfinished } from "./emergency-stop.js";
 import { workspacePathFor } from "./run-paths.js";
 import { pruneNotifications } from "./webhook-notifier.js";
@@ -10,6 +10,11 @@ import { pruneNotifications } from "./webhook-notifier.js";
 // removal fails, the record stays and the next prune finds and finishes the same run. The run's lock file
 // and worker log are removed with it. Non-terminal runs,
 // the emergency-stop marker, the tick lock, and unreadable records are never touched.
+//
+// Runs dispatched in the current UTC month are kept whatever their age: the period caps count spend from the
+// RunRecords on disk, so deleting one would silently give its spend back to the month (and the day). The month
+// is kept even without host caps, because a repository may declare its own monthly cap in its config file,
+// which prune cannot see.
 
 export const PRUNE_MODES = ["production", "shadow"] as const;
 
@@ -36,6 +41,8 @@ export interface PruneResult {
   deleted: PruneCounts;
   /** Terminal runs younger than the cutoff. */
   kept_recent: number;
+  /** Terminal runs older than the cutoff but dispatched in the current UTC month, which the period caps still count. */
+  kept_budget_period: number;
   /** Runs that are not finished yet. Never deleted. */
   kept_unfinished: number;
   /** Files that could not be read as RunRecords. Left in place for a human. */
@@ -46,7 +53,7 @@ export interface PruneResult {
   notifications: { sent: number; failures: number };
 }
 
-type RecordView = Pick<RunRecord, "run_id" | "state" | "state_changed_at" | "runner_cleanup_completed" | "pending_notice"> & {
+type RecordView = Pick<RunRecord, "run_id" | "state" | "state_changed_at" | "started_at" | "runner_cleanup_completed" | "pending_notice"> & {
   execution_ids?: unknown;
   request?: { workspace?: { working_dir?: unknown; artifact_dir?: unknown } };
 };
@@ -62,6 +69,7 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
     cutoff: new Date(cutoffMs).toISOString(),
     deleted: { runs: 0, artifacts: 0, workspaces: 0 },
     kept_recent: 0,
+    kept_budget_period: 0,
     kept_unfinished: 0,
     kept_unreadable: 0,
     candidates: [],
@@ -87,6 +95,10 @@ export async function pruneTerminalRuns(options: PruneOptions): Promise<PruneRes
       }
       if (changedAt > cutoffMs) {
         result.kept_recent += 1;
+        continue;
+      }
+      if (chargedInCurrentMonth(record, options.now)) {
+        result.kept_budget_period += 1;
         continue;
       }
       const artifactsRoot = join(options.dataDirectory, mode, "artifacts");
@@ -134,6 +146,12 @@ async function existingPaths(paths: string[]): Promise<string[]> {
   const found: string[] = [];
   for (const path of paths) if (await exists(path)) found.push(path);
   return found;
+}
+
+/** The same attribution as the caps (chargedAt): the dispatch time, else the last state change. Unparseable counts as current. */
+function chargedInCurrentMonth(record: RecordView, now: Date): boolean {
+  const at = chargedAt(record);
+  return at === undefined || periodKey("monthly", at) === periodKey("monthly", now);
 }
 
 function isTerminalState(state: string): boolean {

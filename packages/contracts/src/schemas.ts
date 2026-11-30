@@ -205,6 +205,14 @@ export const repositoryConfigSchema = {
         max_concurrent_runs: { type: "integer", minimum: 1 },
       },
     },
+    /** This repository's own period caps (UTC day and month, USD). They may only narrow the host's caps. */
+    budgets: {
+      type: "object", additionalProperties: false,
+      properties: {
+        daily_usd: { type: "number", minimum: 0 },
+        monthly_usd: { type: "number", minimum: 0 },
+      },
+    },
     setup: {
       type: "object", additionalProperties: false,
       properties: {

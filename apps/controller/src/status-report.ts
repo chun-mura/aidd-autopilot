@@ -1,4 +1,4 @@
-import type { RunRecord, RunState } from "@aidd-autopilot/core";
+import { budgetCapReason, isCapReached, type CapUsage, type RunRecord, type RunState } from "@aidd-autopilot/core";
 import type { EmergencyStopMarker } from "./emergency-stop.js";
 
 /** A dispatch gate that refuses new runs, as the first failing gate reports it. Undefined means every checked gate passed. */
@@ -12,6 +12,8 @@ export interface StatusReportInput {
   now: Date;
   emergencyStop?: EmergencyStopMarker | undefined;
   gate: RefusedGate | undefined;
+  /** Every configured period cap, as of now. Empty or absent: no caps. */
+  budgets?: readonly CapUsage[];
 }
 
 /** Terminal runs that still need a human look are listed for this long after they change state. */
@@ -135,6 +137,20 @@ function renderTable(rows: string[][]): string[] {
     .trimEnd());
 }
 
+/**
+ * One cap: what runs charged to this period consumed and may still spend. The repository's own narrower cap
+ * from its config file is applied at dispatch and is not shown here (status does not read GitHub).
+ */
+function budgetLine(usage: CapUsage): string {
+  const label = usage.scope === "global" ? usage.period : `${usage.repository} ${usage.period}`;
+  const line = `予算 ${label} ${usage.period_key}: 使用 ${dollars(usage.spent_usd)} + 予約 ${dollars(usage.reserved_usd)} / 上限 ${dollars(usage.cap_usd)} (残り ${dollars(Math.max(0, usage.remaining_usd))})`;
+  return isCapReached(usage) ? `${line} ${budgetCapReason([usage])}` : line;
+}
+
+function dollars(value: number): string {
+  return `$${value.toFixed(2)}`;
+}
+
 /** Renders the human-readable `controller status` output: gate header, state counts, then one row per run needing attention. */
 export function renderStatusReport(input: StatusReportInput): string {
   const lines: string[] = [];
@@ -145,6 +161,7 @@ export function renderStatusReport(input: StatusReportInput): string {
   lines.push(gate === undefined
     ? "dispatch: 通過 (ローカルゲートのみ確認。リポジトリ workspace と GitHub 側のゲートは未確認。tick / dry-run で確認)"
     : `dispatch: 停止 (${gate.gate}) ${gate.message}`);
+  for (const usage of input.budgets ?? []) lines.push(budgetLine(usage));
 
   const counts = countByGroup(input.records);
   const total = input.records.length;
