@@ -19,6 +19,7 @@ export type {
   IssueSource,
   LaunchedRun,
   PullRequestInput,
+  PullRequestLabeler,
   RunArtifacts,
   RunnerLauncher,
   SplitMessages,
@@ -36,9 +37,11 @@ export {
   type RepositoryConfigResolution,
   type RepositoryConfigSnapshot,
   type RepositoryConfigSource,
+  type RepositoryReviewRisk,
   type RepositoryVerify,
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";
+export { isRiskLabel, RISK_LABELS, reviewRiskOutcome, type ReviewRiskOutcome, type RiskLabel } from "./review-risk.js";
 export {
   budgetCapReachedEvent,
   budgetCapReason,

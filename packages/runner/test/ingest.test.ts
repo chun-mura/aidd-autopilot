@@ -60,6 +60,28 @@ describe("ingestRun", () => {
     expect(await readReport(run.outputDirectory)).toMatchObject({ verdict: "accept", tip: run.tip });
   });
 
+  it("reports the high-risk path rules that any commit touched, including a path a later commit removed", async () => {
+    const run = await produceRun({
+      roots,
+      branchFiles: { "src/auth/login.ts": "code\n", "README.md": "docs\n" },
+      branchSteps: [{ path: "db/migrations/001.sql", contents: "create table t;\n" }, { path: "db/migrations/001.sql", remove: true }],
+    });
+
+    const report = await ingestRun(optionsFor(run, { highRiskPaths: ["src/auth/**", "**/migrations/**", "infra/**"] }));
+
+    expect(report.verdict).toBe("accept");
+    expect(report.risk_path_matches).toEqual(["src/auth/**", "**/migrations/**"]);
+    expect(await readReport(run.outputDirectory)).toMatchObject({ risk_path_matches: ["src/auth/**", "**/migrations/**"] });
+  });
+
+  it("reports no risk path match without declared rules or without a bundle", async () => {
+    const withBranch = await produceRun({ roots, branchFiles: { "src/auth/login.ts": "code\n" } });
+    expect((await ingestRun(optionsFor(withBranch))).risk_path_matches).toEqual([]);
+
+    const blocked = await produceRun({ roots, status: "blocked", omitBundle: true });
+    expect((await ingestRun(optionsFor(blocked, { highRiskPaths: ["**"] }))).risk_path_matches).toEqual([]);
+  });
+
   it("accepts a blocked run that has no bundle when the manifest omits it", async () => {
     const run = await produceRun({ roots, status: "blocked", omitBundle: true });
 

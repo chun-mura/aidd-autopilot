@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import { ALWAYS_HIGH_RISK_PATHS, validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   PermanentRunnerError,
   verifyRunArtifactDirectory,
@@ -249,6 +249,10 @@ interface RunContext {
   agentStarted: boolean;
   /** The repository's declared deps setup, already within the host limits. Absent when none is declared. */
   setup: RunRequest["setup"];
+  /** The run's pinned `review_risk.high_risk_paths`, handed to ingest so the path match never comes from the agent stage. */
+  highRiskPaths: readonly string[];
+  /** Rules ingest matched, set once its report is read; written into result.json as `risk_path_matches`. */
+  riskPathMatches?: string[];
   /** One entry per proxy stage, read before that proxy is removed. A read that failed is recorded as unavailable. */
   stageLogs: StageLog[];
   /** Credentials issued for this run only. Kept out of arguments and redacted like the configured ones. */
@@ -359,6 +363,7 @@ export class StagedDockerRunner implements RunnerLauncher {
       startedAt: this.now().toISOString(),
       agentStarted: false,
       setup: request.setup,
+      highRiskPaths: request.review_risk?.high_risk_paths ?? [],
       stageLogs: [],
       secrets: [],
     };
@@ -492,8 +497,9 @@ export class StagedDockerRunner implements RunnerLauncher {
     if (ingest.exitCode !== INGEST_OK && ingest.exitCode !== INGEST_REJECT) {
       throw new PermanentRunnerError(`Ingest stage failed with exit ${ingest.exitCode}`);
     }
-    const report = await readIngestReport(quarantine);
+    const report = await readIngestReport(quarantine, context.highRiskPaths);
     if (report === undefined) throw new PermanentRunnerError("Ingest stage wrote no report");
+    if (report.verdict === "accept") context.riskPathMatches = report.riskPathMatches;
 
     if (report.verdict !== "accept") {
       return this.writeBlockedResult(context, blockedCodeFor(agent), report.reason);
@@ -631,6 +637,7 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--max-bundle-bytes", String(limits.maxBundleBytes),
         "--max-files", String(limits.maxArtifactFiles - DENIAL_RESERVE_FILES),
         "--wall-clock-ms", String(limits.ingestTimeoutSeconds * 1000),
+        ...context.highRiskPaths.flatMap((pattern) => ["--high-risk-path", pattern]),
       ],
       environment: { PATH: CONTAINER_PATH, HOME: CONTAINER_SCRATCH },
       mounts: [bindMount(join(context.root, QUARANTINE_DIRECTORY), CONTAINER_QUARANTINE, false)],
@@ -924,7 +931,12 @@ export class StagedDockerRunner implements RunnerLauncher {
     }
     await writeFile(
       reference.resultPath,
-      `${JSON.stringify({ ...reference.result, manifest: { file, sha256 }, egress_denied_count: record.count })}\n`,
+      `${JSON.stringify({
+        ...reference.result,
+        manifest: { file, sha256 },
+        egress_denied_count: record.count,
+        ...(context.riskPathMatches === undefined ? {} : { risk_path_matches: context.riskPathMatches }),
+      })}\n`,
     );
     await verifyRunArtifactDirectory(verifiedDirectory, context.runId, this.artifactLimits());
   }
@@ -1165,9 +1177,10 @@ interface IngestReport {
   verdict: "accept" | "reject";
   tip?: string;
   reason?: string;
+  riskPathMatches: string[];
 }
 
-async function readIngestReport(quarantine: string): Promise<IngestReport | undefined> {
+async function readIngestReport(quarantine: string, highRiskPaths: readonly string[]): Promise<IngestReport | undefined> {
   let bytes: Buffer;
   try {
     bytes = await readBounded(join(quarantine, INGEST_REPORT_FILE), 256 * 1024);
@@ -1180,7 +1193,18 @@ async function readIngestReport(quarantine: string): Promise<IngestReport | unde
   const tip = typeof value.tip === "string" && /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(value.tip) ? value.tip : undefined;
   const reasons = Array.isArray(value.reasons) ? value.reasons.filter((reason): reason is string => typeof reason === "string") : [];
   const reason = reasons.length > 0 ? sanitizeReason(reasons[0]!) : undefined;
-  return { verdict: value.verdict, ...(tip === undefined ? {} : { tip }), ...(reason === undefined ? {} : { reason }) };
+  // Only rules this run handed to ingest (or the always-high ones) can come back, each once.
+  const allowed = new Set([...ALWAYS_HIGH_RISK_PATHS, ...highRiskPaths]);
+  const matches = value.risk_path_matches ?? [];
+  if (!Array.isArray(matches) || !matches.every((rule) => typeof rule === "string" && allowed.has(rule)) || new Set(matches).size !== matches.length) {
+    throw new PermanentRunnerError("Ingest report has invalid risk path matches");
+  }
+  return {
+    verdict: value.verdict,
+    ...(tip === undefined ? {} : { tip }),
+    ...(reason === undefined ? {} : { reason }),
+    riskPathMatches: matches as string[],
+  };
 }
 
 /** `code=<refusal code> http_status=<n>` from the publish stage's one-line JSON, or "" when it has none. */

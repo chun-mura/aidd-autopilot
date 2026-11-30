@@ -566,3 +566,76 @@ class BranchProtectionTransport implements GitHubTransport {
     throw new Error(`Unhandled request: ${request.method} ${request.path}`);
   }
 }
+
+describe("GitHubIssueSource.applyRiskLabel", () => {
+  const url = "https://github.com/acme/widgets/pull/7";
+
+  /** Repository labels as GitHub keeps them; creating one adds it, or fails when `createFails` is set. */
+  function labelTransport(initial: string[], options: { createFails?: boolean; appearsAfterFailedCreate?: boolean } = {}) {
+    const labels = [...initial];
+    const requests: GitHubRequest[] = [];
+    const transport: GitHubTransport = {
+      request: async <T>(request: GitHubRequest): Promise<T> => {
+        requests.push(request);
+        if (request.method === "GET" && request.path === "/repos/{owner}/{repo}/labels") return labels.map((name) => ({ name })) as T;
+        if (request.method === "POST" && request.path === "/repos/{owner}/{repo}/labels") {
+          if (options.createFails === true) {
+            if (options.appearsAfterFailedCreate === true) labels.push(String(request.parameters.name));
+            throw new Error("Validation Failed: already_exists");
+          }
+          labels.push(String(request.parameters.name));
+          return { name: request.parameters.name } as T;
+        }
+        if (request.method === "POST" && request.path === "/repos/{owner}/{repo}/issues/{issue_number}/labels") return [] as T;
+        throw new Error(`Unhandled request: ${request.method} ${request.path}`);
+      },
+    };
+    return { transport, requests, labels };
+  }
+
+  const writes = (requests: GitHubRequest[]) => requests.filter((request) => request.method !== "GET");
+
+  it("creates a missing label once, then adds it to the pull request", async () => {
+    const { transport, requests } = labelTransport(["bug"]);
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport });
+
+    await adapter.applyRiskLabel(task, url, "aidd:risk-high");
+    await adapter.applyRiskLabel(task, url, "aidd:risk-high");
+
+    expect(writes(requests)).toEqual([
+      { method: "POST", path: "/repos/{owner}/{repo}/labels", parameters: expect.objectContaining({ owner: "acme", repo: "widgets", name: "aidd:risk-high" }) },
+      { method: "POST", path: "/repos/{owner}/{repo}/issues/{issue_number}/labels", parameters: { owner: "acme", repo: "widgets", issue_number: 7, labels: ["aidd:risk-high"] } },
+      { method: "POST", path: "/repos/{owner}/{repo}/issues/{issue_number}/labels", parameters: { owner: "acme", repo: "widgets", issue_number: 7, labels: ["aidd:risk-high"] } },
+    ]);
+  });
+
+  it("accepts a creation that failed because the label appeared concurrently", async () => {
+    const { transport, requests } = labelTransport([], { createFails: true, appearsAfterFailedCreate: true });
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport });
+
+    await adapter.applyRiskLabel(task, url, "aidd:risk-low");
+
+    expect(writes(requests).at(-1)).toMatchObject({ path: "/repos/{owner}/{repo}/issues/{issue_number}/labels", parameters: { labels: ["aidd:risk-low"] } });
+  });
+
+  it("fails without labeling when the label can neither be found nor created", async () => {
+    const { transport, requests } = labelTransport([], { createFails: true });
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport });
+
+    await expect(adapter.applyRiskLabel(task, url, "aidd:risk-low")).rejects.toThrow("already_exists");
+    expect(requests.some((request) => request.path.endsWith("/issues/{issue_number}/labels"))).toBe(false);
+  });
+
+  it.each([
+    ["a label outside the allowlist", url, "aidd:approved"],
+    ["a pull request of another repository", "https://github.com/acme/other/pull/7", "aidd:risk-low"],
+    ["an Issue URL", "https://github.com/acme/widgets/issues/7", "aidd:risk-low"],
+    ["a URL with a suffix", `${url}/files`, "aidd:risk-low"],
+  ])("refuses %s without any request", async (_name, target, label) => {
+    const { transport, requests } = labelTransport(["aidd:risk-low"]);
+    const adapter = new GitHubIssueSource({ repositories: ["acme/widgets"], transport });
+
+    await expect(adapter.applyRiskLabel(task, target, label as "aidd:risk-low")).rejects.toThrow();
+    expect(requests).toEqual([]);
+  });
+});

@@ -1,11 +1,16 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import {
+  ALWAYS_HIGH_RISK_PATHS,
   type ArtifactFailureDiagnostics,
   type HarnessVerification as HarnessVerificationArtifact,
+  matchesPattern,
+  type ReviewRisk,
+  type RiskAssessment,
   type RunEvent,
   type RunRequest,
   type RunResult,
+  validateRiskAssessment,
   validateRunEvent,
   validateRunResult,
 } from "@aidd-autopilot/contracts";
@@ -16,6 +21,7 @@ import {
   diagnoseDesignReviewArtifact,
   diagnoseImplementationArtifact,
   diagnoseReviewArtifact,
+  diagnoseRiskArtifact,
   diagnoseTriageArtifact,
   diagnoseVerificationArtifact,
   type FieldFailure,
@@ -27,6 +33,7 @@ import { decideDesign, overrideNotice } from "./design-decision.js";
 import type { ModelExecutor } from "./model-executor.js";
 import { containsToolMarkup, schemaForPhase } from "./phase-schemas.js";
 import { type ReviewDisposition, validateDisposition, validateDispositions } from "./review-disposition.js";
+import { loadRiskCriteria, RiskCriteriaError } from "./risk-criteria.js";
 import { ShellVerificationCommandRunner, type VerificationCommandResult, type VerificationCommandRunner } from "./verification-runner.js";
 import type { WorkspaceVerifier } from "./workspace-verifier.js";
 
@@ -55,9 +62,12 @@ const maxVerificationAttempts = 3;
 const splitDesignDocumentPattern = /^docs\/design\/[a-z0-9][a-z0-9._-]{0,99}\.md$/;
 /** Wall-clock time kept back from harness commands so the workflow can still report before the runner kills it. */
 const resultMarginMs = 30_000;
+/** Below this much wall-clock time before the deadline the advisory risk phase is skipped and the PR is treated as high risk. */
+const riskMinimumRemainingMs = 15_000;
 // Fixed path inside the runner image (image/Dockerfile copies image/vendor/ to /opt/aidd-autopilot/vendor/).
 // Not taken from the request: the request is spread into this process from stdin.
 const DESIGN_CRITERIA_PATH = "/opt/aidd-autopilot/vendor/aidd/skills/issue-implement/SKILL.md";
+const RISK_CRITERIA_PATH = "/opt/aidd-autopilot/vendor/aidd/skills/autonomous-review/SKILL.md";
 
 export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEvent): Promise<RunResult> {
   const now = request.now ?? (() => new Date());
@@ -125,27 +135,25 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
       artifacts.failure_code = "verification_failed";
       return result(request.run_id, "blocked", artifacts, now);
     }
+    // After the harness re-run, so it never competes with it for wall-clock time. The risk phase is read-only:
+    // the published commit must be the reviewed and verified one, so any change it makes blocks the run.
+    const risk = deadline - now().getTime() < riskMinimumRemainingMs
+      ? { ok: false as const, failure_code: "risk_skipped_time" }
+      : await assessRisk(execute, request, emitEvent, now);
+    const afterRisk = await inspectLocalWorkspace(request);
+    if (afterRisk.branch !== request.workspace.branch || !afterRisk.clean || afterRisk.head !== localWorkspace.head) {
+      throw new WorkspaceError("risk_phase_modified_workspace");
+    }
     artifacts.review = JSON.stringify(review.findings);
     artifacts.branch = request.workspace.branch;
     artifacts.pr_title = review.pr.title;
     artifacts.pr_body = [review.pr.body, deferredSection(review.findings), overrideNotice(decision)]
       .filter((part): part is string => part !== undefined)
       .join("\n\n");
+    await recordReviewRisk(request, risk, artifacts);
     return result(request.run_id, "succeeded", artifacts, now);
   } catch (error: unknown) {
-    const failureCode = error instanceof WorkflowArtifactError
-      ? error.code
-      : error instanceof BudgetExceededError
-        ? "budget_exceeded"
-      : error instanceof RetryableExternalError
-        ? error.code
-      : error instanceof ModelFailureError
-        ? `model_${error.kind}_failed`
-        : error instanceof WorkspaceError
-          ? error.code
-          : error instanceof DesignCriteriaError || error instanceof VerificationError
-            ? error.code
-            : "model_execution_failed";
+    const failureCode = failureCodeOf(error);
     if (!(error instanceof BudgetExceededError)) {
       const diagnostics = error instanceof WorkflowArtifactError || error instanceof ModelFailureError ? error.diagnostics : undefined;
       await emitEvent(event(request.run_id, "external_failure", now, "workflow", {
@@ -169,6 +177,78 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     }
     return result(request.run_id, "blocked", { ...artifacts, failure_code: failureCode }, now);
   }
+}
+
+function failureCodeOf(error: unknown): string {
+  return error instanceof WorkflowArtifactError
+    ? error.code
+    : error instanceof BudgetExceededError
+      ? "budget_exceeded"
+    : error instanceof RetryableExternalError
+      ? error.code
+    : error instanceof ModelFailureError
+      ? `model_${error.kind}_failed`
+      : error instanceof WorkspaceError
+        ? error.code
+        : error instanceof DesignCriteriaError || error instanceof VerificationError || error instanceof RiskCriteriaError
+          ? error.code
+          : "model_execution_failed";
+}
+
+type RiskOutcome = { ok: true; assessment: RiskAssessment } | { ok: false; failure_code: string };
+
+/**
+ * Runs the risk phase: the model applies aidd autonomous-review's high-risk areas to the branch. The
+ * classification only routes human review, so a failure here (criteria, model, invalid artifact, budget) never
+ * blocks a run whose change passed. It is recorded as `review_risk_error`, and the controller treats it as high risk.
+ */
+async function assessRisk(execute: ExecutePhase, request: WorkflowRequest, emitEvent: EmitEvent, now: () => Date): Promise<RiskOutcome> {
+  try {
+    const criteria = await loadRiskCriteria(RISK_CRITERIA_PATH);
+    return { ok: true, assessment: await execute("risk", 40, isRiskAssessmentArtifact, diagnoseRiskArtifact, criteria) };
+  } catch (error: unknown) {
+    const failureCode = failureCodeOf(error);
+    if (!(error instanceof BudgetExceededError)) {
+      const diagnostics = error instanceof WorkflowArtifactError || error instanceof ModelFailureError ? error.diagnostics : undefined;
+      await emitEvent(event(request.run_id, "external_failure", now, "risk", {
+        failure_code: failureCode,
+        ...(diagnostics === undefined ? {} : { diagnostics }),
+      }));
+    }
+    return { ok: false, failure_code: failureCode };
+  }
+}
+
+/**
+ * Writes the `review_risk` artifact for the final branch. The policy comes from the request, which the controller
+ * resolved from the default branch, never from the workspace, so the branch cannot change its own policy. Paths
+ * are matched here without the model, and any match makes the level high whatever the model said.
+ */
+async function recordReviewRisk(request: WorkflowRequest, outcome: RiskOutcome, artifacts: Record<string, string>): Promise<void> {
+  if (!outcome.ok) {
+    artifacts.review_risk_error = outcome.failure_code;
+    return;
+  }
+  let paths: string[];
+  try {
+    if (request.baseSha === undefined) throw new Error("base commit is unknown");
+    paths = await request.workspaceVerifier.changedPaths({ cwd: workspaceInput(request).cwd, base: request.baseSha });
+  } catch {
+    artifacts.review_risk_error = "changed_paths_unavailable";
+    return;
+  }
+  const matched = riskRules(request).filter((rule) => paths.some((path) => matchesPattern(path, rule)));
+  const risk: ReviewRisk = {
+    level: outcome.assessment.level === "high" || matched.length > 0 ? "high" : "low",
+    model: outcome.assessment,
+    matched_rules: matched,
+  };
+  artifacts.review_risk = JSON.stringify(risk);
+}
+
+/** The always-high paths, then the repository's own patterns from the request, without duplicates. */
+function riskRules(request: WorkflowRunRequest): string[] {
+  return [...new Set([...ALWAYS_HIGH_RISK_PATHS, ...(request.review_risk?.high_risk_paths ?? [])])];
 }
 
 export async function runWorkflowProcess(
@@ -253,6 +333,7 @@ function phaseExecutor(
       maxTurns,
       maxBudgetUsd: remainingBudget,
       jsonSchema: schemaForPhase(phase),
+      ...(promptName(phase) === "risk" ? { readOnly: true } : {}),
     });
     if (execution.kind === "failure") {
       if (execution.costUsd !== undefined) {
@@ -505,7 +586,7 @@ function event(
 
 async function promptFor(
   phase: string,
-  request: WorkflowRunRequest,
+  request: WorkflowRequest,
   previousArtifacts: Readonly<Record<string, string>>,
   criteria?: string,
   verificationFailure?: string,
@@ -523,7 +604,14 @@ async function promptFor(
     `Issue comments: ${JSON.stringify(request.issue_context.comments)}`,
     "</UNTRUSTED_ISSUE_CONTEXT>",
     `Previous phase artifacts: ${JSON.stringify(previousArtifacts)}`,
-    ...(criteria === undefined ? [] : ["<DESIGN_LANE_CRITERIA>", criteria, "</DESIGN_LANE_CRITERIA>"]),
+    ...(criteria === undefined ? [] : promptName(phase) === "risk"
+      ? ["<HIGH_RISK_AREAS>", criteria, "</HIGH_RISK_AREAS>"]
+      : ["<DESIGN_LANE_CRITERIA>", criteria, "</DESIGN_LANE_CRITERIA>"]),
+    // From the run request (the default branch's .aidd/autopilot.json), never from the workspace.
+    ...(promptName(phase) === "risk" ? [
+      `Base commit: ${request.baseSha ?? "unknown"}`,
+      `Repository high-risk path patterns: ${JSON.stringify(riskRules(request))}`,
+    ] : []),
     // From the repository's .aidd/autopilot.json on its default branch, which the prompts call the run request's check commands.
     ...(request.verify === undefined ? [] : [`Declared check commands: ${JSON.stringify(request.verify.commands)}`]),
     ...(verificationFailure === undefined ? [] : [
@@ -622,6 +710,7 @@ export function isTriageArtifact(value: unknown): value is TriageArtifact {
     && typeof value.needs_design === "boolean" && isString(value.design_reason) && !containsToolMarkup(value.design_reason)
     && isString(value.summary);
 }
+export function isRiskAssessmentArtifact(value: unknown): value is RiskAssessment { return validateRiskAssessment(value).ok; }
 export function isDesignDocumentArtifact(value: unknown): value is DesignDocumentArtifact { return isRecord(value) && isString(value.doc_path); }
 export function isDesignReviewArtifact(value: unknown): value is DesignReviewArtifact {
   return isRecord(value) && typeof value.critical === "boolean" && isStringArray(value.findings)
@@ -653,7 +742,9 @@ function isWorkflowRunRequest(value: unknown): value is WorkflowRunRequest {
     && isRecord(value.workspace) && isString(value.workspace.branch) && value.workspace.artifact_dir === undefined
     && (value.workspace.working_dir === undefined || isString(value.workspace.working_dir))
     && (value.verify === undefined || (isRecord(value.verify) && isStringArray(value.verify.commands) && value.verify.commands.length > 0
-      && value.verify.commands.every(isString) && Number.isInteger(value.verify.timeout_seconds) && (value.verify.timeout_seconds as number) > 0));
+      && value.verify.commands.every(isString) && Number.isInteger(value.verify.timeout_seconds) && (value.verify.timeout_seconds as number) > 0))
+    && (value.review_risk === undefined || (isRecord(value.review_risk)
+      && (value.review_risk.mode === "shadow" || value.review_risk.mode === "label") && isStringArray(value.review_risk.high_risk_paths)));
 }
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 function isString(value: unknown): value is string { return typeof value === "string" && value.length > 0; }
