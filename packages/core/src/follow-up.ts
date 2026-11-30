@@ -265,6 +265,8 @@ export function decideFollowUp(input: {
 export interface CiRun {
   id: number;
   name: string;
+  /** Identifies the workflow; the name can be shared or changed. Runs are grouped by it when present. */
+  workflow_id?: number;
   head_sha: string;
   head_branch: string;
   status: string;
@@ -314,14 +316,15 @@ export type CiState = { kind: "none" } | { kind: "pending" } | { kind: "failed";
 
 /**
  * Judges the CI of one head from its runs. Only each workflow's latest run counts (a re-run replaces the
- * earlier one). Cancelled, skipped, and action_required are not failures. Pure.
+ * earlier one); workflows are told apart by `workflow_id`, or by name when the id is missing. Cancelled, skipped, and action_required are not failures. Pure.
  */
 export function ciStateOf(runs: readonly CiRun[], input: { branch: string; head_sha: string; now: Date }): CiState {
   const latest = new Map<string, CiRun>();
   for (const run of runs) {
     if (run.head_sha !== input.head_sha || run.head_branch !== input.branch) continue;
-    const current = latest.get(run.name);
-    if (current === undefined || run.id > current.id) latest.set(run.name, run);
+    const key = run.workflow_id === undefined ? `name:${run.name}` : `id:${run.workflow_id}`;
+    const current = latest.get(key);
+    if (current === undefined || run.id > current.id) latest.set(key, run);
   }
   const relevant = [...latest.values()];
   if (relevant.length === 0) return { kind: "none" };

@@ -289,6 +289,11 @@ describe("CI failures", () => {
     expect(state([run(9, { head_sha: "c".repeat(40) }), run(10, { head_branch: "main" })])).toEqual({ kind: "none" });
   });
 
+  it("tells workflows apart by id, so two workflows with one name are both judged", () => {
+    expect(state([run(9, { workflow_id: 1 }), run(12, { workflow_id: 2, conclusion: "success" })])).toMatchObject({ kind: "failed", runs: [{ id: 9 }] });
+    expect(state([run(9, { workflow_id: 1 }), run(12, { workflow_id: 1, name: "renamed", conclusion: "success" })])).toEqual({ kind: "none" });
+  });
+
   it("counts only each workflow's latest run, so a passing re-run replaces the failed one", () => {
     expect(state([run(9), run(12, { conclusion: "success" })])).toEqual({ kind: "none" });
     expect(state([run(12), run(9, { conclusion: "success" })])).toMatchObject({ kind: "failed", runs: [{ id: 12 }] });

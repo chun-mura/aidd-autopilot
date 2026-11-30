@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { GitHubWorkflowRuns, type GitHubRequest, type GitHubTransport } from "../src/github-issue-source.js";
-import { JOB_LOG_MAX_BYTES, JOB_LOG_TAIL_BYTES } from "../src/github-workflow-runs.js";
+import { JOB_LOG_MAX_BYTES, JOB_LOG_RANGE_BYTES, JOB_LOG_TAIL_BYTES } from "../src/github-workflow-runs.js";
 
 // The GitHub Actions reads behind CI follow-ups: the runs of one head, the failed jobs of a run, and the bounded end of
 // a job's log, fetched through GitHub's one redirect.
@@ -18,9 +18,12 @@ function transportReturning(body: unknown, requests: GitHubRequest[] = []): GitH
 }
 
 describe("GitHubWorkflowRuns CI reads", () => {
-  it("lists every run of the head on the branch, any event, keeping only well-formed ones", async () => {
+  it("lists every run of the head on the branch in this repository, any event, keeping only well-formed ones", async () => {
     const requests: GitHubRequest[] = [];
-    const run = { id: 9, name: "ci", head_sha: SHA, head_branch: BRANCH, event: "pull_request", status: "completed", conclusion: "failure", created_at: "2026-11-30T00:00:00Z" };
+    const run = {
+      id: 9, name: "ci", workflow_id: 501, head_sha: SHA, head_branch: BRANCH, head_repository: { full_name: "Acme/Widgets" },
+      event: "pull_request", status: "completed", conclusion: "failure", created_at: "2026-11-30T00:00:00Z",
+    };
     const transport = transportReturning({
       workflow_runs: [
         run,
@@ -29,14 +32,17 @@ describe("GitHubWorkflowRuns CI reads", () => {
         { ...run, id: 12, head_sha: "b".repeat(40) },
         { ...run, id: "13" },
         { ...run, id: 14, created_at: undefined },
+        // A fork's branch of the same name and sha is not this pull request's CI.
+        { ...run, id: 15, head_repository: { full_name: "fork/widgets" } },
+        { ...run, id: 16, head_repository: null },
       ],
     }, requests);
 
     const runs = await new GitHubWorkflowRuns({ transport }).listHeadRuns({ repository: "acme/widgets", branch: BRANCH, head_sha: SHA });
 
     expect(runs).toEqual([
-      { id: 9, name: "ci", head_sha: SHA, head_branch: BRANCH, status: "completed", conclusion: "failure", created_at: "2026-11-30T00:00:00Z" },
-      { id: 10, name: "ci", head_sha: SHA, head_branch: BRANCH, status: "in_progress", conclusion: null, created_at: "2026-11-30T00:00:00Z" },
+      { id: 9, name: "ci", workflow_id: 501, head_sha: SHA, head_branch: BRANCH, status: "completed", conclusion: "failure", created_at: "2026-11-30T00:00:00Z" },
+      { id: 10, name: "ci", workflow_id: 501, head_sha: SHA, head_branch: BRANCH, status: "in_progress", conclusion: null, created_at: "2026-11-30T00:00:00Z" },
     ]);
     expect(requests[0]).toMatchObject({ path: "/repos/{owner}/{repo}/actions/runs", parameters: { owner: "acme", repo: "widgets", head_sha: SHA } });
   });
@@ -76,10 +82,14 @@ describe("GitHubWorkflowRuns job log tail", () => {
   const adapter = (fetch: typeof globalThis.fetch) =>
     new GitHubWorkflowRuns({ transport: transportReturning({}), token: async () => "installation-token", fetch });
 
+  const partial = (body: string, start: number, total: number) => () => new Response(body, {
+    status: 206, headers: { "content-range": `bytes ${start}-${start + Buffer.byteLength(body) - 1}/${total}` },
+  });
+
   it("follows the one https redirect without the token and returns the end of the log", async () => {
     const calls: Call[] = [];
     const log = `${"x".repeat(20_000)}\nerror: expected 1`;
-    const tail = await adapter(logFetch([redirect("https://logs.example.test/job/77"), () => new Response(log, { status: 206 })], calls))
+    const tail = await adapter(logFetch([redirect("https://logs.example.test/job/77"), partial(log, 3_000_000, 3_000_000 + Buffer.byteLength(log))], calls))
       .readJobLogTail({ repository: "acme/widgets", job_id: 77 });
 
     expect(tail?.endsWith("error: expected 1")).toBe(true);
@@ -88,7 +98,53 @@ describe("GitHubWorkflowRuns job log tail", () => {
     expect((calls[0]!.init!.headers as Record<string, string>).authorization).toBe("token installation-token");
     expect(calls[1]).toMatchObject({ url: "https://logs.example.test/job/77", init: { redirect: "error" } });
     expect(JSON.stringify(calls[1]!.init!.headers)).not.toContain("installation-token");
-    expect((calls[1]!.init!.headers as Record<string, string>).range).toBe("bytes=-1048576");
+    expect((calls[1]!.init!.headers as Record<string, string>).range).toBe(`bytes=-${JOB_LOG_RANGE_BYTES}`);
+  });
+
+  it("asks again by start offset when the storage ignores the suffix range of a long log", async () => {
+    const calls: Call[] = [];
+    const total = 12 * 1024 * 1024;
+    const end = "the real end of the log";
+    const tail = await adapter(logFetch([
+      redirect("https://logs.example.test/job/77"),
+      // The suffix range is ignored: the whole log is offered.
+      () => new Response("x".repeat(1024), { status: 200, headers: { "content-length": String(total) } }),
+      partial(`${"y".repeat(JOB_LOG_RANGE_BYTES - end.length)}${end}`, total - JOB_LOG_RANGE_BYTES, total),
+    ], calls)).readJobLogTail({ repository: "acme/widgets", job_id: 77 });
+
+    expect(tail?.endsWith(end)).toBe(true);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toMatchObject({ url: "https://logs.example.test/job/77", init: { redirect: "error" } });
+    expect((calls[2]!.init!.headers as Record<string, string>).range).toBe(`bytes=${total - JOB_LOG_RANGE_BYTES}-`);
+    expect(JSON.stringify(calls[2]!.init!.headers)).not.toContain("installation-token");
+  });
+
+  it("returns undefined rather than a middle part when the end of a long log cannot be had", async () => {
+    const total = 12 * 1024 * 1024;
+    const whole = () => new Response("x".repeat(1024), { status: 200, headers: { "content-length": String(total) } });
+    const read = (responses: Array<() => Response>) => adapter(logFetch([redirect("https://logs.example.test/job/77"), ...responses], []))
+      .readJobLogTail({ repository: "acme/widgets", job_id: 77 });
+
+    // The explicit range is ignored too, ends short of the log, or belongs to another size.
+    expect(await read([whole, whole])).toBeUndefined();
+    expect(await read([whole, partial("y".repeat(100), total - JOB_LOG_RANGE_BYTES, total + 500)])).toBeUndefined();
+    expect(await read([() => new Response("z", { status: 206 })])).toBeUndefined();
+    // No length is given and the body runs past the limit: what was read is not the end.
+    let served = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        served += 64 * 1024;
+        controller.enqueue(new Uint8Array(64 * 1024).fill(0x61));
+      },
+    });
+    expect(await read([() => new Response(endless, { status: 200 })])).toBeUndefined();
+    expect(served).toBeLessThanOrEqual(JOB_LOG_MAX_BYTES + 2 * 64 * 1024);
+  });
+
+  it("takes a short log whole when the storage sends it all", async () => {
+    const tail = await adapter(logFetch([redirect("https://logs.example.test/job/77"), () => new Response("short log\nFAIL", { status: 200 })], []))
+      .readJobLogTail({ repository: "acme/widgets", job_id: 77 });
+    expect(tail).toBe("short log\nFAIL");
   });
 
   it("refuses a redirect to a non-https target, and an answer that is not a redirect", async () => {
@@ -98,21 +154,6 @@ describe("GitHubWorkflowRuns job log tail", () => {
     expect(calls).toHaveLength(1);
     expect(await adapter(logFetch([() => new Response("log", { status: 200 })], [])).readJobLogTail({ repository: "acme/widgets", job_id: 77 }))
       .toBeUndefined();
-  });
-
-  it("stops reading a log that ignores the range at the size limit", async () => {
-    let served = 0;
-    const endless = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        served += 64 * 1024;
-        controller.enqueue(new Uint8Array(64 * 1024).fill(0x61));
-      },
-    });
-    const tail = await adapter(logFetch([redirect("https://logs.example.test/job/77"), () => new Response(endless, { status: 200 })], []))
-      .readJobLogTail({ repository: "acme/widgets", job_id: 77 });
-
-    expect(Buffer.byteLength(tail!)).toBe(JOB_LOG_TAIL_BYTES);
-    expect(served).toBeLessThanOrEqual(JOB_LOG_MAX_BYTES + 2 * 64 * 1024);
   });
 
   it("returns undefined, never throws, when the log cannot be read", async () => {

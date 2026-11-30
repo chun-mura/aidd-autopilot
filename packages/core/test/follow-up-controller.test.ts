@@ -446,6 +446,44 @@ describe("CI follow-ups", () => {
     expect(pullRequests.comments).toEqual([expect.objectContaining({ key: "follow-up-halted:owner/repo#12:ci_repeated" })]);
   });
 
+  it("still dispatches a review follow-up, and counts the poll, when the Actions API refuses", async () => {
+    const ci = new FakeCiSource();
+    ci.failure = new Error("GitHub 403: Resource not accessible by integration");
+    const { controller, ledgers, pullRequests, store, warnings } = system({ ci });
+    withReview(pullRequests);
+    await ledgers.save(autopilotLedger());
+
+    expect(await dispatchAll(controller)).toEqual(["run-2"]);
+    expect(store.records.get("run-2")?.follow_up?.trigger).toEqual({ event_ids: ["review:101"], review_ids: [101] });
+    expect(ledgers.get("owner/repo", 12)?.last_polled_at).toBe(NOW.toISOString());
+    expect(warnings).toEqual([expect.stringContaining("CI of owner/repo#12 could not be read")]);
+  });
+
+  it("counts the poll when the Actions API refuses and there is no review", async () => {
+    const ci = new FakeCiSource();
+    ci.failure = new Error("GitHub 403");
+    const { controller, ledgers } = system({ ci });
+    await ledgers.save(autopilotLedger());
+
+    expect(await dispatchAll(controller)).toEqual([]);
+    expect(ledgers.get("owner/repo", 12)?.last_polled_at).toBe(NOW.toISOString());
+  });
+
+  it("goes on with the review findings when the failed jobs cannot be read at launch", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const f = system({ ci });
+    withReview(f.pullRequests);
+    await f.ledgers.save(autopilotLedger());
+    const [runId] = await dispatchAll(f.controller);
+    ci.failure = new Error("GitHub 502");
+
+    await f.controller.advance(runId!);
+
+    expect(f.artifacts.requests[0]!.follow_up!.findings.map((finding) => finding.id)).toEqual(["review-101", "comment-501"]);
+    expect(f.warnings).toEqual([expect.stringContaining("goes on without them")]);
+  });
+
   it("reads no CI when the repository turns CI follow-ups off", async () => {
     const ci = new FakeCiSource();
     ci.failOn(FOLLOW_UP_HEAD);

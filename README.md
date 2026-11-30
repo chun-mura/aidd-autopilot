@@ -834,6 +834,14 @@ stage の network は `--internal` で、外部への直接の経路は無い。
 | agent | api.anthropic.com |
 | publish | github.com、api.github.com |
 
+controller はホストのプロセスで、この proxy を通らない。ホストからの通信先は次のとおり (ホスト側の firewall で絞る場合の一覧):
+
+- `api.github.com`: GitHub App の token の発行、Issue・PR・ruleset・Contents・Actions の読み書き
+- `github.com`: run ごとの作業の起点を取る `git fetch` (基準 checkout の origin)
+- GitHub Actions の job ログの保存先: CI の follow-up がログの末尾を読むときに、job log の API が redirect する https の host。
+  GitHub が決める (確認した時点では `*.blob.core.windows.net`)。GitHub の token は送らない
+- 通知を設定していれば、Webhook の URL
+
 - 許可は CONNECT の 443 番だけ。平文の HTTP は拒否する
 - IP を直接指定した宛先 (IPv4・IPv6・10進などの省略形を含む) は拒否する。私設網・loopback・
   link-local (metadata の 169.254.169.254 を含む)・CGNAT も拒否する

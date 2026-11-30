@@ -342,11 +342,18 @@ export class Controller {
   private async readCiFailure(ledger: FollowUpLedger, headSha: string, now: Date): Promise<CiFailure | undefined> {
     const source = this.dependencies.followUps?.ci;
     if (source === undefined) return undefined;
-    const runs = await source.listHeadRuns({ repository: ledger.repository, branch: ledger.branch, head_sha: headSha });
-    const state = ciStateOf(runs, { branch: ledger.branch, head_sha: headSha, now });
-    if (state.kind !== "failed") return undefined;
+    let state: ReturnType<typeof ciStateOf>;
     const jobs: FailedCiJob[] = [];
-    for (const run of state.runs) jobs.push(...await source.listFailedJobs({ repository: ledger.repository, run_id: run.id }));
+    // An Actions API failure (a missing permission, an outage) never holds the review trigger or the poll: CI is left out.
+    try {
+      const runs = await source.listHeadRuns({ repository: ledger.repository, branch: ledger.branch, head_sha: headSha });
+      state = ciStateOf(runs, { branch: ledger.branch, head_sha: headSha, now });
+      if (state.kind !== "failed") return undefined;
+      for (const run of state.runs) jobs.push(...await source.listFailedJobs({ repository: ledger.repository, run_id: run.id }));
+    } catch (error: unknown) {
+      this.warnFollowUp(errorMessage(`CI of ${ledger.repository}#${ledger.number} could not be read; left out this poll`, error));
+      return undefined;
+    }
     // A failed run whose jobs all succeeded on their latest attempt still counts, by its workflow name alone.
     const named = jobs.length > 0 ? jobs : state.runs.map((run) => ({ workflow: run.name, job: "" }));
     return { head_sha: headSha, run_ids: state.runs.map((run) => run.id), signature: ciSignature(named) };
@@ -357,7 +364,13 @@ export class Controller {
     const source = this.dependencies.followUps?.ci;
     if (source === undefined) return [];
     const jobs: FailedCiJob[] = [];
-    for (const runId of trigger.run_ids) jobs.push(...await source.listFailedJobs({ repository, run_id: runId }));
+    try {
+      for (const runId of trigger.run_ids) jobs.push(...await source.listFailedJobs({ repository, run_id: runId }));
+    } catch (error: unknown) {
+      // Without the jobs the run goes on with its review findings; with none, it is superseded and its events come back.
+      this.warnFollowUp(errorMessage(`Failed CI jobs for ${repository} could not be read; the follow-up goes on without them`, error));
+      return [];
+    }
     const findings: FollowUpFinding[] = [];
     for (const job of selectCiJobs(jobs)) {
       // A log that cannot be read is said so; the job name and the verify commands may still be enough to fix it.

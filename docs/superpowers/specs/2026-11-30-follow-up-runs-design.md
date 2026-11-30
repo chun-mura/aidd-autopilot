@@ -248,6 +248,12 @@
 - ログの redirect は API の応答の `location` を1回だけ、https のときだけたどり、GitHub の token を付けない。2回目の redirect は
   fetch の `redirect: "error"` で拒否する。
 - App の権限は #78 (automation) が足した Actions: Read をそのまま使い、adapter も #78 の `GitHubWorkflowRuns` を拡張した。
+- ログの保存先 (`*.blob.core.windows.net`) は末尾指定の Range (`bytes=-n`) を無視して全体を 200 で返し、開始位置の指定 (`bytes=a-`) には
+  206 で答える (レビューで確認)。そこで 200 と `Content-Length` > 1 MiB が返ったら、`bytes=<size-1MiB>-` で取り直す。206 は
+  `Content-Range` がログの最後の byte まで届くものだけを受け入れ、5 MiB を超えて切れた本文は末尾として使わない。末尾が取れなければ
+  「ログを取得できなかった」と書く (途中の部分を末尾として渡さない)。
+- run の一覧は `head_repository.full_name` が PR のリポジトリのものだけを使い (fork の同名 branch を除く)、「workflow ごとの最新」は
+  `workflow_id` でまとめる。Actions の API が失敗しても review の起動と polling の記録は止めない (CI だけをその回は見送る)。
 
 ## 設計のレビューで所有者が決めたこと (2026-11-30)
 

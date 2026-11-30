@@ -74,7 +74,8 @@ describe("follow-up runs", () => {
   it("follows a failed GitHub Actions run on the head once, with the job's log tail as an untrusted finding", async () => {
     const f = await fixture({ ci: true });
     f.github.workflowRuns.push({
-      id: 9, name: "ci", head_sha: HEAD, head_branch: BRANCH, event: "pull_request", status: "completed", conclusion: "failure",
+      id: 9, name: "ci", workflow_id: 501, head_sha: HEAD, head_branch: BRANCH, head_repository: { full_name: "owner/repo" },
+      event: "pull_request", status: "completed", conclusion: "failure",
       created_at: "2026-11-30T00:00:00Z",
     });
     f.github.jobs.set(9, [{ id: 77, name: "test", workflow_name: "ci", conclusion: "failure" }]);

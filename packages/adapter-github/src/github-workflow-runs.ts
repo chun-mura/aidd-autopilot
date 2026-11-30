@@ -74,7 +74,10 @@ export class GitHubWorkflowRuns implements WorkflowRunSource, CiSource {
       .map((job) => job.name as string);
   }
 
-  /** Every run of `head_sha` on `branch`, any event and status. Entries for another sha or branch are dropped. */
+  /**
+   * Every run of `head_sha` on `branch` in this repository, any event and status. Entries for another sha, branch, or
+   * head repository (a fork's branch of the same name) are dropped.
+   */
   async listHeadRuns(input: { repository: string; branch: string; head_sha: string }): Promise<CiRun[]> {
     const { owner, repo } = parseRepository(input.repository);
     const response = await this.transport.request<unknown>({
@@ -87,10 +90,13 @@ export class GitHubWorkflowRuns implements WorkflowRunSource, CiSource {
     for (const run of runs) {
       if (!isRecord(run) || !Number.isSafeInteger(run.id) || (run.id as number) < 1 || typeof run.name !== "string") continue;
       if (run.head_sha !== input.head_sha || run.head_branch !== input.branch) continue;
+      const headRepository = isRecord(run.head_repository) ? run.head_repository.full_name : undefined;
+      if (typeof headRepository !== "string" || headRepository.toLowerCase() !== input.repository.toLowerCase()) continue;
       if (typeof run.status !== "string" || typeof run.created_at !== "string") continue;
       result.push({
         id: run.id as number,
         name: run.name,
+        ...(Number.isSafeInteger(run.workflow_id) ? { workflow_id: run.workflow_id as number } : {}),
         head_sha: input.head_sha,
         head_branch: input.branch,
         status: run.status,
@@ -124,9 +130,10 @@ export class GitHubWorkflowRuns implements WorkflowRunSource, CiSource {
   }
 
   /**
-   * The last JOB_LOG_TAIL_BYTES of a job's log, or undefined when it cannot be read. The API answers with one
-   * redirect to the log's storage; only an https target is followed, once, without the GitHub token. The download
-   * stops at JOB_LOG_MAX_BYTES or JOB_LOG_TIMEOUT_MS.
+   * The last JOB_LOG_TAIL_BYTES of a job's log, or undefined when the true end cannot be read. The API answers with
+   * one redirect to the log's storage; only an https target is followed, once, without the GitHub token. The
+   * storage may ignore a suffix range (`bytes=-n`) and send the whole log, so a long log is asked for again with an
+   * explicit start (`bytes=<size-n>-`). A body that is cut off at JOB_LOG_MAX_BYTES is never returned as the end.
    */
   async readJobLogTail(input: { repository: string; job_id: number }): Promise<string | undefined> {
     if (this.token === undefined) return undefined;
@@ -142,42 +149,80 @@ export class GitHubWorkflowRuns implements WorkflowRunSource, CiSource {
         headers: { authorization: `token ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" },
       });
       const location = first.headers.get("location");
-      await first.body?.cancel().catch(() => undefined);
+      await discard(first);
       if (first.status < 300 || first.status >= 400 || location === null) return undefined;
       const target = new URL(location, api);
       if (target.protocol !== "https:") return undefined;
-      const log = await this.fetchLog(target, { method: "GET", redirect: "error", signal, headers: { range: `bytes=-${JOB_LOG_RANGE_BYTES}` } });
-      if (log.status !== 200 && log.status !== 206) {
-        await log.body?.cancel().catch(() => undefined);
+      const get = (range: string) => this.fetchLog(target, { method: "GET", redirect: "error", signal, headers: { range } });
+
+      let log = await get(`bytes=-${JOB_LOG_RANGE_BYTES}`);
+      if (log.status === 200) {
+        const length = contentLength(log);
+        if (length !== undefined && length > JOB_LOG_RANGE_BYTES) {
+          // The suffix range was ignored: ask for the end by its start offset.
+          await discard(log);
+          log = await get(`bytes=${length - JOB_LOG_RANGE_BYTES}-`);
+          if (log.status !== 206 || !reachesEnd(log, length)) {
+            await discard(log);
+            return undefined;
+          }
+        }
+      } else if (log.status !== 206 || !reachesEnd(log)) {
+        await discard(log);
         return undefined;
       }
-      const bytes = await readTail(log, JOB_LOG_MAX_BYTES, JOB_LOG_TAIL_BYTES);
-      return new TextDecoder("utf-8", { fatal: false }).decode(bytes).replace(/^\uFFFD+/, "");
+      const read = await readTail(log, JOB_LOG_MAX_BYTES, JOB_LOG_TAIL_BYTES);
+      if (!read.complete) return undefined;
+      return new TextDecoder("utf-8", { fatal: false }).decode(read.tail).replace(/^\uFFFD+/, "");
     } catch {
       return undefined;
     }
   }
 }
 
-/** Reads a response body up to `maxBytes` in total and returns its last `tailBytes`. Longer bodies are cut off. */
-async function readTail(response: Response, maxBytes: number, tailBytes: number): Promise<Uint8Array> {
+async function discard(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+function contentLength(response: Response): number | undefined {
+  const value = response.headers.get("content-length");
+  if (value === null || !/^\d+$/.test(value)) return undefined;
+  const length = Number(value);
+  return Number.isSafeInteger(length) ? length : undefined;
+}
+
+/**
+ * A partial response that ends at the last byte of the log (`Content-Range: bytes a-b/total` with b = total - 1),
+ * and, when the total is known from an earlier answer, of that same log. Without a Content-Range it is not trusted.
+ */
+function reachesEnd(response: Response, expectedTotal?: number): boolean {
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
+  if (match === null) return false;
+  const end = Number(match[2]);
+  const total = Number(match[3]);
+  return end + 1 === total && (expectedTotal === undefined || total === expectedTotal);
+}
+
+/**
+ * Reads a response body up to `maxBytes` in total and returns its last `tailBytes`. `complete` is false when the
+ * body was longer and was cut off, so what was read is not the end of the log.
+ */
+async function readTail(response: Response, maxBytes: number, tailBytes: number): Promise<{ tail: Uint8Array; complete: boolean }> {
   const reader = response.body?.getReader();
-  if (reader === undefined) return new Uint8Array();
+  if (reader === undefined) return { tail: new Uint8Array(), complete: true };
   let read = 0;
   let tail = new Uint8Array();
   for (;;) {
     const { done, value } = await reader.read();
-    if (done || value === undefined) break;
-    const chunk = read + value.length > maxBytes ? value.subarray(0, maxBytes - read) : value;
-    read += chunk.length;
-    const joined = new Uint8Array(tail.length + chunk.length);
-    joined.set(tail);
-    joined.set(chunk, tail.length);
-    tail = joined.length > tailBytes ? joined.slice(joined.length - tailBytes) : joined;
-    if (read >= maxBytes) {
+    if (done || value === undefined) return { tail, complete: true };
+    if (read + value.length > maxBytes) {
       await reader.cancel().catch(() => undefined);
-      break;
+      return { tail, complete: false };
     }
+    read += value.length;
+    const joined = new Uint8Array(tail.length + value.length);
+    joined.set(tail);
+    joined.set(value, tail.length);
+    tail = joined.length > tailBytes ? joined.slice(joined.length - tailBytes) : joined;
   }
-  return tail;
 }

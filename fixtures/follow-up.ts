@@ -164,14 +164,18 @@ export class FakeCiSource implements CiSource {
   readonly jobs = new Map<number, FailedCiJob[]>();
   readonly logs = new Map<number, string>();
   readonly calls: string[] = [];
+  /** When set, every Actions read throws it (a missing permission, an outage). */
+  failure: Error | undefined;
 
   async listHeadRuns(input: { repository: string; branch: string; head_sha: string }): Promise<CiRun[]> {
     this.calls.push(`runs:${input.head_sha.slice(0, 7)}`);
+    if (this.failure !== undefined) throw this.failure;
     return structuredClone(this.runs.get(input.head_sha) ?? []);
   }
 
   async listFailedJobs(input: { repository: string; run_id: number }): Promise<FailedCiJob[]> {
     this.calls.push(`jobs:${input.run_id}`);
+    if (this.failure !== undefined) throw this.failure;
     return structuredClone(this.jobs.get(input.run_id) ?? []);
   }
 
