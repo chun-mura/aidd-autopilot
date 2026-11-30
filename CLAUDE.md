@@ -46,6 +46,7 @@ bin/aidd-autopilot controller resume                      # only after no unfini
 bin/aidd-autopilot controller verify-images               # runner/proxy digests exist locally and match; dispatch runs the same check
 bin/aidd-autopilot controller report --since <date|7d> [--until <date>] [--format markdown|json]   # aggregate runs (numbers/codes only); run before prune
 bin/aidd-autopilot controller prune --older-than <days> [--dry-run]   # delete terminal runs' records, artifacts, and workspaces
+bin/aidd-autopilot controller cost [--since <date|Nd|Nh>] [--until <date>] [--by repository|day|month] [--json]   # spending as the period caps count it
 scripts/install-launchd.sh     # macOS; scripts/install-systemd.sh on Linux
 ```
 
@@ -127,7 +128,8 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   to an earlier digest that passes `verify-images`; the code is not reverted for it. A runner image built
   before `workspace.base_branch` existed rejects new requests, so rolling the runner digest back past that
   change requires rolling the controller back too.
-- `prune` removes only terminal runs older than the cutoff. It deletes the artifact and workspace directories of
+- `prune` removes only terminal runs older than the cutoff, and never one dispatched in the current UTC month
+  (`kept_budget_period`): the period caps count spend from the RunRecords on disk. It deletes the artifact and workspace directories of
   every execution of a run, its run lock file and worker log, then the RunRecord last, so an interrupted prune is finished by the next one. It never
   touches unfinished runs, the stop marker, or unreadable records, and it refuses recorded paths outside its own
   mode directories.
@@ -148,6 +150,13 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   is published; `blocked` and `no_changes` push nothing. Caps (runs, total budget, consecutive failures) and a merge
   conflict comment once and start nothing. Follow-ups use the same stop, cleanup, reconcile, concurrency, and prune
   paths as Issue runs; a ledger is pruned only after its pull request closed.
+- Period caps (`budgets`, UTC day and month, overall and per repository) are checked in dispatch under the tick lock.
+  A run is charged to the period of its `started_at` for its whole life, retries included; an unfinished run reserves
+  its task budget less `consumed_usd`. A new Issue run or follow-up run is dispatched only if every applicable cap keeps
+  spent + reserved + its budget within the cap, its `max_usd` is lowered to the period's remainder, and less than
+  `MIN_RUN_BUDGET_USD` left holds it (no label change, no comment; status shows it and the notifier gets `budget_cap_reached`, once per cap and period by its id). Due retries are
+  never held: they spend from the budget their run reserved. A repository's declared caps may only narrow the host's.
+  `controller cost` sums with the same attribution (`summarizeSpending`); `report` windows by `state_changed_at`.
 - Declared `verify.commands` are run by the workflow itself in the agent stage, never by the model. The model token is
   not in a command's environment, but the commands run as the workflow's uid, so they can still read it from
   `/proc/<workflow pid>/environ` (the exec-time copy), as the model's own Bash already can. No pull request is opened unless the last run passed every declared command in order;

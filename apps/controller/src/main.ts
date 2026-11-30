@@ -14,6 +14,7 @@ import {
   FileRunStore,
   LEGACY_PULL_REQUEST_BASE,
   PullRequestHeadMovedError,
+  RecordBudgetLedger,
   RepositoryConfigTable,
   type PullRequestPolicySource,
   type RepositoryConfigLoader,
@@ -53,6 +54,7 @@ import { renderStatusReport } from "./status-report.js";
 import { assertImagePins, checkImagePins, digestOf } from "./image-pins.js";
 import { pruneTerminalRuns } from "./prune.js";
 import { buildRunReport, parseReportArguments, renderRunReportMarkdown } from "./run-report.js";
+import { buildCostReport, parseCostArguments, renderCostReport } from "./cost-report.js";
 import { loadReportRuns } from "./run-report-source.js";
 import { workspacePathFor } from "./run-paths.js";
 import { HoldingNotifier } from "./holding-notifier.js";
@@ -342,6 +344,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     config.limits,
     config.maxConcurrentRuns,
     followUpPolicy,
+    config.budgets,
   );
   // A shadow run opens no pull request, so it has none to follow up.
   const followUps = shadowMode ? undefined : {
@@ -377,6 +380,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     splitMessages: aiddSplitMessages,
     repositoryConfig: (repository) => repositoryConfigs.get(repository),
     ...(followUps === undefined ? {} : { followUps }),
+    ...(config.budgets === undefined ? {} : { budgets: config.budgets }),
     createRunId: randomUUID,
   });
   return {
@@ -452,6 +456,8 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   if (command === "prune" && prune === undefined) return usage(stderr);
   const report = command === "report" ? parseReportArguments(arguments_.slice(1), (dependencies.now ?? (() => new Date()))()) : undefined;
   if (command === "report" && report === undefined) return usage(stderr);
+  const cost = command === "cost" ? parseCostArguments(arguments_.slice(1), (dependencies.now ?? (() => new Date()))()) : undefined;
+  if (command === "cost" && cost === undefined) return usage(stderr);
   const workerRunId = command === "run-worker" ? parseRunId(arguments_.slice(1)) : undefined;
   if (command === "run-worker" && workerRunId === undefined) return usage(stderr);
   const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
@@ -485,7 +491,9 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         const haltedPullRequests = (await new FileFollowUpLedgerStore(ledgerDirectory(config.dataDirectory, "production")).list())
           .filter((ledger) => ledger.halted !== undefined && ledger.closed === undefined)
           .map((ledger) => ({ repository: ledger.repository, number: ledger.number, reason: ledger.halted!.reason }));
-        stdout.write(renderStatusReport({ records: scan.records, now: now(), emergencyStop: stop, gate, haltedPullRequests }));
+        stdout.write(renderStatusReport({
+          records: scan.records, now: now(), emergencyStop: stop, gate, haltedPullRequests, budgets: budgetUsages(config, scan.records, now()),
+        }));
       }
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "stop") {
@@ -542,6 +550,12 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       const runs = await loadReportRuns({ records: scan.records, artifactRoot: join(config.dataDirectory, "production", "artifacts"), limits: controllerArtifactLimits(config), since: report!.since, until: report!.until });
       const built = buildRunReport({ runs, since: report!.since, until: report!.until });
       stdout.write(report!.format === "json" ? `${JSON.stringify(built)}\n` : renderRunReportMarkdown(built));
+      for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
+    } else if (command === "cost") {
+      // Read-only, like report: no lock, no quarantine.
+      const scan = await readStatuses(system.stateDirectory, { quarantine: false });
+      const built = buildCostReport(scan.records, cost!);
+      stdout.write(cost!.json ? `${JSON.stringify(built)}\n` : renderCostReport(built));
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "verify-images") {
       const checks = await checkImagePins(config.containerRuntime, pinnedImages(config), config.containerRuntimeArgv0);
@@ -1207,7 +1221,15 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
   }
 }
 
-const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune", "report", "run-worker"] as const;
+const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune", "report", "cost", "run-worker"] as const;
+
+/** The host's period caps as of now, for status. A repository's narrower cap in its config file is applied at dispatch only. */
+function budgetUsages(config: ControllerConfig, records: readonly RunRecord[], now: Date) {
+  const budgets = config.budgets;
+  if (budgets === undefined) return [];
+  return new RecordBudgetLedger({ global: budgets, repository: (repository) => budgets.per_repository[repository] ?? {} }, records)
+    .usages(Object.keys(budgets.per_repository), now);
+}
 
 /** Parses the optional `--json` flag of `status`. Returns undefined for anything else. */
 function parseStatus(arguments_: string[]): { json: boolean } | undefined {
@@ -1250,7 +1272,7 @@ function parseReason(arguments_: string[]): string | undefined {
 
 function usage(output: NodeJS.WritableStream): number {
   output.write("Usage: aidd-autopilot <init [options]|doctor [--offline]>\n");
-  output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]|report --since <date|Nd|Nh> [--until <date>] [--format markdown|json]|run-worker <run_id>>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]|report --since <date|Nd|Nh> [--until <date>] [--format markdown|json]|cost [--since <date|Nd|Nh>] [--until <date>] [--by repository|day|month] [--json]|run-worker <run_id>>\n");
   return 2;
 }
 

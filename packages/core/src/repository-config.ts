@@ -1,5 +1,6 @@
 import { validateRepositoryConfig, type RepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
 import { defaultFollowUpPolicy, type FollowUpPolicy } from "./follow-up.js";
+import type { HostBudgets, PeriodCaps } from "./budget.js";
 
 export const REPOSITORY_CONFIG_PATH = ".aidd/autopilot.json";
 
@@ -36,6 +37,8 @@ export type ResolvedRepositoryConfig = {
   /** The follow-up policy narrowed by the repository. Absent when it declares none: the host policy applies. */
   follow_up?: FollowUpPolicy;
   verify?: RepositoryVerify;
+  /** This repository's period caps: its declared ones, else the host's for it. Absent when neither sets one. */
+  budgets?: PeriodCaps;
 };
 
 export type RepositoryConfigResolution =
@@ -68,13 +71,7 @@ export function isValidBranchName(name: string): boolean {
  * Applies a repository's declared settings on top of the host's. A repository may only narrow the host
  * limits: a larger value is an error, never clamped, so the declared and effective budgets cannot differ.
  */
-export function resolveRepositoryConfig(input: {
-  hostLimits: RunRequest["limits"];
-  hostMaxConcurrentRuns: number;
-  /** The host follow-up policy. Defaults to defaultFollowUpPolicy(hostLimits.max_usd). */
-  hostFollowUp?: FollowUpPolicy;
-  snapshot: RepositoryConfigSnapshot;
-}): RepositoryConfigResolution {
+export function resolveRepositoryConfig(input: ResolveInput): RepositoryConfigResolution {
   const resolution = resolveUnbounded(input);
   return resolution.ok ? resolution : { ...resolution, errors: boundErrors(resolution.errors) };
 }
@@ -94,16 +91,24 @@ function truncateError(error: string): string {
   return error.length <= MAX_ERROR_CHARACTERS ? error : `${error.slice(0, MAX_ERROR_CHARACTERS - 1)}…`;
 }
 
-function resolveUnbounded(input: {
+interface ResolveInput {
   hostLimits: RunRequest["limits"];
   hostMaxConcurrentRuns: number;
+  /** The host follow-up policy. Defaults to defaultFollowUpPolicy(hostLimits.max_usd). */
   hostFollowUp?: FollowUpPolicy;
+  /** The host's period caps. Absent: the host sets none. */
+  hostBudgets?: HostBudgets;
+  /** Which repository the snapshot is of. Needed to find the host's caps for it. */
+  repository?: string;
   snapshot: RepositoryConfigSnapshot;
-}): RepositoryConfigResolution {
+}
+
+function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
   const { hostLimits, hostMaxConcurrentRuns, snapshot } = input;
+  const hostRepositoryCaps = input.repository === undefined ? {} : input.hostBudgets?.per_repository[input.repository] ?? {};
   const file = snapshot.file;
   if (file.kind === "absent") {
-    return { ok: true, base_branch: snapshot.default_branch, limits: { ...hostLimits }, blob_sha: null };
+    return withBudgets({ ok: true, base_branch: snapshot.default_branch, limits: { ...hostLimits }, blob_sha: null }, hostRepositoryCaps);
   }
   if (file.kind === "invalid") return { ok: false, errors: [file.reason], blob_sha: file.blob_sha };
 
@@ -147,8 +152,9 @@ function resolveUnbounded(input: {
   const setup = resolveSetup(declared.setup, errors);
   const verify = resolveVerify(declared.verify, errors);
   const followUp = resolveFollowUp(declared.follow_up, input.hostFollowUp ?? defaultFollowUpPolicy(hostLimits.max_usd), errors);
+  const budgets = resolveBudgets(declared.budgets, input.hostBudgets ?? { per_repository: {} }, hostRepositoryCaps, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
-  return {
+  return withBudgets({
     ok: true,
     base_branch: declared.base_branch ?? snapshot.default_branch,
     limits,
@@ -157,7 +163,32 @@ function resolveUnbounded(input: {
     ...(setup === undefined ? {} : { setup }),
     ...(verify === undefined ? {} : { verify }),
     ...(followUp === undefined ? {} : { follow_up: followUp }),
-  };
+  }, budgets);
+}
+
+const PERIOD_KEYS = ["daily_usd", "monthly_usd"] as const;
+
+/**
+ * A declared cap may only narrow the host's: it is checked against the smaller of the host's repository and
+ * global caps for that period, and a larger value is an error, never clamped. An undeclared period keeps the
+ * host's repository cap. The global caps still apply at dispatch on their own.
+ */
+function resolveBudgets(declared: RepositoryConfig["budgets"], host: HostBudgets, hostRepository: PeriodCaps, errors: string[]): PeriodCaps {
+  const caps: PeriodCaps = {};
+  for (const key of PERIOD_KEYS) {
+    const value = declared?.[key];
+    const bounds = [host[key], hostRepository[key]].filter((bound): bound is number => bound !== undefined);
+    if (value !== undefined && bounds.length > 0 && value > Math.min(...bounds)) {
+      errors.push(`/budgets/${key} ${value} exceeds the host cap ${Math.min(...bounds)}`);
+    }
+    const cap = value ?? hostRepository[key];
+    if (cap !== undefined) caps[key] = cap;
+  }
+  return caps;
+}
+
+function withBudgets(resolution: ResolvedRepositoryConfig, budgets: PeriodCaps): ResolvedRepositoryConfig {
+  return Object.keys(budgets).length === 0 ? resolution : { ...resolution, budgets: { ...budgets } };
 }
 
 const FOLLOW_UP_LIMIT_KEYS = ["max_runs_per_pull_request", "max_usd_per_pull_request", "max_consecutive_failures"] as const;
@@ -209,6 +240,7 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
     private readonly hostLimits: RunRequest["limits"],
     private readonly hostMaxConcurrentRuns: number,
     private readonly hostFollowUp?: FollowUpPolicy,
+    private readonly hostBudgets?: HostBudgets,
   ) {}
 
   async load(): Promise<ReadonlyMap<string, RepositoryConfigResolution>> {
@@ -219,6 +251,8 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
         hostLimits: this.hostLimits,
         hostMaxConcurrentRuns: this.hostMaxConcurrentRuns,
         ...(this.hostFollowUp === undefined ? {} : { hostFollowUp: this.hostFollowUp }),
+        ...(this.hostBudgets === undefined ? {} : { hostBudgets: this.hostBudgets }),
+        repository,
         snapshot,
       })]);
     }

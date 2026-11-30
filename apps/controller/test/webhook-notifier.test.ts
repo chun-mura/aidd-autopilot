@@ -74,7 +74,7 @@ const everyEvent: NotificationEvent[] = [
   { type: "split_proposed", id: "run-3:split_proposed", occurred_at: "2026-11-30T00:00:00.000Z", repository: "o/r", issue_number: 10, run_id: "run-3", pull_request_url: "https://github.com/o/r/pull/11" },
   { type: "emergency_stop", id: "emergency_stop:stop-1", occurred_at: "2026-11-30T00:00:00.000Z" },
   { type: "emergency_resume", id: "emergency_resume:stop-1", occurred_at: "2026-11-30T00:00:00.000Z" },
-  { type: "budget_cap_reached", id: "budget:month:2026-11", occurred_at: "2026-11-30T00:00:00.000Z", period: "month", reason: "Monthly spend reached the cap" },
+  { type: "budget_cap_reached", id: "budget_cap_reached:global:monthly:2026-11", occurred_at: "2026-11-30T00:00:00.000Z", period: "monthly", period_key: "2026-11", cap_usd: 300, spent_usd: 290.5, reserved_usd: 9.75 },
 ];
 
 async function filesUnder(directory: string): Promise<string> {
@@ -315,7 +315,10 @@ describe("readWebhookUrl", () => {
 
 describe("webhookPayload", () => {
   it("escapes Slack control characters in controller text", () => {
-    const payload = webhookPayload({ type: "budget_cap_reached", id: "b", occurred_at: "2026-11-30T00:00:00.000Z", period: "day", reason: "<!channel> & more" });
-    expect(payload.text).toBe("[aidd-autopilot] budget cap reached (day): &lt;!channel&gt; &amp; more");
+    const payload = webhookPayload({
+      type: "budget_cap_reached", id: "b", occurred_at: "2026-11-30T00:00:00.000Z",
+      period: "daily", period_key: "2026-11-30", repository: "o/<!channel>&", cap_usd: 8, spent_usd: 7.6, reserved_usd: 0,
+    });
+    expect(payload.text).toBe("[aidd-autopilot] budget cap reached (daily 2026-11-30, o/&lt;!channel&gt;&amp;): spent $7.60 + reserved $0.00 of $8.00");
   });
 });

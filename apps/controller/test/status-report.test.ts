@@ -49,6 +49,30 @@ describe("renderStatusReport header", () => {
   });
 });
 
+describe("renderStatusReport budgets", () => {
+  const usage = {
+    scope: "global" as const,
+    period: "daily" as const,
+    period_key: "2026-11-30",
+    cap_usd: 10,
+    spent_usd: 9.6,
+    reserved_usd: 0.2,
+    remaining_usd: 0.2,
+  };
+
+  it("prints no budget line when no cap is configured", () => {
+    expect(render([])).not.toContain("予算");
+  });
+
+  it("shows each cap's spend, reservation, and remainder, and says when a cap holds dispatch", () => {
+    const text = render([], {
+      budgets: [usage, { ...usage, scope: "repository", repository: "owner/repo", period: "monthly", period_key: "2026-11", cap_usd: 100, spent_usd: 20, reserved_usd: 5, remaining_usd: 75 }],
+    });
+    expect(text).toContain("予算 daily 2026-11-30: 使用 $9.60 + 予約 $0.20 / 上限 $10.00 (残り $0.20) budget_cap reached: daily");
+    expect(text).toContain("予算 owner/repo monthly 2026-11: 使用 $20.00 + 予約 $5.00 / 上限 $100.00 (残り $75.00)\n");
+  });
+});
+
 describe("renderStatusReport counts", () => {
   it("groups states into running, waiting, needs-info, blocked, failed and done", () => {
     const text = render([

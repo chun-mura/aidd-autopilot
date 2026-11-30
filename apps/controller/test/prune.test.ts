@@ -29,6 +29,7 @@ interface Fixture {
   run_id: string;
   state: string;
   state_changed_at: string;
+  started_at?: string;
   runner_cleanup_completed?: boolean;
   pending_notice?: { kind: "blocked"; message: string };
   mode?: "production" | "shadow";
@@ -53,6 +54,7 @@ async function writeRun(root: string, run: Fixture): Promise<{ artifacts: string
     run_id: run.run_id,
     state: run.state,
     state_changed_at: run.state_changed_at,
+    ...(run.started_at === undefined ? {} : { started_at: run.started_at }),
     attempt: 1,
     workflow: { id: "aidd", version: "1" },
     runner_image_digest: "sha256:runner",
@@ -100,6 +102,18 @@ describe("pruneTerminalRuns follow-up ledgers", () => {
 });
 
 describe("pruneTerminalRuns", () => {
+  it("keeps runs dispatched in the current UTC month, which the period caps still count", async () => {
+    const root = await dataDirectory();
+    await writeRun(root, { run_id: "this-month", state: "succeeded", started_at: "2026-11-01T00:00:00.000Z", state_changed_at: "2026-11-02T00:00:00.000Z", runner_cleanup_completed: true });
+    await writeRun(root, { run_id: "last-month", state: "succeeded", started_at: "2026-10-31T23:59:59.000Z", state_changed_at: "2026-11-01T01:00:00.000Z", runner_cleanup_completed: true });
+
+    const result = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 1, now: NOW, dryRun: false });
+
+    expect(result.kept_budget_period).toBe(1);
+    expect(result.candidates.map((candidate) => candidate.run_id)).toEqual(["last-month"]);
+    expect(await exists(join(root, "production", "runs", "this-month.json"))).toBe(true);
+  });
+
   it("deletes only terminal runs older than the cutoff, with their artifacts and workspace", async () => {
     const root = await dataDirectory();
     const old = await writeRun(root, { run_id: "old-blocked", state: "blocked", state_changed_at: OLD, runner_cleanup_completed: true });

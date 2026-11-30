@@ -14,6 +14,7 @@ import {
   defaultFollowUpPolicy,
   PullRequestHeadMovedError,
   type FollowUpLedger,
+  type HostBudgets,
   type IssueContext,
   type IssueSource,
   type PullRequestInput,
@@ -76,6 +77,7 @@ function system(options: {
   stop?: { message?: string; after?: number };
   ledgers?: MemoryLedgerStore;
   repositoryConfig?: (repository: string) => RepositoryConfigResolution;
+  budgets?: HostBudgets;
 } = {}) {
   const store = new MemoryRunStore();
   const issues = new RecordingIssues();
@@ -104,6 +106,7 @@ function system(options: {
     modelDataPolicy: () => ({ classification: "internal-test", approved_by: "policy-owner", approved_on: "2026-11-01" }),
     followUps: { ledger: ledgers, pullRequests, policy: defaultFollowUpPolicy(5) },
     ...(options.repositoryConfig === undefined ? {} : { repositoryConfig: options.repositoryConfig }),
+    ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
     emergencyStop: async () => {
       stopChecks += 1;
       return options.stop !== undefined && stopChecks > (options.stop.after ?? 0) ? options.stop.message ?? "drill" : undefined;
@@ -180,6 +183,23 @@ describe("follow-up dispatch", () => {
     });
     expect(ledgers.get("owner/repo", 12)).toMatchObject({ runs: [{ run_id: "run-2", event_ids: ["review:101"] }], last_polled_at: NOW.toISOString() });
     expect(issues.calls).toEqual([]);
+  });
+
+  it("holds a follow-up at a period cap, leaves its review unprocessed, and lowers its budget to the remainder", async () => {
+    const held = system({ budgets: { daily_usd: 0.2, per_repository: {} } });
+    await held.ledgers.save(autopilotLedger());
+    withReview(held.pullRequests);
+
+    expect(await dispatchAll(held.controller)).toEqual([]);
+    expect(held.store.records.size).toBe(0);
+    expect(held.ledgers.get("owner/repo", 12)).toMatchObject({ runs: [], last_polled_at: NOW.toISOString() });
+
+    const lowered = system({ budgets: { daily_usd: 2, per_repository: {} } });
+    await lowered.ledgers.save(autopilotLedger());
+    withReview(lowered.pullRequests);
+
+    expect(await dispatchAll(lowered.controller)).toEqual(["run-2"]);
+    expect(lowered.store.records.get("run-2")?.request?.limits.max_usd).toBe(2);
   });
 
   it("starts nothing for a pull request without a trusted changes-requested review", async () => {
