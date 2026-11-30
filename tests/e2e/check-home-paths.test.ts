@@ -196,9 +196,10 @@ describe("scripts/check-home-paths.sh", () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
-  it("ignores untracked files and the vendored superpowers copy", () => {
+  it("ignores untracked files and the vendored superpowers and aidd copies", () => {
     writeFileSync(join(workspace, "untracked.md"), `${macHome("alice")}\n`);
     track("image/vendor/superpowers/docs/plan.md", `${macHome("upstream")}repo\n`);
+    track("image/vendor/aidd/tests/consumer-path-leak-test.sh", `${macHome("alice")}\n`);
 
     const result = runCheck(workspace);
 
