@@ -169,8 +169,11 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   authored it.
 - A follow-up run (`kind: "follow_up"`) adds commits to an existing autopilot pull request. Only a pull request with a
   ledger under `<data>/<mode>/pull-requests/` is one; the controller creates it before `markDone`. The trigger is a
-  "changes requested" review from `OWNER|MEMBER|COLLABORATOR` only, and the review text enters the prompt as delimited
-  untrusted data. Event ids are saved in the RunRecord before the ledger, so a crash between the two never starts the
+  "changes requested" review from `OWNER|MEMBER|COLLABORATOR` only, or a settled GitHub Actions failure on the PR head
+  (each workflow's latest run, all completed, one failed or timed out; at most once per head sha). Review text and the
+  failed jobs' names and redacted, bounded log tails enter the prompt as delimited untrusted data (`UNTRUSTED_REVIEW`,
+  `UNTRUSTED_CI_LOG`) and never reach labels or titles. The same CI failure coming back after a CI follow-up is counted
+  and halts the PR at `max_consecutive_failures`. Event ids are saved in the RunRecord before the ledger, so a crash between the two never starts the
   same event twice. The run starts from the PR head pinned at dispatch; publish pushes fast-forward only, after checking
   that the remote tip still equals that head (`branch-moved` otherwise), and never forces. Only a `succeeded` follow-up
   is published; `blocked` and `no_changes` push nothing. Caps (runs, total budget, consecutive failures) and a merge
@@ -202,7 +205,7 @@ stage allowlists, and the production dispatch gate rejects open egress.
 Credentials are never placed in command arguments, container environment, labels, images,
 artifacts, or logs. They are sent on stdin as a single JSON line to the one stage that needs them.
 Use distinct least-privilege credentials (the controller's App token also carries Actions read, for the base-branch CI
-failure trigger of automations):
+failure trigger of automations and the PR CI failure trigger of follow-up runs):
 
 - GitHub App: one App, whose private key file is owner-only (mode 0600 or 0400, owned by the
   controller user, not a symbolic link). Config load checks only the path; the key is read and

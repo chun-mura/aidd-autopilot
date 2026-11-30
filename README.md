@@ -63,7 +63,7 @@ App に付与する repository permission (installation token はこの範囲か
 | Pull requests | Read and write | controller | PR の作成と検索 |
 | Contents | Read and write | controller は Read、runner は Write | `.aidd/autopilot.json` の読み取り、作業 branch の push |
 | Administration | Read and write | controller | ruleset の `bypass_actors` は、ruleset に write できる呼び出し元にだけ返る |
-| Actions | Read | controller | base branch の CI 失敗で起動する automation が、完了した workflow run と失敗した job の名前を読む |
+| Actions | Read | controller | base branch の CI 失敗で起動する automation と、PR の CI 失敗で起動する follow-up run が、workflow run・失敗した job の名前・job のログを読む |
 | Metadata | Read | 両方 | GitHub が必須にする |
 
 controller の token は上表の controller 用の権限をちょうど要求し、GitHub が返した権限が一致しなければ使わない。
@@ -246,7 +246,18 @@ controller は同じ PR の branch に修正の commit を足す run (follow-up 
   `repository_model_data_policies` の承認はこれも含めて行う
 - `controller status` に follow-up の件数と止まった PR が出る。`prune` は閉じた PR の台帳を消す
 - 緊急停止・cleanup・再起動時の引き継ぎ・並列実行の枠は Issue の run と同じに効く。dispatch の順は下記
-- CI の失敗への追従は別の Issue (#23) で、まだ入っていない
+- **CI の失敗**: PR の先頭 (`head.sha`) の GitHub Actions の run が全部終わり、1つ以上が `failure` か `timed_out` なら follow-up run を起動する。
+  workflow ごとに最新の run だけを見る (re-run は前の run を置き換える)。`cancelled`・`skipped`・`action_required` は失敗に数えない。
+  最新の run の作成から 120 秒たつまでは判断しない。同じ先頭の sha では1回しか起動しない (follow-up 自身の push で先頭が変わると、新しい先頭の CI で判断し直す)
+  - run には失敗した job (最大3件) を `ci-<job id>` の指摘として渡す。中身は workflow 名・job 名と、ログの末尾 (取得は 1 job あたり 5 MiB・30 秒まで、
+    渡すのは末尾の約 7000 文字) で、token の形 (`ghp_`・`github_pat_`・`AKIA`・`xox?-`・`sk-ant-`・秘密鍵) は `[REDACTED]` に置き換える。
+    これは見落としを減らすための処理で、境界ではない。ログが取れなかった job は、名前だけを渡してそう書く
+  - ログは信頼しないデータとして `<UNTRUSTED_CI_LOG>` で区切り、review と同じ整形をしてからモデルに渡す。ログもモデル API に送られるので、
+    `repository_model_data_policies` の承認はこれも含めて行う。ラベルや PR のタイトル・本文には入らない (返信は固定書式で、モデルの根拠文は code fence の中)
+  - 同じ失敗 (失敗した `<workflow>/<job>` の組) が CI の follow-up の後にも続いた回数を数え、`max_consecutive_failures` (既定 2) に達すると止まって PR に書く
+  - 回数・予算・コンフリクト・期間予算・緊急停止は review の follow-up と共通。`follow_up.ci: false` で CI の追従だけを止められる。
+    GitHub Actions 以外 (他の App の check run、commit status) は見ない
+  - App の権限は追加しない。automation (#78) で足した Actions: Read で読む
 
 設計は `docs/superpowers/specs/2026-11-30-follow-up-runs-design.md`。
 
@@ -603,6 +614,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
 | follow_up.review | true | `false` で、変更を求めるレビューでの follow-up run を止める ([PR のレビューへの追従](#pr-のレビューへの追従-follow-up-run)) |
+| follow_up.ci | true | `false` で、PR の先頭の GitHub Actions の失敗での follow-up run を止める |
 | follow_up.max_runs_per_pull_request | 3 | PR ごとの follow-up run の回数の上限 |
 | follow_up.max_usd_per_pull_request | `max_usd_per_task` | PR ごとの follow-up run の予算の合計 (USD)。1 run の予算は、タスクの上限と残りの小さい方 |
 | follow_up.max_consecutive_failures | 2 | follow-up run が続けて止まった・失敗した回数の上限 |
@@ -637,6 +649,7 @@ config.json の値で動く。
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 | verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
 | follow_up.review | | `false` でこのリポジトリの follow-up run を止める |
+| follow_up.ci | | `false` でこのリポジトリの CI の失敗での follow-up run を止める |
 | follow_up.max_runs_per_pull_request | | config.json の値以下 |
 | follow_up.max_usd_per_pull_request | | config.json の値以下 |
 | follow_up.max_consecutive_failures | | config.json の値以下 |

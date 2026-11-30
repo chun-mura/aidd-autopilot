@@ -234,6 +234,21 @@
 - リスク判定 (#24、`review_risk`) は follow-up では行わない。request に `review_risk` を入れないので、risk phase も ingest のパス照合もラベルも無い。PR には Issue の run の判定が残る。follow-up の commit を判定し直すことは、必要になったら別 Issue で扱う。
 - 期間予算 (#74) は follow-up の dispatch にも効く。上限で止めたときは PR にコメントせず、レビューは未処理のまま次の polling で判断し直す。
 
+## 実装で変えたこと (#23)
+
+- CI の失敗は、別の `ci_failures` 節ではなく、`findings` の `kind: "ci"` (id `ci-<job id>`) として渡す。dispositions・返信・検証の経路を
+  review の指摘と共有できる。本文は workflow 名・job 名・結論・ログの末尾で、1 件 8000 文字 (指摘の上限) に収める (ログは約 7000 文字)。
+- イベント id は `ci:<head sha>` の1つ (run id を含めない)。同じ sha では1回しか起動しない。workflow ごとに最新の run だけを見るので、
+  re-run で直った workflow は失敗に数えない。
+- 「先頭の commit の push から 120 秒」は、push の時刻を読まず、最新の run の作成から 120 秒で代える。
+- 同じ失敗の連続: CI の follow-up を記録するときに署名と回数 (`repeats`) を RunRecord の `follow_up.trigger.ci` と台帳の
+  `last_ci_signature`・`consecutive_failures.ci` に残す。前の CI の follow-up と同じ署名なら回数を 1 足し、`max_consecutive_failures`
+  に達したら `ci_repeated` で止める。成功した follow-up でも CI の回数は 0 に戻さない (戻すと、直らない失敗が回数の上限まで回り続ける)。
+- 失敗した job の名前は dispatch (tick lock の中) で読み、署名に使う。ログは worker が launch の直前に読む。
+- ログの redirect は API の応答の `location` を1回だけ、https のときだけたどり、GitHub の token を付けない。2回目の redirect は
+  fetch の `redirect: "error"` で拒否する。
+- App の権限は #78 (automation) が足した Actions: Read をそのまま使い、adapter も #78 の `GitHubWorkflowRuns` を拡張した。
+
 ## 設計のレビューで所有者が決めたこと (2026-11-30)
 
 - **CI は GitHub Actions だけ**: controller の App に足す権限は actions:read だけ。他の App の check run と commit status (Checks read・Commit statuses read が要る) は対象にしない。広げるなら別 Issue にする。
