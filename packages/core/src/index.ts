@@ -7,6 +7,8 @@ export {
   followUpRecordsOf,
   haltKey,
   haltMessage,
+  MAX_FOLLOW_UP_FINDING_BODY,
+  MAX_FOLLOW_UP_FINDINGS,
   parseFollowUpDispositions,
   processedEvents,
   pullRequestNumberOf,

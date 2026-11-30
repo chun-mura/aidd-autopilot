@@ -11,6 +11,8 @@ export type {
 export {
   cliResultSubtypes,
   cliStopReasons,
+  MAX_FOLLOW_UP_FINDING_BODY,
+  MAX_FOLLOW_UP_FINDINGS,
   repositoryConfigSchema,
   runEventSchema,
   runRequestSchema,

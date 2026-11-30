@@ -1,6 +1,8 @@
 import type { RunRequest } from "@aidd-autopilot/contracts";
 import type { RunRecord } from "./run-record.js";
 
+export { MAX_FOLLOW_UP_FINDING_BODY, MAX_FOLLOW_UP_FINDINGS } from "@aidd-autopilot/contracts";
+
 /** One finding a follow-up run is asked to address, as pinned into its request. */
 export type FollowUpFinding = NonNullable<RunRequest["follow_up"]>["findings"][number];
 
