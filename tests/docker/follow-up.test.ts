@@ -164,8 +164,13 @@ describe.skipIf(!DOCKER_ENABLED)("follow-up runs on real Docker", () => {
     // What `controller stop` does while a tick holds the lock: set the marker, then remove the run's containers.
     stopped = true;
     await teardownRun(run.runId, { runtime: RUNTIME });
-    await expect(run.runner.collect(run.launched)).rejects.toThrow();
+    // The runner sees its agent container vanish and ends the run as failed; the controller's stop then blocks it
+    // (tests/docker/ops-stop.test.ts drives that part). Nothing after the agent stage starts.
+    const collected = await run.runner.collect(run.launched) as { status: string; artifacts: Record<string, string> };
     await run.runner.cleanup(run.launched);
+
+    expect(collected).toMatchObject({ status: "failed", artifacts: { failure_code: "runner_stage_failed" } });
+    expect(collected.artifacts.message).toContain("vanished during the agent stage");
 
     expect(git(repository.remote, ["rev-parse", `refs/heads/${run.branch}`])).toBe(run.head);
     expect(await countLabeled(run.runId)).toEqual(ZERO);
