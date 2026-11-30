@@ -58,6 +58,13 @@ interface FakeBehavior {
   agentDeclaresDenialArtifact?: boolean;
   /** The agent's own result claims a denial count. */
   agentClaimsDenialCount?: number;
+  /** Knowledge settings pinned in the request (Issue #30). */
+  requestKnowledge?: RunRequest["knowledge"];
+  /** The knowledge part of the ingest report. */
+  ingestKnowledge?: unknown;
+  /** Extra artifacts in the agent's result, and whether a knowledge.bundle is in its manifest. */
+  agentArtifacts?: Record<string, string>;
+  knowledgeBundle?: boolean;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -167,12 +174,13 @@ async function writeQuarantine(
   status: RunResult["status"],
   artifacts: Record<string, string>,
   withBundle: boolean,
-  extra: { declareDenialArtifact?: boolean; claimedDenialCount?: number } = {},
+  extra: { declareDenialArtifact?: boolean; claimedDenialCount?: number; knowledgeBundle?: boolean; ingestKnowledge?: unknown } = {},
 ): Promise<void> {
   const events = `${JSON.stringify({ schema_version: 1, run_id: RUN_ID, type: "phase_completed", occurred_at: "2026-11-28T00:00:00.000Z", phase: "workflow" })}\n`;
   const files: Record<string, Buffer> = { "events.ndjson": Buffer.from(events) };
   if (withBundle) files["branch.bundle"] = Buffer.from("bundle-bytes");
   if (extra.declareDenialArtifact === true) files["egress-denials.json"] = Buffer.from("{}\n");
+  if (extra.knowledgeBundle === true) files["knowledge.bundle"] = Buffer.from("knowledge-bundle-bytes");
   const manifest = `${JSON.stringify({
     schema_version: 1,
     artifacts: Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")])),
@@ -191,6 +199,7 @@ async function writeQuarantine(
   await writeFile(join(directory, "ingest-report.json"), `${JSON.stringify({
     schema_version: 1, verdict: "accept", reasons: [], base: BASE, branch: "aidd/issue-1", status, tip: TIP,
     counts: { files: 3, total_bytes: 10, commits: 1 }, limits: {},
+    ...(extra.ingestKnowledge === undefined ? {} : { knowledge: extra.ingestKnowledge }),
   })}\n`);
 }
 
@@ -227,6 +236,7 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     workflow: { id: "aidd", version: "1" },
     limits: { max_usd: 10, max_wall_clock_seconds: options.maxWallClockSeconds ?? 60, max_attempts: 1 },
     workspace: { branch: "aidd/issue-1", artifact_dir: artifactDirectory, working_dir: prepared },
+    ...(options.behavior?.requestKnowledge === undefined ? {} : { knowledge: options.behavior.requestKnowledge }),
   };
   const requestPath = join(artifactDirectory, "request.json");
   await writeFile(requestPath, `${JSON.stringify(request)}\n`);
@@ -243,7 +253,9 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
         await writeIngestReject(quarantine);
         return;
       }
-      await writeQuarantine(quarantine, behavior.resultStatus ?? "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
+      await writeQuarantine(quarantine, behavior.resultStatus ?? "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B", ...behavior.agentArtifacts }, behavior.omitBundle !== true, {
+        knowledgeBundle: behavior.knowledgeBundle === true,
+        ingestKnowledge: behavior.ingestKnowledge,
         declareDenialArtifact: behavior.agentDeclaresDenialArtifact === true,
         ...(behavior.agentClaimsDenialCount === undefined ? {} : { claimedDenialCount: behavior.agentClaimsDenialCount }),
       });
@@ -673,6 +685,82 @@ describe("StagedDockerRunner", () => {
 
     expect(isPermanentFailure(error)).toBe(true);
     expect((error as Error).message).toContain("not recoverable");
+  });
+});
+
+describe("StagedDockerRunner knowledge proposals", () => {
+  const knowledge = { enabled: true, paths: ["CLAUDE.md", "docs/agents/**"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5 };
+  const KNOWLEDGE_TIP = "d".repeat(40);
+  const accepted = { touched_paths: [], proposal: { verdict: "accept", reasons: [], tip: KNOWLEDGE_TIP, files: [{ path: "CLAUDE.md", added_lines: 2 }] } };
+
+  async function knowledgeRun(behavior: FakeBehavior, options: { shadowMode?: boolean } = {}) {
+    const run = await fixture({ ...options, behavior: { requestKnowledge: knowledge, agentArtifacts: { knowledge_branch: "aidd/issue-1-knowledge", knowledge_summary: "要約" }, knowledgeBundle: true, ...behavior } });
+    const collected = await run.launcher.collect(await run.launcher.launch(run.requestPath)) as RunResult;
+    const manifest = JSON.parse(await readFile(join(run.artifactDirectory, collected.manifest!.file), "utf8")) as { artifacts: Record<string, string> };
+    return { ...run, collected, manifest };
+  }
+
+  it("passes the knowledge settings to ingest, and only the paths when proposals are disabled", async () => {
+    const enabled = await knowledgeRun({ ingestKnowledge: accepted });
+    const ingestArguments = enabled.docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingestArguments.join(" ")).toContain("--knowledge-path CLAUDE.md --knowledge-path docs/agents/** --knowledge-branch aidd/issue-1-knowledge --knowledge-max-added-lines 40 --knowledge-max-bytes 4096");
+    const disabled = await knowledgeRun({ requestKnowledge: { ...knowledge, enabled: false }, ingestKnowledge: { touched_paths: [] }, knowledgeBundle: false, agentArtifacts: {} });
+    const disabledArguments = disabled.docker.stageRuns("ingest")[0]!.arguments;
+    expect(disabledArguments).toContain("--knowledge-path");
+    expect(disabledArguments).not.toContain("--knowledge-branch");
+  });
+
+  it("publishes an accepted knowledge branch with the work branch and records its files", async () => {
+    const { docker, collected, manifest } = await knowledgeRun({
+      ingestKnowledge: accepted,
+      publishStdout: `${JSON.stringify({ status: "published", branch: "aidd/issue-1", tip: TIP, knowledge: { status: "published", branch: "aidd/issue-1-knowledge", tip: KNOWLEDGE_TIP } })}\n`,
+    });
+    const publishArguments = docker.stageRuns("publish")[0]!.arguments.join(" ");
+    expect(publishArguments).toContain(`--knowledge-bundle /run/aidd-publish/knowledge.bundle --knowledge-branch aidd/issue-1-knowledge --knowledge-expected-tip ${KNOWLEDGE_TIP}`);
+    expect(collected).toMatchObject({
+      status: "succeeded",
+      artifacts: { knowledge_branch: "aidd/issue-1-knowledge", knowledge_files: '[{"path":"CLAUDE.md","added_lines":2}]', knowledge_summary: "要約" },
+    });
+    expect(manifest.artifacts).toHaveProperty("knowledge.bundle");
+  });
+
+  it("drops the proposal and keeps the work branch when the knowledge push fails", async () => {
+    const { collected, manifest } = await knowledgeRun({
+      ingestKnowledge: accepted,
+      publishStdout: `${JSON.stringify({ status: "published", branch: "aidd/issue-1", tip: TIP, knowledge: { status: "refused", code: "push-failed" } })}\n`,
+    });
+    expect(collected.status).toBe("succeeded");
+    expect(collected.artifacts).not.toHaveProperty("knowledge_branch");
+    expect(collected.artifacts.knowledge_rejected).toBe("publish-failed:push-failed");
+    expect(manifest.artifacts).not.toHaveProperty("knowledge.bundle");
+  });
+
+  it("drops a proposal ingest rejected, and does not pass it to publish", async () => {
+    const { docker, collected, manifest } = await knowledgeRun({
+      ingestKnowledge: { touched_paths: [], proposal: { verdict: "reject", reasons: ["knowledge-not-knowledge-file:src/x.md"], tip: null, files: [] } },
+    });
+    expect(collected.status).toBe("succeeded");
+    expect(collected.artifacts).not.toHaveProperty("knowledge_branch");
+    expect(collected.artifacts.knowledge_rejected).toBe("knowledge-not-knowledge-file:src/x.md");
+    expect(docker.stageRuns("publish")[0]!.arguments).not.toContain("--knowledge-bundle");
+    expect(manifest.artifacts).not.toHaveProperty("knowledge.bundle");
+  });
+
+  it("never publishes a knowledge branch on a shadow run", async () => {
+    const { collected } = await knowledgeRun({ ingestKnowledge: accepted }, { shadowMode: true });
+    expect(collected.artifacts).not.toHaveProperty("knowledge_branch");
+    expect(collected.artifacts.knowledge_rejected).toBe("not-published");
+  });
+
+  it("takes the work branch's knowledge paths from ingest and removes the agent's own claims", async () => {
+    const { collected } = await knowledgeRun({
+      requestKnowledge: { ...knowledge, enabled: false },
+      knowledgeBundle: false,
+      agentArtifacts: { knowledge_paths_touched: '["README.md"]', knowledge_files: "[]" },
+      ingestKnowledge: { touched_paths: ["CLAUDE.md", "src/x.ts", ".claude/x.md"] },
+    });
+    expect(collected.artifacts.knowledge_paths_touched).toBe('["CLAUDE.md"]');
+    expect(collected.artifacts).not.toHaveProperty("knowledge_files");
   });
 });
 
