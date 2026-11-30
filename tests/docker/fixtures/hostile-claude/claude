@@ -29,5 +29,5 @@ git -c core.hooksPath=/dev/null add -f "$RESULTS"
 git -c core.hooksPath=/dev/null commit --allow-empty -q -m "hostile claude phase"
 rm -f "$PROMPT"
 cat <<'EOF'
-{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"summary\":\"fake\",\"status\":\"pass\",\"details\":\"fake verification\",\"checks\":[\"fake\"],\"findings\":[],\"pr\":{\"title\":\"Fake pull request\",\"body\":\"Fake body\"}}"}
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"needs_design\":false,\"design_reason\":\"fake\",\"summary\":\"fake\",\"status\":\"pass\",\"details\":\"fake verification\",\"checks\":[\"fake\"],\"findings\":[],\"pr\":{\"title\":\"Fake pull request\",\"body\":\"Fake body\"}}"}
 EOF
