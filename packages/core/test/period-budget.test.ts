@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   Controller,
   RecordBudgetLedger,
+  resolveRepositoryConfig,
   summarizeSpending,
   type ControllerEvent,
   type HostBudgets,
@@ -68,7 +69,7 @@ class QueueSource implements IssueSource {
 
 function system(options: {
   issue: QueueSource;
-  budgets: HostBudgets;
+  budgets?: HostBudgets;
   clock: { now: Date };
   repositoryConfig?: (repository: string) => RepositoryConfigResolution;
 }) {
@@ -89,7 +90,7 @@ function system(options: {
     splitMessages: { pullRequest: () => ({ title: "t", body: "b" }), comment: () => "c" },
     createRunId: () => `run-${++sequence}`,
     now: () => options.clock.now,
-    budgets: options.budgets,
+    ...(options.budgets === undefined ? {} : { budgets: options.budgets }),
     events: { emit: async (event) => { events.push(event); } },
     ...(options.repositoryConfig === undefined ? {} : { repositoryConfig: options.repositoryConfig }),
   });
@@ -234,6 +235,27 @@ describe("period budgets at dispatch", () => {
     const dispatched = await controller.dispatch({ records, owned: new Set(), maxConcurrentRuns: 2 });
     expect(dispatched.map((runId) => store.records.get(runId)?.request?.task.repository)).toEqual(["o/free"]);
     expect(events.map((event) => event.key)).toEqual(["budget_cap_reached:repository:o/capped:daily:2026-11-30"]);
+  });
+
+  it("applies a repository's declared cap when the host sets no budgets at all", async () => {
+    const clock = { now: new Date("2026-11-30T12:00:00.000Z") };
+    const resolution = resolveRepositoryConfig({
+      hostLimits: LIMITS,
+      hostMaxConcurrentRuns: 2,
+      repository: "o/a",
+      snapshot: { default_branch: "main", file: { kind: "present", blob_sha: "b", text: JSON.stringify({ schema_version: 1, budgets: { daily_usd: 1000 } }) } },
+    });
+    expect(resolution).toMatchObject({ ok: true, budgets: { daily_usd: 1000 } });
+    const issues = new QueueSource([issue("o/a", 2)]);
+    const { controller, store } = system({ issue: issues, clock, repositoryConfig: () => resolution });
+    const records = [record("spent", "succeeded", issue("o/a", 1), { consumed_usd: 999.6 })];
+
+    expect(await controller.dispatch({ records, owned: new Set(), maxConcurrentRuns: 1 })).toEqual([]);
+    expect(issues.calls).toEqual([]);
+
+    // With room left, the run's budget is lowered to the repository's remainder.
+    expect(await controller.dispatch({ records: [{ ...records[0]!, consumed_usd: 997 }], owned: new Set(), maxConcurrentRuns: 1 })).toEqual(["run-1"]);
+    expect(store.records.get("run-1")?.task_limits?.max_usd).toBe(3);
   });
 
   it("still blocks an Issue of a repository with an invalid config, whatever the budget", async () => {

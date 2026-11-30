@@ -347,8 +347,7 @@ config.json の `budgets` で、日次・月次の上限 (USD) を全体とリ�
   新しい run の予算 (`max_usd`) は期間の残りで頭打ちにし、run request と RunRecord の `task_limits` に固定する。
   残りが 0.5 USD 未満 (run の予算がそれより小さいときはその予算未満) なら dispatch しない
 - 上限で止まった Issue はラベルを変えず、コメントもしない。期間が変われば次の tick で自動で dispatch される。
-  `controller status` に `budget_cap reached: daily` などと出る。controller は `budget_cap_reached` イベントを出す
-  (通知の購読先、`key` は上限と期間ごとに同じ値)
+  知らせる先は今は `controller status` の行 (`budget_cap reached: daily` など) だけである
 - 期限の来た `retry_wait` は上限で止めない。retry が使うのは、その run が dispatch の時に予約したタスク予算の残りだけである
 - リポジトリの `.aidd/autopilot.json` の `budgets` は、そのリポジトリの上限を狭めることだけができる (下の表)
 - 計上は `consumed_usd` による。result を残さずに終わった execution (起動の失敗、緊急停止、読めない result) の支出は数えられない
@@ -396,7 +395,10 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 - 対象: 終了済み (`succeeded` / `needs_info` / `blocked` / `failed`) で、最後の状態変更が日数より古い run
 - 全 execution (retry を含む) の artifact と workspace の directory、run lock の file と worker のログを削除し、最後に RunRecord を削除する。
   途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
-- 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord
+- 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord、今の UTC の月に dispatch した run
+  (期間予算は残っている RunRecord から消費を数えるため、消すとその月・日の消費が減ってしまう。リポジトリの
+  `.aidd/autopilot.json` の月次上限は prune から見えないので、ホストの `budgets` の有無にかかわらず月の分を残す)。
+  残した件数は出力の `kept_budget_period`
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
 - 削除した run は `report` に出なくなる。先に `report` を取る (前節)
 
@@ -459,7 +461,7 @@ config.json の値で動く。
 | limits.max_attempts | | runner の総試行回数。config.json の `max_attempts` 以下 |
 | limits.max_concurrent_runs | | このリポジトリの run が同時に使える枠の数。config.json の `max_concurrent_runs` 以下 |
 | limits.max_usd_by_size | | 規模ごとのタスク予算 (USD)。`{"S": 2, "M": 4, "L": 6}` のように一部だけでもよい。各値は実効の `max_usd` (`limits.max_usd`、省略時は config.json の `max_usd_per_task`) 以下。triage の後に規模 (`aidd:size-*` ラベル、無ければ triage の判定) が決まった時点で、残予算を「今の残予算」と「その規模の予算 − それまでの消費額」の小さい方にする。この時点で規模の予算を使い切っていれば `budget_exceeded` で blocked。retry でもタスク全体の消費額を差し引いて効く |
-| budgets.daily_usd / budgets.monthly_usd | | このリポジトリの日次・月次の上限 (USD、UTC)。config.json の `budgets.per_repository` のこのリポジトリの値と、全体の `budgets.daily_usd` / `monthly_usd` のうち小さい方以下 (超えたら不正、丸めない)。省略した期間は config.json のリポジトリの値。全体の上限はこれとは別にいつも効く |
+| budgets.daily_usd / budgets.monthly_usd | | このリポジトリの日次・月次の上限 (USD、UTC)。config.json の `budgets.per_repository` のこのリポジトリの値と、全体の `budgets.daily_usd` / `monthly_usd` のうち小さい方以下 (超えたら不正、丸めない)。省略した期間は config.json のリポジトリの値。全体の上限はこれとは別にいつも効く。config.json に `budgets` が無くても、この値は dispatch で効く |
 | setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |

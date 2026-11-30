@@ -128,7 +128,8 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   to an earlier digest that passes `verify-images`; the code is not reverted for it. A runner image built
   before `workspace.base_branch` existed rejects new requests, so rolling the runner digest back past that
   change requires rolling the controller back too.
-- `prune` removes only terminal runs older than the cutoff. It deletes the artifact and workspace directories of
+- `prune` removes only terminal runs older than the cutoff, and never one dispatched in the current UTC month
+  (`kept_budget_period`): the period caps count spend from the RunRecords on disk. It deletes the artifact and workspace directories of
   every execution of a run, its run lock file and worker log, then the RunRecord last, so an interrupted prune is finished by the next one. It never
   touches unfinished runs, the stop marker, or unreadable records, and it refuses recorded paths outside its own
   mode directories.
@@ -144,7 +145,7 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   A run is charged to the period of its `started_at` for its whole life, retries included; an unfinished run reserves
   its task budget less `consumed_usd`. A new Issue run is dispatched only if every applicable cap keeps
   spent + reserved + its budget within the cap, its `max_usd` is lowered to the period's remainder, and less than
-  `MIN_RUN_BUDGET_USD` left holds it (no label change, no comment; `budget_cap_reached` is emitted). Due retries are
+  `MIN_RUN_BUDGET_USD` left holds it (no label change, no comment; status shows it; the core `budget_cap_reached` event has no subscriber yet). Due retries are
   never held: they spend from the budget their run reserved. A repository's declared caps may only narrow the host's.
   `controller cost` sums with the same attribution (`summarizeSpending`); `report` windows by `state_changed_at`.
 - Declared `verify.commands` are run by the workflow itself in the agent stage, never by the model. The model token is

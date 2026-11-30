@@ -48,7 +48,7 @@ export interface ControllerDependencies {
   emergencyStop?: () => Promise<string | undefined>;
   /**
    * The host's period caps. A new Issue run is dispatched only when it fits every cap that applies, and its
-   * budget is lowered to what the period has left. Absent: no period caps.
+   * budget is lowered to what the period has left. Absent: no host caps; a repository's own declared caps still apply.
    */
   budgets?: HostBudgets;
   /** Receives `budget_cap_reached` when a cap holds an Issue. */
@@ -166,10 +166,12 @@ export class Controller {
     return resolution?.ok === true && resolution.max_concurrent_runs !== undefined ? resolution.max_concurrent_runs : Number.POSITIVE_INFINITY;
   }
 
-  /** Undefined when no period cap is configured. */
-  private budgetLedger(records: readonly RunRecord[]): RecordBudgetLedger | undefined {
-    const budgets = this.dependencies.budgets;
-    if (budgets === undefined) return undefined;
+  /**
+   * Built even when the host sets no caps: a repository may declare its own caps in its config file, and those
+   * must hold too. With no cap anywhere, every check allows the full request.
+   */
+  private budgetLedger(records: readonly RunRecord[]): RecordBudgetLedger {
+    const budgets = this.dependencies.budgets ?? { per_repository: {} };
     return new RecordBudgetLedger({
       global: budgets,
       // The repository's resolved (possibly narrowed) caps; the host's when its config is not resolved. An invalid config blocks the Issue first.
@@ -188,7 +190,7 @@ export class Controller {
   private async dispatchIssue(
     task: TaskRef,
     resumed: boolean,
-    ledger: RecordBudgetLedger | undefined,
+    ledger: RecordBudgetLedger,
     emitted: Set<string>,
   ): Promise<string | undefined> {
     const policy = this.dependencies.modelDataPolicy(task.repository);
@@ -205,21 +207,19 @@ export class Controller {
       );
       return undefined;
     }
-    let limits = repositoryConfig?.limits ?? this.dependencies.limits;
-    if (ledger !== undefined) {
-      const now = this.now();
-      const decision = await ledger.check({ repository: task.repository, origin: { kind: "issue" }, requested_usd: limits.max_usd, now });
-      if (!decision.allowed) {
-        for (const cap of decision.reached) {
-          const event = budgetCapReachedEvent(cap, now);
-          if (emitted.has(event.key)) continue;
-          emitted.add(event.key);
-          await this.dependencies.events?.emit(event);
-        }
-        return undefined;
+    const requested = repositoryConfig?.limits ?? this.dependencies.limits;
+    const now = this.now();
+    const decision = await ledger.check({ repository: task.repository, origin: { kind: "issue" }, requested_usd: requested.max_usd, now });
+    if (!decision.allowed) {
+      for (const cap of decision.reached) {
+        const event = budgetCapReachedEvent(cap, now);
+        if (emitted.has(event.key)) continue;
+        emitted.add(event.key);
+        await this.dependencies.events?.emit(event);
       }
-      limits = { ...limits, max_usd: decision.max_usd };
+      return undefined;
     }
+    const limits = { ...requested, max_usd: decision.max_usd };
     const context = await this.dependencies.issue.fetchContext(task);
     if (resumed) {
       if (await this.dependencies.issue.questionRoundCount(task) >= 2) {
@@ -233,7 +233,7 @@ export class Controller {
       await this.dependencies.issue.markQueued(task);
     }
     const queued = await this.recordQueued(task, context, policy, repositoryConfig, limits);
-    ledger?.add(queued);
+    ledger.add(queued);
     return queued.run_id;
   }
 

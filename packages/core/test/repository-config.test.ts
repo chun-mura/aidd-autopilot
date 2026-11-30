@@ -157,11 +157,6 @@ describe("resolveRepositoryConfig budgets", () => {
     expect(resolve({ schema_version: 1, budgets: { daily_usd: 21 } }, "o/b"))
       .toMatchObject({ ok: false, errors: ["/budgets/daily_usd 21 exceeds the host cap 20"] });
   });
-
-  it("accepts any cap when the host sets none for that period", () => {
-    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, repository: "o/a", snapshot: present({ schema_version: 1, budgets: { daily_usd: 1000 } }) }))
-      .toMatchObject({ ok: true, budgets: { daily_usd: 1000 } });
-  });
 });
 
 describe("RepositoryConfigTable", () => {

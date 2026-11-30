@@ -482,10 +482,8 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       // Read-only, like report: no lock, no quarantine.
       const scan = await readStatuses(system.stateDirectory, { quarantine: false });
       const built = buildCostReport(scan.records, cost!);
-      stdout.write(cost!.json ? `${JSON.stringify(built)}
-` : renderCostReport(built));
-      for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}
-`);
+      stdout.write(cost!.json ? `${JSON.stringify(built)}\n` : renderCostReport(built));
+      for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
     } else if (command === "verify-images") {
       const checks = await checkImagePins(config.containerRuntime, pinnedImages(config), config.containerRuntimeArgv0);
       stdout.write(`${JSON.stringify(checks)}\n`);
