@@ -419,6 +419,46 @@ describe("emergency stop notifications", () => {
     expect(JSON.stringify(events)).not.toContain("token leak");
   });
 
+  it("still sends the held notifications and the stop when a pass throws", async () => {
+    const f = await fixture([
+      { run_id: "owned", state: "running", runner_cleanup_completed: false },
+      { run_id: "orphan", state: "running", runner_cleanup_completed: false },
+    ]);
+    const events: NotificationEvent[] = [];
+    const notifier = new HoldingNotifier({ notify: async (event: NotificationEvent) => { events.push(event); } });
+    const base = f.compose();
+    const controller = {
+      ...(base.controller as unknown as Record<string, unknown>),
+      stopRun: async (runId: string, reason: string) => {
+        await (base.controller as unknown as { stopRun: (id: string, why: string) => Promise<void> }).stopRun(runId, reason);
+        await notifier.notify({ type: "blocked", id: `${runId}:blocked`, occurred_at: "2026-11-28T10:00:00.000Z", repository: "owner/repo", issue_number: 1, run_id: runId, reason_code: "emergency_stop", reason: "Emergency stop" });
+      },
+    };
+    const worker = await holdRunLock(f, "owned");
+    // A tick holds the tick lock, so every pass runs without it and calls the hook first; the second pass throws.
+    let unblock: (() => void) | undefined;
+    const tick = withTickLock(f.directory, async () => { await new Promise<void>((resolve) => { unblock = resolve; }); });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    let passes = 0;
+
+    try {
+      const result = await cli(["stop", "--reason", "token leak"], { ...f, compose: () => ({ ...base, controller: controller as never, notifier }) }, {
+        lockWaitMs: 5_000,
+        lockPollMs: 10,
+        stopHooks: { onWaitIteration: async () => { passes += 1; if (passes === 2) throw new Error("pass failed"); } },
+      });
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("pass failed");
+      expect(events.map((event) => event.type)).toEqual(["blocked", "emergency_stop"]);
+      expect(events[0]).toMatchObject({ run_id: "orphan" });
+    } finally {
+      unblock?.();
+      await tick;
+      await worker.release();
+    }
+  });
+
   it("removes a worker-held run's containers and finalizes the others without waiting for a hanging webhook", async () => {
     const f = await fixture([
       { run_id: "owned", state: "running", runner_cleanup_completed: false },

@@ -709,44 +709,49 @@ async function runEmergencyStop(input: {
   // The blocks this stop delivers are notified only after every pass, so a slow webhook never delays cutting
   // off in-flight work.
   system.notifier?.hold();
-  await assertMarker();
-  // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
-  const initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
-  const deadline = Date.now() + wait.timeoutMs;
-  for (;;) {
-    const underLock = await withTickLock(dataDirectory, async () => {
-      await assertMarker();
-      markerReadUnderLock = markerWriteError === undefined;
-      const scan = await readStatuses(system.stateDirectory);
-      unreadable = scan.unreadable;
-      await stopPass(scan.records);
-    });
-    if (!underLock) {
-      await input.hooks?.onWaitIteration?.();
-      await assertMarker();
-      const scan = await readStatuses(system.stateDirectory, { quarantine: false });
-      unreadable = scan.unreadable;
-      await stopPass(scan.records);
+  let initiallyUnfinished: string[];
+  try {
+    await assertMarker();
+    // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
+    initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
+    const deadline = Date.now() + wait.timeoutMs;
+    for (;;) {
+      const underLock = await withTickLock(dataDirectory, async () => {
+        await assertMarker();
+        markerReadUnderLock = markerWriteError === undefined;
+        const scan = await readStatuses(system.stateDirectory);
+        unreadable = scan.unreadable;
+        await stopPass(scan.records);
+      });
+      if (!underLock) {
+        await input.hooks?.onWaitIteration?.();
+        await assertMarker();
+        const scan = await readStatuses(system.stateDirectory, { quarantine: false });
+        unreadable = scan.unreadable;
+        await stopPass(scan.records);
+      }
+      // Waiting helps only while a worker still owns a run. A failed attempt of stop's own is reported now.
+      if (ownedByWorkers.length === 0 || Date.now() >= deadline) break;
+      await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));
     }
-    // Waiting helps only while a worker still owns a run. A failed attempt of stop's own is reported now.
-    if (ownedByWorkers.length === 0 || Date.now() >= deadline) break;
-    await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));
+    if (!markerReadUnderLock) {
+      // Once more under the lock before returning, so the marker reported is the one in force if the lock is free now.
+      await withTickLock(dataDirectory, async () => {
+        await assertMarker();
+        markerReadUnderLock = markerWriteError === undefined;
+      });
+    }
+  } finally {
+    // Also when a pass threw: the blocks already delivered and the stop itself are still notified. Every pass of
+    // this stop and a repeated stop keep the marker's id, so the event is sent once. A stop whose marker could not
+    // be written is notified too: dispatch may not be blocked, which is what most needs a human.
+    await system.notifier?.release([{
+      type: "emergency_stop",
+      id: `emergency_stop:${emergencyStopId(marker)}`,
+      occurred_at: input.now().toISOString(),
+      ...(markerWriteError === undefined ? {} : { marker_write_failed: true as const }),
+    }]);
   }
-  if (!markerReadUnderLock) {
-    // Once more under the lock before returning, so the marker reported is the one in force if the lock is free now.
-    await withTickLock(dataDirectory, async () => {
-      await assertMarker();
-      markerReadUnderLock = markerWriteError === undefined;
-    });
-  }
-  // Every pass of this stop and a repeated stop keep the marker's id, so the event is sent once. A stop whose
-  // marker could not be written is notified too: dispatch may not be blocked, which is what most needs a human.
-  await system.notifier?.release([{
-    type: "emergency_stop",
-    id: `emergency_stop:${emergencyStopId(marker)}`,
-    occurred_at: input.now().toISOString(),
-    ...(markerWriteError === undefined ? {} : { marker_write_failed: true as const }),
-  }]);
   const finalScan = await readStatuses(system.stateDirectory, { quarantine: false });
   const pending = finalScan.records.filter(isUnfinished).map((record) => record.run_id);
   const runs = finalScan.records
