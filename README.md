@@ -713,7 +713,7 @@ config.json の値で動く。
   (レビューもハーネス検証も通っていない変更が PR に入るのを防ぐため)。これは「判定の失敗で run を止めない」の唯一の例外
 - 変更パスの照合はモデルの外で行う。ingest stage が、ブランチの**すべてのコミット**が触れたパスを `.aidd/autopilot.json` (常に高リスク) と
   固定した `review_risk.high_risk_paths` に照らし、一致した規則を報告する。runner の親がそれを `result.json` の `risk_path_matches` に書く
-  (agent が書いた同名の値は上書きする)。controller はこの値と、モデルの判定だけで判定を決める。agent stage の workflow も同じ照合を成果物 `review_risk` に
+  (agent が書いた同名の値は捨てる。ingest の報告にこの欄が無ければ書かず、controller は高リスクとして扱う)。controller はこの値と、モデルの判定だけで判定を決める。agent stage の workflow も同じ照合を成果物 `review_risk` に
   残すが、参考情報で判定には使わない
 - 方針は run request (controller が default branch から読んで固定したもの) からだけ取る。作業ブランチで `.aidd/autopilot.json` を書き換えても判定には効かない
   (ingest はこのファイルの変更をそもそも拒否する)
