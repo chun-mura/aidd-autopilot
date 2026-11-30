@@ -101,3 +101,27 @@ hostile-claude の agent stage で 1 つの run を実行した。架空のホ�
 - 成果物ディレクトリに途中まで書かれたファイルがあれば、終了結果を書く前に消す。
 - 上の変更の単体試験は `npm test` で通した (50 files、791 tests)。`test:docker` の再実行は coordinator が行う。
 - 改ざん・切り詰め・publish 拒否・期限切れ token の試験は、`e693487` の時点では実行済みで成功している。この変更の後の結果は、再実行の記録で確認する。
+
+## 最終の実行 (rebase 後・スタブ修正後)
+
+`e693487` の記録の後に、main の変更 (#60 deps setup、#61、#64 など) の上へ rebase した。その結果、`npm run test:docker` が
+8 件失敗した。原因は、main の triage スキーマが `needs_design` と `design_reason` を必須にしたのに、テスト用のスタブ
+(`fake-claude`、`hostile-claude`、`probe-claude`) がそれを出していないこと。すべての失敗は `invalid_triage_artifact` で
+`blocked` になっていた。スタブの修正は別 PR (#69、`test/docker-stub-triage-fields`) として出し、この PR には
+cherry-pick で載せた (`7ee9651`)。
+
+| 項目 | 値 |
+|---|---|
+| 試験したツリー | 作業ブランチ `feat/egress-deny-log` の `7ee9651` (スタブ修正の内容は `c6ad2a7` と同一) |
+| runner image | `sha256:cd226d37e513aa1843ba6245bf1b9410614a869ea7cadab1abf00642362b5fbe` (`scripts/build-image.sh`、exit 0) |
+| proxy image | `sha256:2324eaabe01b8918a3794cbe4b91ed4285d4d7303751bbc08a4c9127821410bb` |
+| `npm run test:docker` | **exit 0。17 files passed。Tests 91 passed / 1 skipped / 1 todo (93)** |
+| 修正前の実行 | 8 件失敗 (`invalid_triage_artifact`、スタブの不一致。ログ上の 3 回の実行で確認) |
+
+試験の結果の要点:
+
+- 拒否ログの試験 (`egress-denial-log.test.ts`) は成功。許可外の HTTPS CONNECT が `denied.example.invalid:443` として記録され、
+  平文 HTTP の URL とパスの目印は記録に含まれなかった。
+- ingest の試験 (`ingest.test.ts`、14 件) は成功。ただし、この試験は ingest を直接呼ぶもので、staged runner の予約分 (1 件・64 KiB) を引いた上限は通らない。予約分の境界は単体試験 (`staged-runner.test.ts`) で確かめた。
+- 永続的な stage 失敗の試験 (publish 拒否、改ざん、切り詰め、期限切れ token) は、`failed` の結果を assert して成功。
+- 残りの skipped と todo は、前回の記録と同じ (`[未確認]` の実モデル試験など、上の「未確認」を参照)。
