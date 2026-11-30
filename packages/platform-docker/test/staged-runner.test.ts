@@ -58,6 +58,10 @@ interface FakeBehavior {
   agentDeclaresDenialArtifact?: boolean;
   /** The agent's own result claims a denial count. */
   agentClaimsDenialCount?: number;
+  /** The agent's own result claims risk path matches. */
+  agentClaimsRiskPathMatches?: string[];
+  /** What the ingest report says about risk path matches (default: the field is absent). */
+  ingestRiskPathMatches?: unknown;
 }
 
 /** Simulates the Docker CLI calls the staged runner makes, and records each one. */
@@ -167,7 +171,7 @@ async function writeQuarantine(
   status: RunResult["status"],
   artifacts: Record<string, string>,
   withBundle: boolean,
-  extra: { declareDenialArtifact?: boolean; claimedDenialCount?: number } = {},
+  extra: { declareDenialArtifact?: boolean; claimedDenialCount?: number; claimedRiskPathMatches?: string[]; ingestRiskPathMatches?: unknown } = {},
 ): Promise<void> {
   const events = `${JSON.stringify({ schema_version: 1, run_id: RUN_ID, type: "phase_completed", occurred_at: "2026-11-28T00:00:00.000Z", phase: "workflow" })}\n`;
   const files: Record<string, Buffer> = { "events.ndjson": Buffer.from(events) };
@@ -183,6 +187,7 @@ async function writeQuarantine(
     ...runResult(status, artifacts),
     manifest: { file: manifestFile, sha256: manifestSha },
     ...(extra.claimedDenialCount === undefined ? {} : { egress_denied_count: extra.claimedDenialCount }),
+    ...(extra.claimedRiskPathMatches === undefined ? {} : { risk_path_matches: extra.claimedRiskPathMatches }),
   };
   await mkdir(directory, { recursive: true });
   for (const [name, bytes] of Object.entries(files)) await writeFile(join(directory, name), bytes);
@@ -191,6 +196,7 @@ async function writeQuarantine(
   await writeFile(join(directory, "ingest-report.json"), `${JSON.stringify({
     schema_version: 1, verdict: "accept", reasons: [], base: BASE, branch: "aidd/issue-1", status, tip: TIP,
     counts: { files: 3, total_bytes: 10, commits: 1 }, limits: {},
+    ...(extra.ingestRiskPathMatches === undefined ? {} : { risk_path_matches: extra.ingestRiskPathMatches }),
   })}\n`);
 }
 
@@ -202,7 +208,7 @@ async function writeIngestReject(directory: string): Promise<void> {
   })}\n`);
 }
 
-async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"]; runnerGitHubCredential?: StagedRunnerOptions["runnerGitHubCredential"]; revokeRunnerGitHubCredential?: StagedRunnerOptions["revokeRunnerGitHubCredential"]; warn?: StagedRunnerOptions["warn"] } = {}) {
+async function fixture(options: { reviewRisk?: RunRequest["review_risk"]; shadowMode?: boolean; behavior?: FakeBehavior; maxWallClockSeconds?: number; graceSeconds?: number; artifactsDirectoryOverride?: string; limits?: Partial<StagedRunnerLimits>; testing?: StagedRunnerOptions["testing"]; emergencyStopRequested?: StagedRunnerOptions["emergencyStopRequested"]; runnerGitHubCredential?: StagedRunnerOptions["runnerGitHubCredential"]; revokeRunnerGitHubCredential?: StagedRunnerOptions["revokeRunnerGitHubCredential"]; warn?: StagedRunnerOptions["warn"] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "aidd-staged-"));
   temporaryDirectories.push(root);
   const artifactRoot = join(root, "artifacts");
@@ -227,6 +233,7 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
     workflow: { id: "aidd", version: "1" },
     limits: { max_usd: 10, max_wall_clock_seconds: options.maxWallClockSeconds ?? 60, max_attempts: 1 },
     workspace: { branch: "aidd/issue-1", artifact_dir: artifactDirectory, working_dir: prepared },
+    ...(options.reviewRisk === undefined ? {} : { review_risk: options.reviewRisk }),
   };
   const requestPath = join(artifactDirectory, "request.json");
   await writeFile(requestPath, `${JSON.stringify(request)}\n`);
@@ -246,6 +253,8 @@ async function fixture(options: { shadowMode?: boolean; behavior?: FakeBehavior;
       await writeQuarantine(quarantine, behavior.resultStatus ?? "succeeded", { branch: "aidd/issue-1", pr_title: "T", pr_body: "B" }, behavior.omitBundle !== true, {
         declareDenialArtifact: behavior.agentDeclaresDenialArtifact === true,
         ...(behavior.agentClaimsDenialCount === undefined ? {} : { claimedDenialCount: behavior.agentClaimsDenialCount }),
+        ...(behavior.agentClaimsRiskPathMatches === undefined ? {} : { claimedRiskPathMatches: behavior.agentClaimsRiskPathMatches }),
+        ...(behavior.ingestRiskPathMatches === undefined ? {} : { ingestRiskPathMatches: behavior.ingestRiskPathMatches }),
       });
     },
     async () => undefined,
@@ -948,6 +957,46 @@ describe("StagedDockerRunner outcome is never changed by the denial record", () 
     const ingest = docker.stageRuns("ingest")[0]!.arguments;
     expect(ingest).toEqual(expect.arrayContaining(["--max-files", String(MAX_FILES - 1)]));
     expect(ingest).toEqual(expect.arrayContaining(["--max-total-bytes", String(MAX_BYTES - 64 * 1024)]));
+  });
+
+  it("hands the pinned high-risk paths to ingest and writes ingest's matches into the result, over the agent's claim", async () => {
+    const { launcher, requestPath, docker } = await fixture({
+      reviewRisk: { mode: "label", high_risk_paths: ["src/auth/**", "**/migrations/**"] },
+      behavior: { agentClaimsRiskPathMatches: [], ingestRiskPathMatches: ["src/auth/**"] },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    const ingest = docker.stageRuns("ingest")[0]!.arguments;
+    expect(ingest.slice(-4)).toEqual(["--high-risk-path", "src/auth/**", "--high-risk-path", "**/migrations/**"]);
+    expect(collected).toMatchObject({ status: "succeeded", risk_path_matches: ["src/auth/**"] });
+  });
+
+  it("drops an agent's own risk_path_matches when ingest reports none", async () => {
+    const { launcher, requestPath } = await fixture({ behavior: { agentClaimsRiskPathMatches: ["src/auth/**"] } });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "succeeded", risk_path_matches: [] });
+  });
+
+  it.each([
+    ["a rule the run did not declare", ["infra/**"]],
+    ["a non-array", "src/auth/**"],
+    ["a repeated rule", ["src/auth/**", "src/auth/**"]],
+  ])("fails the run when ingest reports %s as a risk path match", async (_name, matches) => {
+    const { launcher, requestPath } = await fixture({
+      reviewRisk: { mode: "shadow", high_risk_paths: ["src/auth/**"] },
+      behavior: { ingestRiskPathMatches: matches },
+    });
+
+    const run = await launcher.launch(requestPath);
+    const collected = await launcher.collect(run) as RunResult;
+
+    expect(collected).toMatchObject({ status: "failed" });
+    expect(collected.artifacts.message).toContain("invalid risk path matches");
   });
 
   it("refuses limits too small to leave room for the denial record, when the runner is built", async () => {

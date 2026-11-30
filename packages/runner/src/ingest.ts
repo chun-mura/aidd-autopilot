@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { matchesAnyPattern, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
+import { ALWAYS_HIGH_RISK_PATHS, matchesAnyPattern, matchesPattern, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
 import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
 
 /**
@@ -93,6 +93,11 @@ export interface IngestOptions {
   limits?: Partial<IngestLimits>;
   /** Parent for the scratch repository. Production points this at tmpfs. */
   scratchDirectory?: string;
+  /**
+   * The run's pinned `review_risk.high_risk_paths`. Ingest reports which of these (and ALWAYS_HIGH_RISK_PATHS) a path
+   * touched by any commit matches, so the review risk level does not depend on the agent stage's own report.
+   */
+  highRiskPaths?: readonly string[];
 }
 
 export interface IngestReport {
@@ -104,6 +109,8 @@ export interface IngestReport {
   status: RunResult["status"] | null;
   tip: string | null;
   counts: { files: number; total_bytes: number; commits: number };
+  /** High-risk path rules matched by a path any commit touched, in rule order. Empty without a bundle. */
+  risk_path_matches: string[];
   limits: IngestLimits;
 }
 
@@ -149,6 +156,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
   let status: RunResult["status"] | null = null;
   let tip: string | null = null;
   let counts = { files: 0, total_bytes: 0, commits: 0 };
+  let riskPathMatches: string[] = [];
   let contents = new Map<string, Buffer>();
   const budget = new Budget(limits.wallClockMs);
   const scratch = await mkdtemp(join(options.scratchDirectory ?? tmpdir(), "aidd-ingest-"));
@@ -158,6 +166,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       status = verified.status;
       tip = verified.tip;
       counts = { ...verified.counts, commits: verified.commits };
+      riskPathMatches = verified.riskPathMatches;
       contents = verified.contents;
       if (budget.expired()) reasons.push("timeout");
     } catch (error: unknown) {
@@ -175,6 +184,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       status,
       tip,
       counts,
+      risk_path_matches: riskPathMatches,
       limits,
     };
     await mkdir(options.outputDirectory, { recursive: true, mode: 0o700 });
@@ -194,6 +204,7 @@ interface Verified {
   commits: number;
   counts: { files: number; total_bytes: number };
   contents: Map<string, Buffer>;
+  riskPathMatches: string[];
 }
 
 async function verify(
@@ -253,12 +264,12 @@ async function verify(
   };
   const bundleBytes = contents.get(BUNDLE_FILE);
   if (bundleBytes === undefined) {
-    return { status: runResult.status, tip: null, commits: 0, counts, contents };
+    return { status: runResult.status, tip: null, commits: 0, counts, contents, riskPathMatches: [] };
   }
   const splitDocument = runResult.status === "split_proposed" ? runResult.artifacts.doc_path ?? "" : undefined;
   const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons, splitDocument);
   if (reasons.length > 0) throw new Rejection(reasons[0]!);
-  return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents };
+  return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents, riskPathMatches: bundle.riskPathMatches };
 }
 
 async function readInput(
@@ -390,6 +401,7 @@ function validateEvents(bytes: Buffer, limits: IngestLimits, reasons: string[]):
 interface BundleVerification {
   tip: string;
   commits: number;
+  riskPathMatches: string[];
 }
 
 async function verifyBundle(
@@ -482,7 +494,9 @@ async function verifyBundle(
       reasons.push("split-not-design-only");
     }
   }
-  return { tip, commits };
+  const rules = [...new Set([...ALWAYS_HIGH_RISK_PATHS, ...(options.highRiskPaths ?? [])])];
+  const riskPathMatches = rules.filter((rule) => [...touched].some((path) => matchesPattern(path, rule)));
+  return { tip, commits, riskPathMatches };
 }
 
 /** Runs git on the untrusted bundle. A timeout ends the whole run; any other failure rejects the bundle. */

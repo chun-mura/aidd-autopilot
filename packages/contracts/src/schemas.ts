@@ -24,8 +24,25 @@ const MAX_VERIFY_COMMANDS = 20;
  */
 export const toolMarkupPattern = "</?(?:antml:)?(?:invoke|parameter|function_calls)\\b";
 
-/** A high-risk path pattern of the review risk policy (matchesAnyPattern syntax). It is rendered into the PR body. */
-const riskPathPattern = { type: "string", minLength: 1, maxLength: 200, pattern: "^[^\\u0000-\\u001f\\u007f`]+$" } as const;
+/**
+ * Invisible characters that can hide or reorder text: zero-width, bidi controls, word joiners, BOM, and Unicode
+ * tags. Stripped from command output before a prompt and from model text before the PR body.
+ */
+export function stripInvisibleCharacters(text: string): string {
+  return text.replace(/[​-‏‪-‮⁠-⁩﻿\u{e0000}-\u{e007f}]/gu, "");
+}
+
+/** The BMP part of the same set, as a JSON Schema character class body (schema patterns stay in the BMP). */
+const invisibleCharacterClass = "\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2069\\ufeff";
+
+/**
+ * A high-risk path pattern of the review risk policy (matchesAnyPattern syntax). It is rendered into the PR body
+ * and passed to the ingest stage as one argv value, so it cannot start with "-" (it would read as a flag).
+ */
+const riskPathPattern = {
+  type: "string", minLength: 1, maxLength: 200,
+  pattern: `^[^\\u0000-\\u001f\\u007f\`${invisibleCharacterClass}-][^\\u0000-\\u001f\\u007f\`${invisibleCharacterClass}]*$`,
+} as const;
 const MAX_RISK_PATH_PATTERNS = 50;
 /** `shadow` computes and shows the classification in the pull request body only; `label` also applies the risk label. */
 const reviewRiskMode = { enum: ["shadow", "label"] } as const;
@@ -140,6 +157,12 @@ export const runResultSchema = {
     },
     /** Egress proxy denials across the run's stages. Written by the runner parent, so it is absent on the agent's own result. */
     egress_denied_count: { type: "integer", minimum: 0 },
+    /**
+     * High-risk path rules that a path touched by any commit matched, as the ingest stage found them. Written by the
+     * runner parent from ingest's report, replacing anything the agent wrote, so the controller's review risk level
+     * never rests on the agent stage alone. Absent when no branch was ingested.
+     */
+    risk_path_matches: { type: "array", maxItems: MAX_RISK_PATH_PATTERNS + 1, uniqueItems: true, items: riskPathPattern },
   },
 } as const;
 
@@ -265,7 +288,9 @@ export const ALWAYS_HIGH_RISK_PATHS: readonly string[] = [".aidd/autopilot.json"
 
 /** One line of model-written text that reaches the PR body: bounded, single line, no tool-call markup. */
 const riskText = (maxLength: number) => ({
-  type: "string", minLength: 1, maxLength, pattern: "^[^\\u0000-\\u001f\\u007f]*\\S[^\\u0000-\\u001f\\u007f]*$",
+  type: "string", minLength: 1, maxLength,
+  // One line with visible text, and no bidi control or zero-width character that could hide or reorder it.
+  pattern: `^[^\\u0000-\\u001f\\u007f${invisibleCharacterClass}]*[^\\s\\u0000-\\u001f\\u007f${invisibleCharacterClass}][^\\u0000-\\u001f\\u007f${invisibleCharacterClass}]*$`,
   not: { pattern: toolMarkupPattern },
 }) as const;
 

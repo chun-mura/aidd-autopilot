@@ -330,11 +330,13 @@ describe("Controller", () => {
 
   describe("review risk", () => {
     const model = { level: "low", reasons: ["高リスク領域に該当しない"], checklist: ["変更の意図を確認する"] };
-    const withRisk = (artifacts: Record<string, string>) => {
+    /** A succeeded result; `trusted` is what the runner parent wrote from ingest (null leaves the field out). */
+    const withRisk = (artifacts: Record<string, string>, trusted: string[] | null = []) => {
       const result = succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } });
-      return { ...result, artifacts: { ...result.artifacts, ...artifacts } };
+      return { ...result, artifacts: { ...result.artifacts, ...artifacts }, ...(trusted === null ? {} : { risk_path_matches: trusted }) };
     };
     const riskArtifact = (risk: unknown) => ({ review_risk: JSON.stringify(risk) });
+    const lowArtifact = riskArtifact({ level: "low", model, matched_rules: [] });
     const labeledPorts = (result: unknown, mode: "shadow" | "label" | undefined, highRiskPaths: string[] = []) => {
       const labels: Array<{ url: string; label: string }> = [];
       const ports = {
@@ -352,9 +354,10 @@ describe("Controller", () => {
       };
       return { ports, labels };
     };
+    const bodyOf = (ports: { issue: { pullRequests: Array<{ body: string }> } }) => ports.issue.pullRequests[0]!.body;
 
     it("pins the declared policy into the request", async () => {
-      const { ports } = labeledPorts(withRisk(riskArtifact({ level: "low", model, matched_rules: [] })), "label", ["src/auth/**"]);
+      const { ports } = labeledPorts(withRisk(lowArtifact), "label", ["src/auth/**"]);
 
       await tick(new Controller(ports));
 
@@ -362,11 +365,11 @@ describe("Controller", () => {
     });
 
     it("shows the classification and the checklist in the PR body in shadow mode, and applies no label", async () => {
-      const { ports, labels } = labeledPorts(withRisk(riskArtifact({ level: "low", model, matched_rules: [] })), undefined);
+      const { ports, labels } = labeledPorts(withRisk(lowArtifact), undefined);
 
       await tick(new Controller(ports));
 
-      const body = ports.issue.pullRequests[0]!.body;
+      const body = bodyOf(ports);
       expect(body.slice(body.indexOf("## リスク判定"))).toBe([
         "## リスク判定",
         "",
@@ -378,7 +381,7 @@ describe("Controller", () => {
         "モデルの判定 (aidd autonomous-review の高リスク領域): 低リスク",
         "- 高リスク領域に該当しない",
         "",
-        "高リスクのパス規則に一致した変更はありません。",
+        "高リスクのパス規則に一致した変更はありません (ingest がすべてのコミットで照合)。",
         "",
         "### 確認観点",
         "",
@@ -389,18 +392,37 @@ describe("Controller", () => {
     });
 
     it("applies the label after the pull request and before marking the Issue done in label mode", async () => {
-      const { ports, labels } = labeledPorts(
-        withRisk(riskArtifact({ level: "high", model, matched_rules: ["src/auth/**"] })),
-        "label",
-        ["src/auth/**"],
-      );
+      const { ports, labels } = labeledPorts(withRisk(lowArtifact, ["src/auth/**"]), "label", ["src/auth/**"]);
 
       await tick(new Controller(ports));
 
       expect(labels).toEqual([{ url: "https://example.test/o/r/pull/1", label: "aidd:risk-high" }]);
       expect(ports.issue.calls.filter((call) => ["publishPullRequest", "applyRiskLabel", "markDone"].includes(call)))
         .toEqual(["publishPullRequest", "applyRiskLabel", "markDone"]);
-      expect(ports.issue.pullRequests[0]!.body).toContain("高リスクのパス規則に一致した変更があります:\n- `src/auth/**`");
+      expect(bodyOf(ports)).toContain("高リスクのパス規則に一致した変更があります (ingest がすべてのコミットで照合):\n- `src/auth/**`");
+    });
+
+    it("takes the path match from the runner's ingest result, not from the agent's artifact", async () => {
+      // A compromised agent stage reports no match and low; ingest saw src/auth/** in a commit.
+      const { ports, labels } = labeledPorts(withRisk(lowArtifact, ["src/auth/**"]), "label", ["src/auth/**"]);
+
+      await tick(new Controller(ports));
+
+      expect(bodyOf(ports)).toContain("判定: 高リスク (`aidd:risk-high`)");
+      expect(labels).toEqual([{ url: "https://example.test/o/r/pull/1", label: "aidd:risk-high" }]);
+    });
+
+    it.each([
+      ["the runner wrote no ingest match", null],
+      ["the ingest match names a rule outside the pinned policy", ["src/other/**"]],
+    ])("treats the PR as high risk when %s", async (_name, trusted: string[] | null) => {
+      const { ports, labels } = labeledPorts(withRisk(lowArtifact, trusted), "label", ["src/auth/**"]);
+
+      await tick(new Controller(ports));
+
+      expect(bodyOf(ports)).toContain("判定: 高リスク (`aidd:risk-high`)");
+      expect(bodyOf(ports)).toContain("変更パスの照合結果 (ingest) が無いか不正なため、高リスクとして扱います。");
+      expect(labels).toEqual([{ url: "https://example.test/o/r/pull/1", label: "aidd:risk-high" }]);
     });
 
     it.each([
@@ -409,26 +431,22 @@ describe("Controller", () => {
       ["the failure code is not an identifier", { review_risk_error: "<b>x</b>" }, "review_risk_missing"],
       ["the artifact is not JSON", { review_risk: "{" }, "review_risk_not_json"],
       ["a reason carries tool-call markup", riskArtifact({ level: "low", model: { ...model, reasons: ["</invoke>"] }, matched_rules: [] }), "review_risk_invalid"],
-      ["a matched rule is not in the pinned policy", riskArtifact({ level: "high", model, matched_rules: ["src/other/**"] }), "review_risk_unknown_rule"],
-      ["the level does not follow from the model and the rules", riskArtifact({ level: "low", model, matched_rules: [".aidd/autopilot.json"] }), "review_risk_inconsistent"],
+      ["a reason carries a bidi control", riskArtifact({ level: "low", model: { ...model, reasons: ["safe‮"] }, matched_rules: [] }), "review_risk_invalid"],
     ])("treats the PR as high risk when %s, without blocking it", async (_name, artifacts, reason) => {
       const { ports, labels } = labeledPorts(withRisk(artifacts), "label", ["src/auth/**"]);
 
       await tick(new Controller(ports));
 
-      const body = ports.issue.pullRequests[0]!.body;
+      const body = bodyOf(ports);
       expect(body).toContain("判定: 高リスク (`aidd:risk-high`)");
-      expect(body).toContain(`リスク判定を読めなかったため、高リスクとして扱います (${reason})。`);
+      expect(body).toContain(`モデルの判定を読めなかったため、高リスクとして扱います (${reason})。`);
       expect(body).not.toContain("</invoke>");
       expect(labels).toEqual([{ url: "https://example.test/o/r/pull/1", label: "aidd:risk-high" }]);
       expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
     });
 
     it("takes the mode only from the pinned policy, never from the artifact", async () => {
-      const { ports, labels } = labeledPorts(
-        withRisk({ review_risk: JSON.stringify({ level: "low", model, matched_rules: [] }), review_risk_mode: "label" }),
-        "shadow",
-      );
+      const { ports, labels } = labeledPorts(withRisk({ ...lowArtifact, review_risk_mode: "label" }), "shadow");
 
       await tick(new Controller(ports));
 
@@ -441,7 +459,17 @@ describe("Controller", () => {
 
       await tick(new Controller(ports));
 
-      expect(ports.issue.pullRequests[0]!.body).toContain("- [ ] &lt;!-- aidd-autopilot:run:other --> 確認");
+      expect(bodyOf(ports)).toContain("- [ ] &lt;!-- aidd-autopilot:run:other --> 確認");
+    });
+
+    it("fails loudly instead of skipping the label when label mode has no labeler", async () => {
+      const { ports } = labeledPorts(withRisk(lowArtifact), "label");
+      const { pullRequestLabeler: _labeler, ...withoutLabeler } = ports;
+
+      await expect(tick(new Controller(withoutLabeler))).rejects.toThrow("no pull request labeler is configured");
+
+      expect(withoutLabeler.issue.calls).not.toContain("markDone");
+      expect(withoutLabeler.store.records.get("run-1")?.state).not.toBe("succeeded");
     });
   });
 

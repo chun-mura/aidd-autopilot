@@ -1287,6 +1287,67 @@ describe("aiddWorkflow review risk", () => {
     expect(events).toContainEqual(expect.objectContaining({ type: "external_failure", phase: "risk" }));
   });
 
+  it.each([
+    ["commits", (state: { head: string; clean: boolean }) => { state.head = "c".repeat(40); }],
+    ["leaves the tree dirty", (state: { head: string; clean: boolean }) => { state.clean = false; }],
+  ])("blocks the run without publishing when the risk phase %s", async (_name, change) => {
+    const state = { head: "a".repeat(40), clean: true };
+    const executor = successfulSExecutor();
+    const riskWrites: ModelExecutor = {
+      async execute(input) {
+        const execution = await executor.execute(input);
+        if (input.phase === "risk") change(state);
+        return execution;
+      },
+    };
+    const workspace = new ScriptedWorkspace({ head: () => state.head, changedPaths: ["src/feature.ts"] });
+    const cleanAware: WorkspaceVerifier = {
+      inspectLocal: async (input) => ({ ...await workspace.inspectLocal(input), clean: state.clean }),
+      verifyDesignDocument: async () => true,
+      verifyDesignDocumentOnlyChange: async () => true,
+      changedPaths: async () => ["src/feature.ts"],
+    };
+
+    const result = await aiddWorkflow({ ...request(riskWrites, cleanAware), review_risk: { mode: "shadow", high_risk_paths: [] } }, async () => undefined);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "risk_phase_modified_workspace" } });
+    expect(result.artifacts).not.toHaveProperty("pr_body");
+    expect(result.artifacts).not.toHaveProperty("review_risk");
+  });
+
+  it("runs the risk phase read-only", async () => {
+    const executor = successfulSExecutor();
+    const readOnly: Record<string, boolean | undefined> = {};
+    const recording: ModelExecutor = {
+      async execute(input) {
+        readOnly[input.phase] = input.readOnly;
+        return executor.execute(input);
+      },
+    };
+
+    await aiddWorkflow(riskRequest(recording, ["src/feature.ts"]), async () => undefined);
+
+    expect(readOnly.risk).toBe(true);
+    expect(readOnly.review).toBeUndefined();
+  });
+
+  it("skips the risk phase when too little wall-clock time is left, and records risk_skipped_time", async () => {
+    let clock = Date.parse("2026-08-01T00:00:00.000Z");
+    const executor = successfulSExecutor();
+    const slowReview: ModelExecutor = {
+      async execute(input) {
+        if (input.phase === "review") clock += 20_000; // 60 s limit, 30 s margin: 10 s left after review
+        return executor.execute(input);
+      },
+    };
+
+    const result = await aiddWorkflow({ ...riskRequest(slowReview, ["src/feature.ts"]), now: () => new Date(clock) }, async () => undefined);
+
+    expect(result.status).toBe("succeeded");
+    expect(executor.phases).not.toContain("risk");
+    expect(result.artifacts.review_risk_error).toBe("risk_skipped_time");
+  });
+
   it("records changed_paths_unavailable when the changed paths cannot be listed", async () => {
     const result = await aiddWorkflow(riskRequest(successfulSExecutor(), null), async () => undefined);
 

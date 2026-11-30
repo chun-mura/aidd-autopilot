@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RunRequest } from "@aidd-autopilot/contracts";
 import { prepareBaseBundle } from "../../apps/controller/src/main.js";
+import { reviewRiskOutcome } from "../../packages/core/src/index.js";
 import {
   RUN_ID_LABEL,
   runDocker,
@@ -93,10 +94,19 @@ describe.skipIf(!enabled)("staged run on real Docker", () => {
     const launcher = new StagedDockerRunner(smokeOptions(FAKE_IMAGE, artifactRoot, remote));
 
     const launched = await launcher.launch(requestPath);
-    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
+    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string>; risk_path_matches?: string[] };
     await launcher.cleanup(launched);
 
     expect(collected).toMatchObject({ status: "succeeded", artifacts: { branch } });
+    // The generic stub answers every phase with one JSON, which the strict risk schema rejects: the run still
+    // succeeds, and the controller treats the missing classification as high risk.
+    expect(collected.artifacts).not.toHaveProperty("review_risk");
+    expect(collected.artifacts.review_risk_error).toBe("invalid_risk_artifact");
+    // Ingest found no high-risk path (no rule declared), and the runner parent wrote that into the result.
+    expect(collected.risk_path_matches).toEqual([]);
+    const risk = reviewRiskOutcome(undefined, collected.artifacts, collected.risk_path_matches);
+    expect(risk).toMatchObject({ label: "aidd:risk-high", apply: false });
+    expect(risk.text).toContain("モデルの判定を読めなかったため、高リスクとして扱います (invalid_risk_artifact)。");
     const tip = git(remote, ["rev-parse", `refs/heads/${branch}`]);
     expect(Number(git(remote, ["rev-list", "--count", `${baseSha}..${tip}`]))).toBeGreaterThanOrEqual(1);
     await expect(access(join(artifactDirectory, "result.json"))).resolves.toBeUndefined();
@@ -144,7 +154,7 @@ describe.skipIf(!enabled)("staged run on real Docker", () => {
     const launcher = new StagedDockerRunner(smokeOptions(SPLIT_IMAGE, artifactRoot, remote));
 
     const launched = await launcher.launch(requestPath);
-    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
+    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string>; risk_path_matches?: string[] };
     await launcher.cleanup(launched);
 
     expect(collected, JSON.stringify(collected)).toMatchObject({

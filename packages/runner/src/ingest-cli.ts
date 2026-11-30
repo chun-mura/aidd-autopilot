@@ -7,7 +7,7 @@ export const INGEST_EXIT = { accept: 0, reject: 1, usage: 2, internal: 3 } as co
 
 const USAGE = "Usage: aidd-ingest --input <dir> --output <dir> --base <sha> --branch <aidd/...> "
   + "[--scratch-dir <dir>] [--max-total-bytes n] [--max-files n] [--max-file-bytes n] [--max-bundle-bytes n] "
-  + "[--max-json-depth n] [--max-json-bytes n] [--wall-clock-ms n] [--auto-exec-path <pattern>]...\n";
+  + "[--max-json-depth n] [--max-json-bytes n] [--wall-clock-ms n] [--auto-exec-path <pattern>]... [--high-risk-path <pattern>]...\n";
 
 const NUMERIC_FLAGS: Record<string, keyof IngestLimits> = {
   "--max-total-bytes": "maxTotalBytes",
@@ -44,6 +44,7 @@ export async function runIngestCli(argv: readonly string[]): Promise<number> {
 export function parseIngestArguments(argv: readonly string[]): IngestOptions {
   const values = new Map<string, string>();
   const autoExecPaths: string[] = [];
+  const highRiskPaths: string[] = [];
   const limits: Partial<IngestLimits> = {};
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
@@ -53,6 +54,8 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
     }
     if (flag === "--auto-exec-path") {
       autoExecPaths.push(value);
+    } else if (flag === "--high-risk-path") {
+      highRiskPaths.push(value);
     } else if (flag in NUMERIC_FLAGS) {
       const key = NUMERIC_FLAGS[flag]!;
       if (!/^[1-9][0-9]*$/.test(value)) throw new Error(`${flag} must be a positive integer`);
@@ -76,6 +79,7 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
     branch: values.get("--branch")!,
     limits: { ...DEFAULT_INGEST_LIMITS, ...limits },
     ...(scratchDirectory === undefined ? {} : { scratchDirectory }),
+    ...(highRiskPaths.length === 0 ? {} : { highRiskPaths }),
   };
 }
 

@@ -15,6 +15,11 @@ export interface ModelExecutionInput {
   maxBudgetUsd: number;
   /** Schema the phase artifact must match. The model executor asks the model to return a conforming object. */
   jsonSchema: JsonSchema;
+  /**
+   * The phase must not change the workspace. An executor that can withhold editing tools does so; the workflow
+   * still compares HEAD and the tree afterwards, which is the guard that holds whatever the executor does.
+   */
+  readOnly?: boolean;
 }
 
 export interface ModelExecutor {

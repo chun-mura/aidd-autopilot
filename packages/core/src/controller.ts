@@ -643,7 +643,7 @@ export class Controller {
         await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; branch ${branch} was pushed and stays on the remote`, "verification_failed");
         return;
       }
-      const risk = reviewRiskOutcome(request.review_risk, result.artifacts);
+      const risk = reviewRiskOutcome(request.review_risk, result.artifacts, result.risk_path_matches);
       body = `${body}\n\n${verification.text}\n\n${risk.text}`;
       let pullRequestUrl = record.pull_request_url;
       let withPullRequest = record;

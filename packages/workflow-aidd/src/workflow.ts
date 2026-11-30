@@ -62,6 +62,8 @@ const maxVerificationAttempts = 3;
 const splitDesignDocumentPattern = /^docs\/design\/[a-z0-9][a-z0-9._-]{0,99}\.md$/;
 /** Wall-clock time kept back from harness commands so the workflow can still report before the runner kills it. */
 const resultMarginMs = 30_000;
+/** Below this much wall-clock time before the deadline the advisory risk phase is skipped and the PR is treated as high risk. */
+const riskMinimumRemainingMs = 15_000;
 // Fixed path inside the runner image (image/Dockerfile copies image/vendor/ to /opt/aidd-autopilot/vendor/).
 // Not taken from the request: the request is spread into this process from stdin.
 const DESIGN_CRITERIA_PATH = "/opt/aidd-autopilot/vendor/aidd/skills/issue-implement/SKILL.md";
@@ -124,8 +126,6 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     }
 
     const review = await execute("review", 120, isReviewArtifact, diagnoseReviewArtifact);
-    // Before the workspace check and the harness re-run, so a commit the risk phase makes is still verified.
-    const risk = await assessRisk(execute, request, emitEvent, now);
     const localWorkspace = await inspectLocalWorkspace(request);
     if (localWorkspace.branch !== request.workspace.branch || !localWorkspace.clean) {
       throw new WorkspaceError("workspace_not_ready");
@@ -134,6 +134,15 @@ export async function aiddWorkflow(request: WorkflowRequest, emitEvent: EmitEven
     if (harness !== undefined && localWorkspace.head !== harness.passedHead && !await harness.runOnce()) {
       artifacts.failure_code = "verification_failed";
       return result(request.run_id, "blocked", artifacts, now);
+    }
+    // After the harness re-run, so it never competes with it for wall-clock time. The risk phase is read-only:
+    // the published commit must be the reviewed and verified one, so any change it makes blocks the run.
+    const risk = deadline - now().getTime() < riskMinimumRemainingMs
+      ? { ok: false as const, failure_code: "risk_skipped_time" }
+      : await assessRisk(execute, request, emitEvent, now);
+    const afterRisk = await inspectLocalWorkspace(request);
+    if (afterRisk.branch !== request.workspace.branch || !afterRisk.clean || afterRisk.head !== localWorkspace.head) {
+      throw new WorkspaceError("risk_phase_modified_workspace");
     }
     artifacts.review = JSON.stringify(review.findings);
     artifacts.branch = request.workspace.branch;
@@ -324,6 +333,7 @@ function phaseExecutor(
       maxTurns,
       maxBudgetUsd: remainingBudget,
       jsonSchema: schemaForPhase(phase),
+      ...(promptName(phase) === "risk" ? { readOnly: true } : {}),
     });
     if (execution.kind === "failure") {
       if (execution.costUsd !== undefined) {

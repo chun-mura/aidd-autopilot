@@ -21,6 +21,7 @@ export {
   runEventSchema,
   runRequestSchema,
   runResultSchema,
+  stripInvisibleCharacters,
   toolMarkupPattern,
 } from "./schemas.js";
 export { matchesAnyPattern, matchesPattern } from "./path-patterns.js";

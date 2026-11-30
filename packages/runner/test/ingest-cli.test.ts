@@ -72,4 +72,12 @@ describe("parseIngestArguments", () => {
 
     expect(options.limits?.autoExecPaths).toEqual(["docs/**", "Makefile"]);
   });
+
+  it("collects repeated high-risk path patterns, and leaves them out when none are given", () => {
+    const base = ["--input", "/in", "--output", "/out", "--base", "a".repeat(40), "--branch", FIXTURE_BRANCH];
+
+    expect(parseIngestArguments([...base, "--high-risk-path", "src/auth/**", "--high-risk-path", "**/migrations/**"]).highRiskPaths)
+      .toEqual(["src/auth/**", "**/migrations/**"]);
+    expect(parseIngestArguments(base)).not.toHaveProperty("highRiskPaths");
+  });
 });

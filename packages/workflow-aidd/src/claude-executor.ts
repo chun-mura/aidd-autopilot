@@ -126,10 +126,15 @@ function runClaude(
   });
 }
 
-export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number; jsonSchema: JsonSchema }): string[] {
+export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: number; jsonSchema: JsonSchema; readOnly?: boolean }): string[] {
   if (!Number.isFinite(input.maxBudgetUsd) || input.maxBudgetUsd <= 0) {
     throw new Error("Claude max budget must be positive");
   }
+  // A read-only phase gets no Write, Edit, Skill, or Agent. Bash stays for `git diff`, so the workflow's HEAD
+  // and tree comparison after the phase remains the real guard.
+  const tools = input.readOnly === true
+    ? ["--tools", "Read,Glob,Grep,Bash", "--allowedTools", "Read,Glob,Grep,Bash"]
+    : ["--tools", "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent", "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash"];
   return [
     "-p", "--output-format", "json",
     // The schema is one argv element, never shell-split. The artifact comes back as structured_output.
@@ -139,8 +144,7 @@ export function buildClaudeArguments(input: { maxTurns: number; maxBudgetUsd: nu
     "--permission-mode", "acceptEdits",
     // --allowedTools only skips permission prompts; it does not limit which tools exist. --tools does.
     // Skill and Agent stay available because the phase prompts run plugin skills and the reviewer agent.
-    "--tools", "Read,Write,Edit,Glob,Grep,Bash,Skill,Agent",
-    "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash",
+    ...tools,
     "--disallowedTools", "WebFetch,WebSearch",
     // No MCP server may be attached: the workflow has no connector, browser, or network tool.
     "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",

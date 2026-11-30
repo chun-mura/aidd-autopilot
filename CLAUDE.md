@@ -87,9 +87,12 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
 
 - Controller is the only component allowed to mutate Issue state or create a pull request. Its run workers
   (`controller run-worker <run_id>`, detached host processes the tick spawns) are part of the controller.
-- Review risk (`review_risk`) only routes human review. The controller re-validates the untrusted `review_risk` artifact,
-  treats anything missing or inconsistent as high, and in `label` mode applies only `aidd:risk-low` / `aidd:risk-high`.
-  It never approves, merges, or assigns reviewers, and a risk-phase failure never blocks a run.
+- Review risk (`review_risk`) only routes human review. The path match comes from the ingest stage (every commit) via
+  the runner parent's `risk_path_matches` in `result.json`, never from the agent stage. The controller re-validates the
+  untrusted model assessment in the `review_risk` artifact, treats anything missing or invalid as high, and in `label`
+  mode applies only `aidd:risk-low` / `aidd:risk-high`. It never approves, merges, or assigns reviewers. A risk-phase
+  failure never blocks a run, with one exception: the risk phase is read-only, and a commit or tree change there
+  blocks the run as `risk_phase_modified_workspace`. A label failure is retried by reconcile like any GitHub step.
 - The tick lock is held only for the tick's short section: scan, adoption, gates, the dispatch decision, writing
   `queued` RunRecords, and starting workers. It never waits for a run. Each run is advanced by exactly one worker,
   which holds the run lock (a flock on `<mode>/locks/<run_id>.lock`) for its whole life; the kernel drops it when
