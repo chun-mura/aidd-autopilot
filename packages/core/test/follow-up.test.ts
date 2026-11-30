@@ -328,14 +328,30 @@ describe("CI failures", () => {
     expect(haltMessage("ci_repeated", policy)).toContain("2 回続いた");
   });
 
-  it("brings the CI signature back from a record the ledger missed", () => {
+  it("takes the CI signature from a CI run once it ran, never from an unfinished or superseded one", () => {
+    const ciRecord = (state: RunRecord["state"], superseded = false) => followUpRecord("run-2", state, {
+      follow_up: {
+        pull_request: { number: 12, url: "https://github.com/owner/repo/pull/12" }, origin_run_id: "run-1", head_sha: HEAD,
+        trigger: { event_ids: [`ci:${HEAD}`], review_ids: [], ci: { head_sha: HEAD, run_ids: [9], signature: "sig-a", repeats: 1 } },
+        ...(superseded ? { superseded: true as const } : {}),
+      },
+    });
+    expect(reconcileLedger(ledger(), [ciRecord("running")])).not.toHaveProperty("last_ci_signature");
+    expect(reconcileLedger(ledger(), [ciRecord("blocked", true)])).not.toHaveProperty("last_ci_signature");
+    expect(reconcileLedger(ledger(), [ciRecord("succeeded")])).toMatchObject({ last_ci_signature: "sig-a", consecutive_failures: { run: 0, ci: 1 } });
+    expect(reconcileLedger(ledger(), [ciRecord("failed")])).toMatchObject({ last_ci_signature: "sig-a", consecutive_failures: { run: 1, ci: 1 } });
+  });
+
+  it("keeps the earlier signature when a later CI run was superseded", () => {
     const record = followUpRecord("run-2", "running", {
       follow_up: {
         pull_request: { number: 12, url: "https://github.com/owner/repo/pull/12" }, origin_run_id: "run-1", head_sha: HEAD,
         trigger: { event_ids: [`ci:${HEAD}`], review_ids: [], ci: { head_sha: HEAD, run_ids: [9], signature: "sig-a", repeats: 1 } },
       },
     });
-    expect(reconcileLedger(ledger(), [record])).toMatchObject({ last_ci_signature: "sig-a", consecutive_failures: { run: 0, ci: 1 } });
+    const counted = ledger({ last_ci_signature: "sig-z", consecutive_failures: { run: 0, ci: 0 } });
+    const superseded = { ...record, state: "blocked" as const, follow_up: { ...record.follow_up!, superseded: true as const } };
+    expect(reconcileLedger(counted, [superseded])).toMatchObject({ last_ci_signature: "sig-z", consecutive_failures: { run: 0, ci: 0 } });
   });
 
   it("makes a bounded ci finding from the job names and the redacted end of the log", () => {

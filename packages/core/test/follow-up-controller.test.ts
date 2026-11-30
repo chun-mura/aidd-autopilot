@@ -375,7 +375,52 @@ describe("CI follow-ups", () => {
     expect(store.records.get("run-2")?.follow_up?.trigger).toMatchObject({
       event_ids: [`ci:${FOLLOW_UP_HEAD}`], review_ids: [], ci: { head_sha: FOLLOW_UP_HEAD, run_ids: [9], repeats: 0 },
     });
-    expect(ledgers.get("owner/repo", 12)).toMatchObject({ last_ci_signature: expect.stringMatching(/^[0-9a-f]{64}$/), consecutive_failures: { ci: 0 } });
+    // Nothing counts until the run has run.
+    expect(ledgers.get("owner/repo", 12)).not.toHaveProperty("last_ci_signature");
+    expect(ledgers.get("owner/repo", 12)?.consecutive_failures).toEqual({ run: 0 });
+  });
+
+  it("counts a CI attempt once it ran, and not when it was superseded before launch", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const ran = system({ ci, result: (runId) => followUpResult({ runId, branch: BRANCH, fixed: ["ci-77"] }) });
+    await ran.ledgers.save(autopilotLedger());
+    const [first] = await dispatchAll(ran.controller);
+    await ran.controller.advance(first!);
+    await dispatchAll(ran.controller, ran.store.all());
+    expect(ran.ledgers.get("owner/repo", 12)).toMatchObject({
+      last_ci_signature: expect.stringMatching(/^[0-9a-f]{64}$/), consecutive_failures: { ci: 0 },
+    });
+
+    const superseded = system({ ci });
+    await superseded.ledgers.save(autopilotLedger());
+    const [second] = await dispatchAll(superseded.controller);
+    // The head moves before the worker starts: the run starts nothing.
+    superseded.pullRequests.pullRequests.set(12, autopilotPullRequest({ head: { ref: BRANCH, sha: "e".repeat(40), repository: "owner/repo" } }));
+    await superseded.controller.advance(second!);
+    await dispatchAll(superseded.controller, superseded.store.all());
+    expect(superseded.store.records.get(second!)?.follow_up?.superseded).toBe(true);
+    expect(superseded.ledgers.get("owner/repo", 12)).not.toHaveProperty("last_ci_signature");
+    expect(superseded.ledgers.get("owner/repo", 12)?.consecutive_failures).toEqual({ run: 0 });
+  });
+
+  it("does not halt early when the attempts on a repeated failure were superseded", async () => {
+    const ci = new FakeCiSource();
+    ci.failOn(FOLLOW_UP_HEAD);
+    const f = system({ ci });
+    await f.ledgers.save(autopilotLedger());
+    // Two dispatches of the same failure, each superseded before it ran.
+    for (const moved of ["e".repeat(40), "f".repeat(40)]) {
+      const [runId] = await dispatchAll(f.controller, f.store.all());
+      f.pullRequests.pullRequests.set(12, autopilotPullRequest({ head: { ref: BRANCH, sha: moved, repository: "owner/repo" } }));
+      await f.controller.advance(runId!);
+      f.pullRequests.pullRequests.set(12, autopilotPullRequest());
+      await f.ledgers.save(withoutPoll(f.ledgers.get("owner/repo", 12)!));
+    }
+
+    const [third] = await dispatchAll(f.controller, f.store.all());
+    expect(f.ledgers.get("owner/repo", 12)?.halted).toBeUndefined();
+    expect(f.store.records.get(third!)?.follow_up?.trigger.ci).toMatchObject({ repeats: 0 });
   });
 
   it("starts nothing while CI is still running, or after it passed", async () => {
@@ -435,8 +480,8 @@ describe("CI follow-ups", () => {
     const signature = (await (async () => {
       const probe = system({ ci });
       await probe.ledgers.save(autopilotLedger());
-      await dispatchAll(probe.controller);
-      return probe.ledgers.get("owner/repo", 12)!.last_ci_signature!;
+      const [runId] = await dispatchAll(probe.controller);
+      return probe.store.records.get(runId!)!.follow_up!.trigger.ci!.signature;
     })());
     await ledgers.save(autopilotLedger({ last_ci_signature: signature, consecutive_failures: { run: 0, ci: 1 } }));
 

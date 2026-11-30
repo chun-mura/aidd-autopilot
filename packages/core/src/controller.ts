@@ -321,10 +321,6 @@ export class Controller {
         ledger = {
           ...ledger,
           runs: [...ledger.runs, { run_id: runId, event_ids: decision.event_ids }],
-          ...(decision.ci === undefined ? {} : {
-            last_ci_signature: decision.ci.signature,
-            consecutive_failures: { ...ledger.consecutive_failures, ci: decision.ci.repeats },
-          }),
           last_polled_at: polled,
         };
         slots.take(ledger.repository);
