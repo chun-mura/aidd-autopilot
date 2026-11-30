@@ -1,8 +1,29 @@
 import { createHash, randomUUID } from "node:crypto";
 import { knowledgeBranchFor, validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
-import { budgetCapReachedEvent, RecordBudgetLedger, type HostBudgets } from "./budget.js";
-import { isPermanentFailure, MAX_TRANSIENT_FAILURES } from "./failure.js";
-import type { IssueSource, KnowledgePullRequestSource, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
+import { budgetCapReachedEvent, RecordBudgetLedger, type CapUsage, type HostBudgets } from "./budget.js";
+import { isPermanentFailure, MAX_TRANSIENT_FAILURES, PermanentRunnerError } from "./failure.js";
+import {
+  CONFLICT_MESSAGE,
+  committedUsd,
+  decideFollowUp,
+  followUpRecordsOf,
+  haltKey,
+  haltMessage,
+  parseFollowUpDispositions,
+  PullRequestHeadMovedError,
+  pullRequestNumberOf,
+  reconcileLedger,
+  renderDisposition,
+  replyKey,
+  reviewCommentIdOf,
+  type FollowUpDisposition,
+  type FollowUpLedger,
+  type FollowUpLedgerStore,
+  type FollowUpPolicy,
+  type PullRequestSnapshot,
+  type PullRequestSource,
+} from "./follow-up.js";
+import type { IssueSource, KnowledgePullRequestSource, PullRequestLabeler, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
 import { BLOCK_REASONS, type BlockReasonCode, type NotificationEvent, type Notifier } from "./notifications.js";
 import {
   knowledgeFailureComment,
@@ -15,6 +36,7 @@ import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type Repositor
 import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
 import { verificationSection } from "./verification-section.js";
+import { reviewRiskOutcome } from "./review-risk.js";
 
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 15 * 60_000;
@@ -59,6 +81,18 @@ export interface ControllerDependencies {
    */
   knowledge?: { enabled: boolean; pullRequests: KnowledgePullRequestSource };
   /**
+   * Follow-up runs on autopilot pull requests. Absent (shadow mode, tests) means no ledger is written and no
+   * pull request is followed up.
+   */
+  followUps?: {
+    ledger: FollowUpLedgerStore;
+    pullRequests: PullRequestSource;
+    /** The host policy. A repository config that declares `follow_up` narrows it. */
+    policy: FollowUpPolicy;
+    /** Where a skipped ledger is reported. Defaults to stderr. */
+    warn?: (message: string) => void;
+  };
+  /**
    * The host's period caps. A new Issue run is dispatched only when it fits every cap that applies, and its
    * budget is lowered to what the period has left. Absent: no host caps; a repository's own declared caps still apply.
    */
@@ -69,6 +103,11 @@ export interface ControllerDependencies {
    * id. A notifier failure never stops or changes the transition.
    */
   notifier?: Notifier;
+  /**
+   * Applies the review risk label in a repository whose `review_risk.mode` is `label`. Required only there: a
+   * run that needs a label without a labeler fails loudly instead of silently skipping it.
+   */
+  pullRequestLabeler?: PullRequestLabeler;
   createRunId?: () => string;
   now?: () => Date;
 }
@@ -93,8 +132,8 @@ export class Controller {
 
   /**
    * Chooses what to start now and records it, without starting a container. Due retry_wait runs come first
-   * (earliest `next_attempt_at` first), then answered needs-info Issues, then queued Issues in the order the
-   * source lists them (oldest first). A run holds a slot while it is queued, starting, running, or collecting,
+   * (earliest `next_attempt_at` first), then answered needs-info Issues, then follow-ups on autopilot pull
+   * requests, then queued Issues in the order the source lists them (oldest first). A run holds a slot while it is queued, starting, running, or collecting,
    * or while a live worker owns it. An Issue that still has an unfinished run is never dispatched again.
    *
    * Returns the run ids to hand to workers. A retry_wait run is returned unchanged: its worker relaunches it.
@@ -129,18 +168,17 @@ export class Controller {
       .sort((first, second) => (first.next_attempt_at ?? first.state_changed_at).localeCompare(second.next_attempt_at ?? second.state_changed_at));
     // A retry spends from the task budget its run reserved at dispatch, so a period cap never holds it.
     for (const record of dueRetries) {
-      if (free <= 0) return dispatched;
+      if (free <= 0) break;
       const repository = record.request!.task.repository;
       if (!fits(repository)) continue;
       take(repository);
       dispatched.push(record.run_id);
     }
 
-    for (const resumed of [true, false]) {
-      if (free <= 0) return dispatched;
+    const dispatchIssues = async (resumed: boolean): Promise<void> => {
       const tasks = resumed ? await this.dependencies.issue.listResumable() : await this.dependencies.issue.listQueued();
       for (const task of tasks) {
-        if (free <= 0) return dispatched;
+        if (free <= 0) return;
         if (unfinishedIssues.has(issueKey(task)) || !fits(task.repository)) continue;
         const runId = await this.dispatchIssue(task, resumed, ledger, emitted);
         if (runId === undefined) continue;
@@ -148,8 +186,211 @@ export class Controller {
         take(task.repository);
         dispatched.push(runId);
       }
+    };
+    if (free > 0) await dispatchIssues(true);
+    // Ledgers are reconciled even when no slot is free, so a crash between a record and its ledger is repaired every tick.
+    dispatched.push(...await this.dispatchFollowUps(input.records, { free: () => free, fits, take }, ledger, emitted));
+    if (free > 0) await dispatchIssues(false);
+    return dispatched;
+  }
+
+  /**
+   * Polls the autopilot pull requests that have a ledger, in ledger order, and records a `queued` follow-up for each
+   * one with a new trusted "changes requested" review, within the pull request's caps. One pull request has at most
+   * one unfinished follow-up. The RunRecord is saved before the ledger, and every ledger is first brought up to date
+   * from the RunRecords, so a crash in between never starts the same event twice.
+   */
+  private async dispatchFollowUps(
+    records: readonly RunRecord[],
+    slots: { free: () => number; fits: (repository: string) => boolean; take: (repository: string) => void },
+    budgets: RecordBudgetLedger,
+    emitted: Set<string>,
+  ): Promise<string[]> {
+    const followUps = this.dependencies.followUps;
+    if (followUps === undefined) return [];
+    const dispatched: string[] = [];
+    let ledgers: FollowUpLedger[];
+    try {
+      ledgers = await followUps.ledger.list();
+    } catch (error: unknown) {
+      this.warnFollowUp(errorMessage("Follow-up ledgers could not be listed; no follow-up this tick", error));
+      return [];
+    }
+    for (const stored of ledgers) {
+      // A ledger of a repository this host does not serve (removed from config) is left unread and unchanged.
+      if (this.dependencies.modelDataPolicy(stored.repository) === undefined) continue;
+      // One pull request's failure never holds the others or the Issues dispatched after follow-ups.
+      try {
+        await this.followUpLedger(stored, records, slots, budgets, emitted, dispatched);
+      } catch (error: unknown) {
+        this.warnFollowUp(errorMessage(`Follow-up for ${stored.repository}#${stored.number} skipped this tick`, error));
+      }
     }
     return dispatched;
+  }
+
+  /** Polls one ledger's pull request and records what it decides. A dispatched run id is pushed as soon as it is recorded. */
+  private async followUpLedger(
+    stored: FollowUpLedger,
+    records: readonly RunRecord[],
+    slots: { free: () => number; fits: (repository: string) => boolean; take: (repository: string) => void },
+    budgets: RecordBudgetLedger,
+    emitted: Set<string>,
+    dispatched: string[],
+  ): Promise<void> {
+    const followUps = this.dependencies.followUps!;
+    let ledger = reconcileLedger(stored, records);
+    if (ledger !== stored) await followUps.ledger.save(ledger);
+    if (ledger.closed !== undefined) return;
+    const policy = this.followUpPolicy(ledger.repository);
+    const now = this.now();
+    const interval = (policy ?? followUps.policy).poll_interval_seconds;
+    if (ledger.last_polled_at !== undefined && now.getTime() - Date.parse(ledger.last_polled_at) < interval * 1000) return;
+    // A halted pull request starts nothing more, but it is still watched until it closes, so prune and status see it end.
+    if (ledger.halted !== undefined) {
+      const pullRequest = await followUps.pullRequests.readPullRequest(ledger.repository, ledger.number);
+      const polled = now.toISOString();
+      const open = pullRequest.state === "open" && !pullRequest.merged;
+      await followUps.ledger.save({ ...ledger, ...(open ? {} : { closed: { at: polled } }), last_polled_at: polled });
+      return;
+    }
+    if (followUpRecordsOf(ledger, records).some((record) => !isTerminalState(record.state) || record.pending_notice !== undefined)) return;
+    if (policy === undefined) return;
+    if (slots.free() <= 0 || !slots.fits(ledger.repository)) return;
+    const pullRequest = await followUps.pullRequests.readPullRequest(ledger.repository, ledger.number);
+    const reviews = pullRequest.state === "open" && policy.review
+      ? await followUps.pullRequests.listChangesRequestedReviews(ledger.repository, ledger.number)
+      : [];
+    const decision = decideFollowUp({
+      ledger,
+      pullRequest,
+      reviews,
+      policy,
+      committedUsd: committedUsd(ledger, records),
+      taskMaxUsd: this.taskLimits(ledger.repository).max_usd,
+    });
+    const polled = now.toISOString();
+    switch (decision.kind) {
+      case "close":
+        ledger = { ...ledger, closed: { at: polled }, last_polled_at: polled };
+        break;
+      case "wait":
+        return;
+      case "idle":
+        ledger = { ...ledger, last_polled_at: polled };
+        break;
+      case "halt":
+        ledger = await this.notifyOnce(ledger, haltKey(ledger, decision.reason), haltMessage(decision.reason, policy));
+        ledger = { ...ledger, halted: { reason: decision.reason, at: polled }, last_polled_at: polled };
+        break;
+      case "conflict":
+        ledger = { ...(await this.notifyOnce(ledger, decision.key, CONFLICT_MESSAGE)), last_polled_at: polled };
+        break;
+      case "dispatch": {
+        // The period caps hold a follow-up like a new Issue run. Its events stay unprocessed for a later poll.
+        const budget = await budgets.check({ repository: ledger.repository, origin: { kind: "follow_up" }, requested_usd: decision.max_usd, now });
+        if (!budget.allowed) {
+          await this.notifyBudgetCaps(budget.reached, now, emitted);
+          ledger = { ...ledger, last_polled_at: polled };
+          break;
+        }
+        const queued = await this.recordFollowUp(ledger, pullRequest, { ...decision, max_usd: budget.max_usd });
+        budgets.add(queued);
+        const runId = queued.run_id;
+        ledger = {
+          ...ledger,
+          runs: [...ledger.runs, { run_id: runId, event_ids: decision.event_ids }],
+          last_polled_at: polled,
+        };
+        slots.take(ledger.repository);
+        dispatched.push(runId);
+        break;
+      }
+    }
+    await followUps.ledger.save(ledger);
+  }
+
+  private warnFollowUp(message: string): void {
+    (this.dependencies.followUps?.warn ?? ((text: string) => process.stderr.write(`${text}\n`)))(message);
+  }
+
+  /** Posts a fixed comment on the ledger's pull request once per key. GitHub dedups by the marker as well. */
+  private async notifyOnce(ledger: FollowUpLedger, key: string, message: string): Promise<FollowUpLedger> {
+    if (ledger.notified.includes(key)) return ledger;
+    await this.dependencies.followUps!.pullRequests.commentOnPullRequest(ledger.repository, ledger.number, message, key);
+    return { ...ledger, notified: [...ledger.notified, key] };
+  }
+
+  /** The repository's follow-up policy, or undefined while its config is invalid (its Issues are blocked at dispatch). */
+  private followUpPolicy(repository: string): FollowUpPolicy | undefined {
+    const resolution = this.dependencies.repositoryConfig?.(repository);
+    if (resolution !== undefined && !resolution.ok) return undefined;
+    return resolution?.follow_up ?? this.dependencies.followUps?.policy;
+  }
+
+  private taskLimits(repository: string): RunRequest["limits"] {
+    const resolution = this.dependencies.repositoryConfig?.(repository);
+    return resolution?.ok === true ? resolution.limits : this.dependencies.limits;
+  }
+
+  /**
+   * Saves a `queued` follow-up for the ledger's pull request, pinned to the head and base it was decided on. Its
+   * findings are read by the worker right before launch. No size budget applies: a follow-up has no triage.
+   */
+  private async recordFollowUp(
+    ledger: FollowUpLedger,
+    pullRequest: PullRequestSnapshot,
+    decision: { event_ids: string[]; review_ids: number[]; max_usd: number },
+  ): Promise<RunRecord> {
+    const policy = this.dependencies.modelDataPolicy(ledger.repository);
+    if (policy === undefined) throw new Error(`Dispatch refused: no model data policy for ${ledger.repository}`);
+    const resolution = this.dependencies.repositoryConfig?.(ledger.repository);
+    const task: TaskRef = { provider: "github", repository: ledger.repository, issue_number: ledger.issue_number };
+    const context = await this.dependencies.issue.fetchContext(task);
+    const runId = this.createRunId();
+    const startedAt = this.now().toISOString();
+    const { max_usd_by_size: _bySize, ...taskLimits } = this.taskLimits(ledger.repository);
+    const limits: RunRequest["limits"] = { ...taskLimits, max_usd: decision.max_usd };
+    const request: RunRequest = {
+      schema_version: 1,
+      run_id: runId,
+      kind: "follow_up",
+      task,
+      issue_context: context,
+      workflow: this.dependencies.workflow,
+      limits,
+      workspace: { ...this.dependencies.workspace(task, runId), branch: ledger.branch, base_branch: pullRequest.base.ref },
+      ...(resolution?.ok === true && resolution.setup !== undefined ? { setup: resolution.setup } : {}),
+      ...(resolution?.ok === true && resolution.verify !== undefined ? { verify: resolution.verify } : {}),
+      follow_up: { pull_request: { number: ledger.number, url: ledger.url }, head_sha: pullRequest.head.sha, findings: [] },
+    };
+    const queued: RunRecord = {
+      run_id: runId,
+      kind: "follow_up",
+      follow_up: {
+        pull_request: { number: ledger.number, url: ledger.url },
+        origin_run_id: ledger.origin_run_id,
+        head_sha: pullRequest.head.sha,
+        trigger: { event_ids: [...decision.event_ids], review_ids: [...decision.review_ids] },
+      },
+      state: "queued",
+      state_changed_at: startedAt,
+      attempt: 0,
+      workflow: this.dependencies.workflow,
+      runner_image_digest: this.dependencies.runnerImageDigest,
+      ...(this.dependencies.proxyImageDigest === undefined ? {} : { proxy_image_digest: this.dependencies.proxyImageDigest }),
+      adapter_versions: this.dependencies.adapterVersions,
+      request,
+      execution_ids: [runId],
+      started_at: startedAt,
+      task_limits: limits,
+      consumed_usd: 0,
+      runner_cleanup_completed: false,
+      model_data_policy: policy,
+      ...(resolution?.ok === true ? { repository_config: { blob_sha: resolution.blob_sha, base_branch: pullRequest.base.ref } } : {}),
+    };
+    await this.dependencies.store.save(queued);
+    return queued;
   }
 
   /**
@@ -173,8 +414,62 @@ export class Controller {
     // point leaves a starting run, which reconcile blocks: whether a container started is then unknown.
     const starting: RunRecord = transition(record, { type: "launch_requested" }, this.now());
     await this.dependencies.store.save(starting);
+    if (starting.kind === "follow_up") {
+      await this.startFollowUp(starting);
+      return;
+    }
     const requestPath = await this.dependencies.artifacts.writeRequest(record.request);
     await this.launch(record.request.task, starting, requestPath, true);
+  }
+
+  /**
+   * Reads what the follow-up is to address, right before launch: the pull request must still be open at the head
+   * dispatch pinned, and the triggering reviews must still request changes. Otherwise the run ends superseded and
+   * starts nothing.
+   */
+  private async startFollowUp(starting: RunRecord): Promise<void> {
+    const request = starting.request!;
+    const followUp = starting.follow_up;
+    const pullRequests = this.dependencies.followUps?.pullRequests;
+    if (followUp === undefined || request.follow_up === undefined || pullRequests === undefined) {
+      await this.blockWithNotice(starting, "Follow-up runs are not configured on this controller", "launch_failed");
+      return;
+    }
+    const repository = request.task.repository;
+    const pullRequest = await pullRequests.readPullRequest(repository, followUp.pull_request.number);
+    if (pullRequest.state !== "open" || pullRequest.merged) {
+      await this.supersede(starting, "The pull request was closed before the follow-up started");
+      return;
+    }
+    if (pullRequest.head.sha !== followUp.head_sha) {
+      await this.supersede(starting, "The pull request head moved before the follow-up started");
+      return;
+    }
+    const findings = await pullRequests.readReviewFindings(repository, followUp.pull_request.number, followUp.trigger.review_ids);
+    if (findings.length === 0) {
+      await this.supersede(starting, "The triggering reviews no longer request changes");
+      return;
+    }
+    const withFindings: RunRecord = { ...starting, request: { ...request, follow_up: { ...request.follow_up, findings } } };
+    await this.dependencies.store.save(withFindings);
+    const requestPath = await this.dependencies.artifacts.writeRequest(withFindings.request!);
+    await this.launch(request.task, withFindings, requestPath, true);
+  }
+
+  /**
+   * Ends a follow-up that started nothing because the pull request changed under it. Nobody is notified: the change
+   * was a person's. Its events go back to the ledger, so the next poll decides again on the new head.
+   */
+  private async supersede(record: RunRecord, reason: string): Promise<void> {
+    const terminal: RunRecord = {
+      ...record,
+      state: "blocked",
+      state_changed_at: this.now().toISOString(),
+      block_reason: `Superseded: ${reason}`,
+      ...(record.follow_up === undefined ? {} : { follow_up: { ...record.follow_up, superseded: true } }),
+    };
+    await this.dependencies.store.save(terminal);
+    if (terminal.runner_cleanup_completed !== true) await this.cleanupRunner(terminal);
   }
 
   private repositoryBound(repository: string): number {
@@ -196,6 +491,16 @@ export class Controller {
         return resolution?.ok === true ? resolution.budgets ?? {} : budgets.per_repository[repository] ?? {};
       },
     }, records);
+  }
+
+  /** Notifies each reached cap once per dispatch; the notifier dedups by the event id across ticks. */
+  private async notifyBudgetCaps(reached: readonly CapUsage[], now: Date, emitted: Set<string>): Promise<void> {
+    for (const cap of reached) {
+      const event = budgetCapReachedEvent(cap, now);
+      if (emitted.has(event.id)) continue;
+      emitted.add(event.id);
+      await this.notify(event);
+    }
   }
 
   /**
@@ -228,12 +533,7 @@ export class Controller {
     const now = this.now();
     const decision = await ledger.check({ repository: task.repository, origin: { kind: "issue" }, requested_usd: requested.max_usd, now });
     if (!decision.allowed) {
-      for (const cap of decision.reached) {
-        const event = budgetCapReachedEvent(cap, now);
-        if (emitted.has(event.id)) continue;
-        emitted.add(event.id);
-        await this.notify(event);
-      }
+      await this.notifyBudgetCaps(decision.reached, now, emitted);
       return undefined;
     }
     const limits = { ...requested, max_usd: decision.max_usd };
@@ -378,6 +678,8 @@ export class Controller {
       workspace: {
         ...this.dependencies.workspace(record.request.task, executionId),
         ...(record.request.workspace.base_branch === undefined ? {} : { base_branch: record.request.workspace.base_branch }),
+        // A follow-up's retry still adds to the pull request's own branch.
+        ...(record.kind === "follow_up" ? { branch: record.request.workspace.branch } : {}),
       },
     };
     const requestPath = await this.dependencies.artifacts.writeRequest(retryRequest);
@@ -473,6 +775,7 @@ export class Controller {
       ...(repositoryConfig?.setup === undefined ? {} : { setup: repositoryConfig.setup }),
       ...(repositoryConfig?.knowledge === undefined ? {} : { knowledge: await this.requestKnowledge(task.repository, repositoryConfig.knowledge) }),
       ...(repositoryConfig?.verify === undefined ? {} : { verify: repositoryConfig.verify }),
+      ...(repositoryConfig?.reviewRisk === undefined ? {} : { review_risk: repositoryConfig.reviewRisk }),
     };
     const queued: RunRecord = {
       run_id: runId,
@@ -505,12 +808,20 @@ export class Controller {
       await this.stopRun(starting.run_id, stopped);
       return;
     }
-    if (markRunning) await this.dependencies.issue.markRunning(task);
+    if (markRunning) {
+      if (starting.kind === "follow_up") await this.followUpPullRequests().setPullRequestRunning(task.repository, starting.follow_up!.pull_request.number, true);
+      else await this.dependencies.issue.markRunning(task);
+    }
 
     let launched;
     try {
       launched = await this.dependencies.runner.launch(requestPath);
     } catch (error: unknown) {
+      if (error instanceof PullRequestHeadMovedError && starting.kind === "follow_up") {
+        await this.supersede(starting, error.message);
+        await this.followUpPullRequests().setPullRequestRunning(task.repository, starting.follow_up!.pull_request.number, false);
+        return;
+      }
       await this.blockWithNotice(starting, errorMessage("Runner launch failed", error), "launch_failed");
       return;
     }
@@ -681,6 +992,14 @@ export class Controller {
       await this.stopRun(record.run_id, stoppedBeforePublish);
       return;
     }
+    if (record.kind === "follow_up") {
+      await this.publishFollowUp(request, record, result);
+      return;
+    }
+    if (result.status === "no_changes") {
+      await this.blockWithNotice(record, "Invalid run result: no_changes is valid only for a follow-up run", "invalid_result");
+      return;
+    }
     if (result.status === "succeeded") {
       let branch: string;
       let title: string;
@@ -703,7 +1022,8 @@ export class Controller {
         await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; branch ${branch} was pushed and stays on the remote`, "verification_failed");
         return;
       }
-      body = `${body}\n\n${verification.text}`;
+      const risk = reviewRiskOutcome(request.review_risk, result.artifacts, result.risk_path_matches);
+      body = `${body}\n\n${verification.text}\n\n${risk.text}`;
       const notice = knowledgeFileNotice(result.artifacts.knowledge_paths_touched);
       if (notice !== undefined) body = `${body}\n\n${notice}`;
       let pullRequestUrl = record.pull_request_url;
@@ -741,6 +1061,14 @@ export class Controller {
         await this.stopRun(record.run_id, `${stoppedBeforeDone}; pull request ${pullRequestUrl} stays open`);
         return;
       }
+      if (risk.apply) {
+        const labeler = this.dependencies.pullRequestLabeler;
+        if (labeler === undefined) throw new Error("review_risk.mode is label but no pull request labeler is configured");
+        // Idempotent, so a reconcile after a crash between here and markDone applies it again harmlessly.
+        await labeler.applyRiskLabel(task, pullRequestUrl, risk.label);
+      }
+      // Before markDone: a crash between the two must not leave an autopilot pull request without a ledger.
+      await this.createLedger(request, record, pullRequestUrl);
       await this.dependencies.issue.markDone(task, pullRequestUrl, record.run_id);
       await this.dependencies.store.save(transition(withPullRequest, {
         type: "result_received",
@@ -778,11 +1106,7 @@ export class Controller {
     }
 
     if (isRetryableFailure(result)) {
-      const retrying = transition(record, { type: "retryable_failure" }, this.now());
-      await this.dependencies.store.save({
-        ...retrying,
-        next_attempt_at: new Date(this.now().getTime() + retryDelayMs(retrying.attempt)).toISOString(),
-      });
+      await this.scheduleRetry(record);
       return;
     }
 
@@ -792,8 +1116,155 @@ export class Controller {
     await this.notifyRunBlocked(record, task, result.status === "blocked" ? "workflow_blocked" : "workflow_failed");
     await this.dependencies.store.save(transition(record, {
       type: "result_received",
-      status: result.status,
+      status: result.status as "blocked" | "failed",
     }, this.now()));
+  }
+
+  private async scheduleRetry(record: RunRecord): Promise<void> {
+    const retrying = transition(record, { type: "retryable_failure" }, this.now());
+    await this.dependencies.store.save({
+      ...retrying,
+      next_attempt_at: new Date(this.now().getTime() + retryDelayMs(retrying.attempt)).toISOString(),
+    });
+  }
+
+  /** Records the pull request an Issue run opened as an autopilot pull request. Idempotent; skipped without follow-ups. */
+  private async createLedger(request: RunRequest, record: RunRecord, pullRequestUrl: string): Promise<void> {
+    const ledgers = this.dependencies.followUps?.ledger;
+    const number = pullRequestNumberOf(pullRequestUrl);
+    if (ledgers === undefined || number === undefined) return;
+    if (await ledgers.load(request.task.repository, number) !== undefined) return;
+    await ledgers.save({
+      schema_version: 1,
+      repository: request.task.repository,
+      number,
+      url: pullRequestUrl,
+      branch: request.workspace.branch,
+      origin_run_id: record.run_id,
+      issue_number: request.task.issue_number,
+      created_at: this.now().toISOString(),
+      runs: [],
+      notified: [],
+      consecutive_failures: { run: 0 },
+    });
+  }
+
+  /**
+   * Ends a follow-up. A success or no_changes result answers every finding on the pull request and leaves the Issue
+   * as it is (it is done already); markDone is never called and no pull request is opened. Any other result is
+   * reported on the pull request, not the Issue.
+   */
+  private async publishFollowUp(request: RunRequest, record: RunRecord, result: RunResult): Promise<void> {
+    const pullRequests = this.followUpPullRequests();
+    const number = record.follow_up!.pull_request.number;
+    if (result.status === "succeeded" || result.status === "no_changes") {
+      let dispositions: FollowUpDisposition[];
+      try {
+        if (result.status === "succeeded" && requiredArtifact(result, "branch") !== request.workspace.branch) {
+          throw new Error("Run result branch does not match the pull request branch");
+        }
+        dispositions = parseFollowUpDispositions(result.artifacts.dispositions, request.follow_up?.findings ?? [], result.status === "no_changes");
+      } catch (error: unknown) {
+        await this.blockWithNotice(record, errorMessage("Invalid run result", error), "invalid_result");
+        return;
+      }
+      // A no_changes result pushed nothing, so only new commits need the declared commands to have passed on them.
+      if (result.status === "succeeded") {
+        const verification = verificationSection(request.verify, result.artifacts.harness_verification);
+        if (!verification.ok) {
+          await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; the follow-up commits were pushed to ${request.workspace.branch}`, "verification_failed");
+          return;
+        }
+      }
+      const stopped = await this.activeStop();
+      if (stopped !== undefined) {
+        await this.stopRun(record.run_id, stopped);
+        return;
+      }
+      await this.replyToFindings(record, request, dispositions);
+      const stoppedBeforeDone = await this.activeStop();
+      if (stoppedBeforeDone !== undefined) {
+        await this.stopRun(record.run_id, `${stoppedBeforeDone}; the follow-up replies were posted`);
+        return;
+      }
+      await pullRequests.setPullRequestRunning(request.task.repository, number, false);
+      await this.dependencies.store.save(transition(record, { type: "result_received", status: "succeeded" }, this.now()));
+      return;
+    }
+    if (isRetryableFailure(result)) {
+      await this.scheduleRetry(record);
+      return;
+    }
+    // A follow-up has no question round on the pull request: its questions are reported like a block.
+    let message = result.artifacts.message ?? `Runner finished with status ${result.status}`;
+    if (result.status === "needs_info") {
+      try {
+        message = `Follow-up needs information:\n\n${parseQuestions(requiredArtifact(result, "questions")).map((question) => `- ${question}`).join("\n")}`;
+      } catch {
+        message = "Follow-up needs information, but its questions were invalid";
+      }
+    }
+    await this.notifyBlocked(record, message);
+    // Like an Issue run's block: the notification carries only the code's fixed text, never the model's message.
+    await this.notifyRunBlocked(record, request.task, result.status === "failed" ? "workflow_failed" : "workflow_blocked");
+    await this.dependencies.store.save({
+      ...transition(record, { type: "result_received", status: result.status === "failed" ? "failed" : "blocked" }, this.now()),
+      block_reason: message,
+    });
+  }
+
+  /**
+   * Replies to each finding: an inline comment in its own thread, review-level findings in one pull request comment.
+   * Each reply carries an idempotency marker, so a replay after a crash posts nothing twice.
+   */
+  private async replyToFindings(record: RunRecord, request: RunRequest, dispositions: readonly FollowUpDisposition[]): Promise<void> {
+    const pullRequests = this.followUpPullRequests();
+    const repository = request.task.repository;
+    const number = record.follow_up!.pull_request.number;
+    const findings = request.follow_up?.findings ?? [];
+    const reviewLevel: string[] = [];
+    for (const disposition of dispositions) {
+      const finding = findings.find((candidate) => candidate.id === disposition.finding_id)!;
+      const commentId = reviewCommentIdOf(finding);
+      const text = renderDisposition(disposition);
+      if (commentId === undefined) {
+        reviewLevel.push(`### ${finding.id}\n\n${text}`);
+        continue;
+      }
+      await pullRequests.replyToReviewComment(repository, number, commentId, `autopilot follow-up の対応: ${text}`, replyKey(record.run_id, finding.id));
+    }
+    if (reviewLevel.length > 0) {
+      await pullRequests.commentOnPullRequest(
+        repository,
+        number,
+        ["autopilot follow-up のレビューへの対応", ...reviewLevel].join("\n\n"),
+        replyKey(record.run_id, "reviews"),
+      );
+    }
+  }
+
+  /** Reports a block where its reader is: the pull request for a follow-up, the Issue otherwise. */
+  private async notifyBlocked(record: RunRecord, message: string): Promise<void> {
+    const request = record.request!;
+    if (record.kind !== "follow_up") {
+      await this.dependencies.issue.markBlocked(request.task, message, record.run_id);
+      return;
+    }
+    const pullRequests = this.followUpPullRequests();
+    const number = record.follow_up!.pull_request.number;
+    await pullRequests.commentOnPullRequest(
+      request.task.repository,
+      number,
+      `autopilot の follow-up run (${record.run_id}) が止まりました。\n\n${message}`,
+      `follow-up-blocked:${record.run_id}`,
+    );
+    await pullRequests.setPullRequestRunning(request.task.repository, number, false);
+  }
+
+  private followUpPullRequests(): PullRequestSource {
+    const pullRequests = this.dependencies.followUps?.pullRequests;
+    if (pullRequests === undefined) throw new PermanentRunnerError("Follow-up runs are not configured on this controller");
+    return pullRequests;
   }
 
   /**
@@ -879,7 +1350,7 @@ export class Controller {
     }
     let notificationError: string | undefined;
     try {
-      await this.dependencies.issue.markBlocked(request.task, notice.message, record.run_id);
+      await this.notifyBlocked(record, notice.message);
     } catch (error: unknown) {
       if (!isPermanentFailure(error)) {
         await this.releaseRunnerBestEffort(record);

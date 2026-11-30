@@ -211,13 +211,44 @@ triage の L だけでは止めない (設計を実施させ、分割の要否�
 
 設計は `docs/superpowers/specs/2026-11-17-split-child-issues-design.md`。
 
+### PR のレビューへの追従 (follow-up run)
+
+autopilot が作った PR に、信頼できる作者 (`OWNER`・`MEMBER`・`COLLABORATOR`) が「変更を求める」(Request changes) レビューを付けると、
+controller は同じ PR の branch に修正の commit を足す run (follow-up run) を起動する。ラベルやコメントの操作は要らない。
+
+- 対象は、controller が PR を作って成功にした時点で台帳 (`data_directory/production/pull-requests/<owner>__<repo>__<番号>.json`、owner-only) を作った PR だけ。
+  人が `aidd/` で始まる branch から作った PR は対象にならない
+- tick は台帳のある open の PR を、PR ごとに5分 (`follow_up.poll_interval_seconds`) おきに読む。reviewer ごとの最新の判断がまだ「変更を求める」の
+  review のうち、まだ扱っていないものがあれば起動する。その review 本文と、同じ reviewer が同じ review に付けた inline コメントだけを渡す
+- run は dispatch の時点の PR の先頭 (`head.sha`) から始まる。起動の直前に先頭が動いていれば何もせずに終わり (superseded)、次の polling で判断し直す。
+  push は fast-forward だけで、push の直前に remote の先頭が変わっていないことを確かめる。変わっていれば push しない (`branch-moved`)。force push はしない
+- 指摘ごとに fixed (直した commit の sha)・deferred・rejected と根拠を PR に返信する。inline コメントにはそのスレッドへ、review 本文への返事は PR へのコメント1件にまとめる
+- commit が要らなかった (全部 deferred か rejected) ときは push せず、返信だけを書く (`no_changes`)
+- `.aidd/autopilot.json` に `verify.commands` があれば、Issue の run と同じくハーネス検証を通す。通らなければ push しない
+- リスク判定 (`review_risk`) は follow-up run では行わない。リスク判定の phase もラベルの付け直しも無く、PR には Issue の run が付けた判定がそのまま残る。
+  follow-up の commit がリスクの高いパスに触れても判定は変わらないので、レビューする人が差分を見て判断する
+- follow-up run が止まった (`blocked`・`failed`・質問) ときは PR にコメントする。Issue のラベルは変えない (`aidd:done` のまま)。
+  実行中は PR に `aidd:running` が付く
+- 上限: PR ごとに3回 (`max_runs_per_pull_request`)、合計 `max_usd_per_task` 分の予算 (`max_usd_per_pull_request`)、連続2回の失敗 (`max_consecutive_failures`)。
+  どれかに達すると PR にコメントを1回書き、その PR では以後起動しない。止まった PR も閉じたかどうかは同じ間隔で読み、閉じたら台帳を閉じる (prune の対象になる)
+- PR が base とコンフリクトしている (`mergeable_state` が `dirty`) ときは起動せず、人に解消を頼むコメントを書く (先頭と base の組み合わせごとに1回)
+- 止まった PR を再開するコマンドは無い。再開するには、その PR の台帳のファイルを消す (回数・予算・処理済みの review も消えるので、
+  消した後は既存の「変更を求める」review でも再び起動しうる)
+- review の本文と inline コメントは、作者が信頼できる場合も信頼しないデータとして区切ってモデルに渡す。モデル API に送られるので、
+  `repository_model_data_policies` の承認はこれも含めて行う
+- `controller status` に follow-up の件数と止まった PR が出る。`prune` は閉じた PR の台帳を消す
+- 緊急停止・cleanup・再起動時の引き継ぎ・並列実行の枠は Issue の run と同じに効く。dispatch の順は下記
+- CI の失敗への追従は別の Issue (#23) で、まだ入っていない
+
+設計は `docs/superpowers/specs/2026-11-30-follow-up-runs-design.md`。
+
 ### 実行時の挙動
 
 - tick は run の完了を待たない。空き枠 (`max_concurrent_runs` とリポジトリの `limits.max_concurrent_runs`) の分だけ
   dispatch し、run ごとに別プロセスの worker (`controller run-worker <run-id>`) を起動して返る。worker は run lock
   (`data_directory/production/locks/<run-id>.lock` への flock) を持ったまま、launch から PR・blocked までを進める
 - 枠を使うのは `queued`・`starting`・`running`・`collecting` の run と、worker が持つ run。dispatch の順は、
-  期限の来た `retry_wait` → 回答の付いた `aidd:needs-info` → `aidd:run` (Issue の作成日時の古い順、リポジトリをまたぐ)。
+  期限の来た `retry_wait` → 回答の付いた `aidd:needs-info` → follow-up run → `aidd:run` (Issue の作成日時の古い順、リポジトリをまたぐ)。
   リポジトリの上限で入らない Issue は飛ばし、他のリポジトリの Issue を入れる
 - 終わっていない RunRecord がある Issue は dispatch しない (ラベルの変更が失敗しても二重にならない)。tick 同士は tick lock で直列になる
 - worker が死んだ run (run lock が空いていて作業が残る run) は、次の tick が新しい worker に引き継ぐ。
@@ -386,6 +417,7 @@ config.json の `budgets` で、日次・月次の上限 (USD) を全体とリ�
 - 上限で止まった Issue はラベルを変えず、コメントもしない。期間が変われば次の tick で自動で dispatch される。
   `controller status` に `budget_cap reached: daily` などと出る。`notifications` を設定していれば `budget_cap_reached` を
   Webhook に送る (上限と期間ごとに1回。[通知 (Webhook)](#通知-webhook))
+- follow-up run も同じ上限で止まる。PR にはコメントせず、レビューは未処理のまま残り、次の polling で判断し直す
 - 期限の来た `retry_wait` は上限で止めない。retry が使うのは、その run が dispatch の時に予約したタスク予算の残りだけである
 - リポジトリの `.aidd/autopilot.json` の `budgets` は、そのリポジトリの上限を狭めることだけができる (下の表)
 - 計上は `consumed_usd` による。result を残さずに終わった execution (起動の失敗、緊急停止、読めない result) の支出は数えられない
@@ -438,6 +470,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
   `.aidd/autopilot.json` の月次上限は prune から見えないので、ホストの `budgets` の有無にかかわらず月の分を残す)。
   残した件数は出力の `kept_budget_period`
 - 通知の記録 (`notifications/sent/` と `failures.jsonl`) も cutoff より古いものを消す (出力の `notifications`)
+- follow-up の台帳は、PR が閉じて cutoff より古くなったものだけを消す (出力の `ledgers`)。open の PR の台帳は消さない
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
 - 削除した run は `report` に出なくなる。先に `report` を取る (前節)
 
@@ -482,6 +515,11 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
+| follow_up.review | true | `false` で、変更を求めるレビューでの follow-up run を止める ([PR のレビューへの追従](#pr-のレビューへの追従-follow-up-run)) |
+| follow_up.max_runs_per_pull_request | 3 | PR ごとの follow-up run の回数の上限 |
+| follow_up.max_usd_per_pull_request | `max_usd_per_task` | PR ごとの follow-up run の予算の合計 (USD)。1 run の予算は、タスクの上限と残りの小さい方 |
+| follow_up.max_consecutive_failures | 2 | follow-up run が続けて止まった・失敗した回数の上限 |
+| follow_up.poll_interval_seconds | 300 | PR ごとにレビューを読む間隔 |
 | budgets | (なし) | 期間の上限 (USD、UTC)。`daily_usd`・`monthly_usd` は全 run の合計、`per_repository.<owner/repo>.daily_usd`・`.monthly_usd` はそのリポジトリの run の合計。`per_repository` に書けるのは `repositories` にあるものだけ。詳細は [期間予算](#期間予算と消費の表示-budgetscontroller-cost) |
 | notifications.webhook_url_file | (なし) | Webhook の URL を1行で置いたファイルの絶対パス。書くと通知が有効になる。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は送信のときに検査する。詳細は [通知 (Webhook)](#通知-webhook) |
 | knowledge_proposals | false | `true` で知見の提案 (リポジトリの `knowledge.enabled` と両方が要る) を有効にする。詳細は [知見の提案 (knowledge)](#知見の提案-knowledge) |
@@ -508,6 +546,10 @@ config.json の値で動く。
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 | verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
+| follow_up.review | | `false` でこのリポジトリの follow-up run を止める |
+| follow_up.max_runs_per_pull_request | | config.json の値以下 |
+| follow_up.max_usd_per_pull_request | | config.json の値以下 |
+| follow_up.max_consecutive_failures | | config.json の値以下 |
 | verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
 | knowledge.enabled | | `true` で、成功した run の知見を知識ファイルへの別 PR として提案する。既定 `false`。config.json の `knowledge_proposals` も `true` のときだけ動く |
 | knowledge.paths | | 知識ファイルの置き場 (1〜20件)。`CLAUDE.md`・`AGENTS.md`・`docs/` 配下の `.md` か `docs/<dir>/**`。既定 `["CLAUDE.md", "AGENTS.md"]`。`.claude/`・`.github/`・`.aidd/`・`..`・絶対パスなどは不正 |
@@ -515,6 +557,8 @@ config.json の値で動く。
 | knowledge.max_bytes | | 1回の提案で足せるバイト数 (1〜16384、既定 4096) |
 | knowledge.max_usd | | 知見の phase の予算 (USD)。既定 0.5 (config.json の `max_usd_per_task` の 20% がそれより小さければその値)。20% を超える値は不正 |
 | knowledge.max_open_pull_requests | | open の `aidd:knowledge` PR がこの数 (1〜3、既定 1) 以上なら、新しい run は提案しない |
+| review_risk.mode | | PR のリスク判定の運用。`shadow` (既定: PR 本文に判定を書くだけ) か `label` (加えて `aidd:risk-low` / `aidd:risk-high` を付ける) |
+| review_risk.high_risk_paths | | 変更されたら高リスクとみなすパスのパターン (最大50件、各200文字以内、制御文字・バッククォート・不可視の文字と先頭の `-` は不可)。ingest stage がすべてのコミットに当てる。書式は ingest の自動実行パスと同じ (`dir/**`、完全一致、先頭 `**/` で任意の深さ)。大文字小文字は区別しない |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
   runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
@@ -535,7 +579,7 @@ config.json の値で動く。
 - 未知のキー、config.json の値を超える limits と budgets、`max_usd` を超える `max_usd_by_size`、不正な branch 名、`setup.timeout_seconds`・`verify.timeout_seconds` の host 上限超え、
   64 KiB を超えるファイル、通常のファイル以外は不正とし、そのリポジトリの Issue を理由つきで `aidd:blocked` にする。
   default branch で直してから `aidd:run` を付け直す
-- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup` と `verify` は run request
+- 使った設定の blob sha と base branch は RunRecord の `repository_config` に残る。解決した `setup`・`verify`・`review_risk` は run request
   (RunRecord の `request`) に残る。retry は読み直さない
 - 解決した `max_usd_by_size` は run request の `limits.max_usd_by_size` と RunRecord の `task_limits` に固定される。
   request の契約が増えたので、これを使う controller に更新するときも runner image を作り直す
@@ -565,6 +609,32 @@ config.json の値で動く。
   `harness_verification` が宣言と合わない、または最後の実行が全コマンド成功でなければ、run の結果が succeeded でも PR を作らずに止める
 - `verify` を書かないリポジトリは、今までどおりモデルが検証を判定する。PR 本文の「## 検証」節には、ハーネス検証が宣言されていないことを書く
 - コマンドは作業ツリーを書き換えないこと。未追跡の生成物が残ると、レビュー後の clean 検査で `workspace_not_ready` になる
+
+### リスク判定 (review_risk)
+
+人のレビューを速くするための振り分けだけを行う。**承認 (approve)・自動マージ・レビュアーの自動割り当ては行わない** (割り当ては CODEOWNERS に任せる)。
+
+- review とハーネスの再実行のあとの `risk` フェーズで、モデルが aidd `autonomous-review` の「リスク別の最終判定」にある高リスク領域 (runner image に vendor した
+  SKILL.md から読む) を作業ブランチに当て、`low` / `high`・理由・人が確認すべき観点を返す。出力は schema で検査する
+  (理由・観点は各1〜10件、1行、300 / 200 文字以内、ツール呼び出しの記法・bidi 制御文字・ゼロ幅文字は不可)
+- `risk` フェーズは読み取り専用。claude には Write・Edit・Skill・Agent を渡さない (Bash は `git diff` のために残る)。本当の防御は workflow の検査で、
+  フェーズの前後で HEAD と作業ツリーを比べ、コミットや未コミットの変更があれば `risk_phase_modified_workspace` で run を止め、PR を作らない
+  (レビューもハーネス検証も通っていない変更が PR に入るのを防ぐため)。これは「判定の失敗で run を止めない」の唯一の例外
+- 変更パスの照合はモデルの外で行う。ingest stage が、ブランチの**すべてのコミット**が触れたパスを `.aidd/autopilot.json` (常に高リスク) と
+  固定した `review_risk.high_risk_paths` に照らし、一致した規則を報告する。runner の親がそれを `result.json` の `risk_path_matches` に書く
+  (agent が書いた同名の値は上書きする)。controller はこの値と、モデルの判定だけで判定を決める。agent stage の workflow も同じ照合を成果物 `review_risk` に
+  残すが、参考情報で判定には使わない
+- 方針は run request (controller が default branch から読んで固定したもの) からだけ取る。作業ブランチで `.aidd/autopilot.json` を書き換えても判定には効かない
+  (ingest はこのファイルの変更をそもそも拒否する)
+- controller は PR 本文の「## 検証」の後に固定書式の「## リスク判定」節 (判定・運用・モデルの理由・ingest が一致を見た規則・「### 確認観点」のチェックリスト) を書く。
+  次のどれかなら高リスク: ingest の一致がある、ingest の結果が無いか固定した方針の外の規則を含む、モデルが `high`、成果物が無い・読めない・schema に合わない。
+  理由は区分だけを書く。モデルの文の `<` は無害化し、不可視の文字は除く
+- 判定は振り分けのためだけなので、`risk` フェーズの失敗 (モデル・不正な出力・予算) では run を止めない。成果物 `review_risk_error` に区分を残し、高リスクとして扱う。
+  タスクの実行時間の残りが 15 秒未満なら `risk` フェーズを飛ばし (`risk_skipped_time`)、同じく高リスクとして扱う
+- `label` モードでは、PR を作ったあと Issue を done にする前に、controller がラベルを付ける。付けるのは `aidd:risk-low` / `aidd:risk-high` だけで、
+  リポジトリに無ければ作る (作成・付与とも繰り返しても同じ結果)。必要な権限は既存の Issues write だけ。
+  **ラベルの作成・付与が失敗した場合は「止めない」の対象外**で、PR は開いたまま Issue は done にならず、次の tick の reconcile でやり直す
+- `risk` フェーズはモデルを1回多く呼ぶ (上限 40 turn)。費用はタスクの予算に数える
 
 ### 知見の提案 (knowledge)
 

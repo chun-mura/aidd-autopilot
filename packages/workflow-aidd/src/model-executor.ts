@@ -15,8 +15,13 @@ export interface ModelExecutionInput {
   maxBudgetUsd: number;
   /** Schema the phase artifact must match. The model executor asks the model to return a conforming object. */
   jsonSchema: JsonSchema;
-  /** Only read tools (and Skill) are available, so the phase cannot edit files or run commands. */
+  /**
+   * The phase must not change the workspace. An executor that can withhold editing tools does so; the workflow
+   * still compares HEAD and the tree afterwards, which is the guard that holds whatever the executor does.
+   */
   readOnly?: boolean;
+  /** The knowledge phase's read-only tool set: read tools and Skill (to run aidd:knowledge-proposal), no Bash. */
+  knowledgeTools?: boolean;
 }
 
 export interface ModelExecutor {

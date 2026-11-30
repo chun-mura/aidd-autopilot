@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { toolMarkupPattern } from "./phase-schemas.js";
+import { sanitizeUntrustedText } from "./untrusted-text.js";
 
 /** What one harness verification command produced. The output is a sanitized, size-bounded tail. */
 export interface VerificationCommandResult {
@@ -113,15 +113,7 @@ class TailBuffer {
  * OUTPUT_TAIL_BYTES are kept.
  */
 export function sanitizeOutputTail(raw: Buffer): string {
-  const text = raw.toString("utf8")
-    // CSI and OSC escape sequences, then any other escape.
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, "")
-    .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
-    // Invisible characters that can hide or reorder text: zero-width, bidi controls, BOM, and Unicode tags.
-    .replace(/[​-‏‪-‮⁠-⁩﻿\u{e0000}-\u{e007f}]/gu, "")
-    .replace(new RegExp(toolMarkupPattern, "g"), (match) => match.replace("<", "&lt;"));
+  const text = sanitizeUntrustedText(raw.toString("utf8"));
   const bytes = Buffer.from(text, "utf8");
   if (bytes.length <= OUTPUT_TAIL_BYTES) return text;
   // Cutting may split a character; drop the replacement characters that leaves at the start.

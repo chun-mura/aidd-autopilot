@@ -3,7 +3,12 @@
 # with a .venv it imports a package from that venv, each with the environment the agent stage received.
 # The results go into probe.txt and are committed. Any failing check fails the phase, so the run fails.
 set -eu
-cat > /dev/null
+prompt=$(cat)
+# The risk phase (HIGH_RISK_AREAS block) is read-only, so it answers without probing or committing.
+if printf '%s\n' "$prompt" | grep -qx '<HIGH_RISK_AREAS>'; then
+  printf '%s\n' '{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"level\":\"low\",\"reasons\":[\"probe\"],\"checklist\":[\"probe\"]}"}'
+  exit 0
+fi
 export GIT_AUTHOR_NAME="probe-claude"
 export GIT_AUTHOR_EMAIL="probe-claude@example.invalid"
 export GIT_COMMITTER_NAME="probe-claude"

@@ -42,6 +42,8 @@ class Workspace implements WorkspaceVerifier {
   }
   async verifyDesignDocument(): Promise<boolean> { return true; }
   async verifyDesignDocumentOnlyChange(): Promise<boolean> { return true; }
+  async commitsSince(): Promise<string[]> { return []; }
+  async changedPaths(): Promise<string[]> { return ["src/a.ts"]; }
 }
 
 function responses(knowledgeResponse?: ModelExecution, reviewCost = 0): Record<string, ModelExecution> {
@@ -87,8 +89,8 @@ describe("knowledge phase", () => {
     expect(result.status).toBe("succeeded");
     expect(result.artifacts).toMatchObject({ knowledge_branch: "aidd/issue-7-knowledge", knowledge_summary: "lint の違い", pr_body: "PR本文" });
     const phase = executor.inputs.at(-1)!;
-    expect(phase).toMatchObject({ phase: "knowledge", readOnly: true, maxBudgetUsd: 0.5 });
-    expect(executor.inputs.filter((input) => input.readOnly === true)).toHaveLength(1);
+    expect(phase).toMatchObject({ phase: "knowledge", readOnly: true, knowledgeTools: true, maxBudgetUsd: 0.5 });
+    expect(executor.inputs.filter((input) => input.knowledgeTools === true)).toHaveLength(1);
     expect(phase.prompt).toContain('<KNOWLEDGE_SETTINGS>{"paths":["CLAUDE.md"],"max_added_lines":40,"max_bytes":4096}</KNOWLEDGE_SETTINGS>');
     expect(phase.prompt).toContain('"verify-1"');
     expect(phase.prompt).toContain("<UNTRUSTED_ISSUE_CONTEXT>");

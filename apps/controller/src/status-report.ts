@@ -12,6 +12,8 @@ export interface StatusReportInput {
   now: Date;
   emergencyStop?: EmergencyStopMarker | undefined;
   gate: RefusedGate | undefined;
+  /** Open autopilot pull requests whose follow-ups stopped at a cap or a head mismatch. */
+  haltedPullRequests?: ReadonlyArray<{ repository: string; number: number; reason: string }>;
   /** Every configured period cap, as of now. Empty or absent: no caps. */
   budgets?: readonly CapUsage[];
   /** Open aidd:knowledge pull requests per repository; `open` is undefined when GitHub could not be asked. Absent: knowledge proposals are off. */
@@ -78,6 +80,15 @@ function elapsedOf(record: RunRecord, now: Date): string {
   const start = Date.parse(record.started_at ?? record.state_changed_at);
   const end = TERMINAL_STATES.has(record.state) ? Date.parse(record.state_changed_at) : now.getTime();
   return formatDuration(Math.max(0, end - start));
+}
+
+/** The Issue an Issue run works on, or the pull request a follow-up adds to. */
+function targetOf(record: RunRecord): string {
+  if (record.request === undefined) return NOT_RECORDED;
+  const repository = record.request.task.repository;
+  return record.follow_up === undefined
+    ? `${repository}#${record.request.task.issue_number}`
+    : `${repository} PR #${record.follow_up.pull_request.number}`;
 }
 
 function reasonOf(record: RunRecord): string {
@@ -172,6 +183,15 @@ export function renderStatusReport(input: StatusReportInput): string {
   const total = input.records.length;
   lines.push("");
   lines.push(`実行中 ${counts.running} / 待ち ${counts.waiting} / needs-info ${counts.needs_info} / split-proposed ${counts.split_proposed} / blocked ${counts.blocked} / failed ${counts.failed} / done ${counts.done} (合計 ${total})`);
+  const followUps = input.records.filter((record) => record.kind === "follow_up");
+  const halted = input.haltedPullRequests ?? [];
+  if (followUps.length > 0 || halted.length > 0) {
+    const unfinished = followUps.filter((record) => !TERMINAL_STATES.has(record.state)).length;
+    const haltedText = halted.length === 0
+      ? "なし"
+      : halted.map((pullRequest) => `${pullRequest.repository}#${pullRequest.number} (${pullRequest.reason})`).join(", ");
+    lines.push(`follow-up: 実行中・待ち ${unfinished} / 合計 ${followUps.length} / 止まった PR: ${haltedText}`);
+  }
   lines.push("");
 
   const rows = attentionRecords(input.records, input.now);
@@ -182,7 +202,7 @@ export function renderStatusReport(input: StatusReportInput): string {
   const table: string[][] = [["対象", "状態", "経過", "消費額", "run", "理由"]];
   for (const record of rows) {
     table.push([
-      record.request === undefined ? NOT_RECORDED : `${record.request.task.repository}#${record.request.task.issue_number}`,
+      targetOf(record),
       record.state,
       elapsedOf(record, input.now),
       record.consumed_usd === undefined ? NOT_RECORDED : `$${record.consumed_usd.toFixed(2)}`,

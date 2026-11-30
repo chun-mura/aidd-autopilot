@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { KNOWLEDGE_BUNDLE_FILE, knowledgeBranchFor, validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import { ALWAYS_HIGH_RISK_PATHS, KNOWLEDGE_BUNDLE_FILE, knowledgeBranchFor, validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   PermanentRunnerError,
   verifyRunArtifactDirectory,
@@ -261,10 +261,19 @@ interface RunContext {
    * with the denial record, so the manifest and result.json stay consistent.
    */
   resultPatch: { set: Record<string, string>; remove: string[]; dropFiles: string[] };
+  /** The run's pinned `review_risk.high_risk_paths`, handed to ingest so the path match never comes from the agent stage. */
+  highRiskPaths: readonly string[];
+  /** Rules ingest matched, set once its report is read; written into result.json as `risk_path_matches`. */
+  riskPathMatches?: string[];
   /** One entry per proxy stage, read before that proxy is removed. A read that failed is recorded as unavailable. */
   stageLogs: StageLog[];
   /** Credentials issued for this run only. Kept out of arguments and redacted like the configured ones. */
   secrets: string[];
+  /**
+   * Set for a follow-up, which adds commits to an existing pull request branch from its pinned head (the base
+   * commit here). Only a succeeded result is published, and only if the remote branch is still at that head.
+   */
+  followUp: boolean;
 }
 
 interface StageSpec {
@@ -354,6 +363,9 @@ export class StagedDockerRunner implements RunnerLauncher {
   private async start(request: RunRequest): Promise<LaunchedRun> {
     const workingDirectory = resolve(request.workspace.working_dir ?? "");
     const prepared = await readPreparedBase(workingDirectory, request.task.repository);
+    if (request.follow_up !== undefined && prepared.base_sha !== request.follow_up.head_sha) {
+      throw new Error("Prepared base is not the pinned pull request head");
+    }
     await writeContainerRequest(workingDirectory, request);
 
     const resourceId = resourceRunIdFor(request.run_id);
@@ -373,8 +385,10 @@ export class StagedDockerRunner implements RunnerLauncher {
       setup: request.setup,
       knowledge: request.knowledge,
       resultPatch: { set: {}, remove: [], dropFiles: [] },
+      highRiskPaths: request.review_risk?.high_risk_paths ?? [],
       stageLogs: [],
       secrets: [],
+      followUp: request.kind === "follow_up",
     };
     const outcome = this.execute(context).then(
       (result) => ({ ok: true as const, result }),
@@ -506,8 +520,9 @@ export class StagedDockerRunner implements RunnerLauncher {
     if (ingest.exitCode !== INGEST_OK && ingest.exitCode !== INGEST_REJECT) {
       throw new PermanentRunnerError(`Ingest stage failed with exit ${ingest.exitCode}`);
     }
-    const report = await readIngestReport(quarantine);
+    const report = await readIngestReport(quarantine, context.highRiskPaths);
     if (report === undefined) throw new PermanentRunnerError("Ingest stage wrote no report");
+    if (report.verdict === "accept") context.riskPathMatches = report.riskPathMatches;
 
     if (report.verdict !== "accept") {
       return this.writeBlockedResult(context, blockedCodeFor(agent), report.reason);
@@ -527,8 +542,10 @@ export class StagedDockerRunner implements RunnerLauncher {
       throw new PermanentRunnerError(`${verified.status} result has no verified branch bundle`);
     }
     // Only a verified branch with commits is published; a blocked result publishes its WIP branch
-    // only when the bundle itself was accepted.
-    if (!this.options.shadowMode && bundlePresent && (opensPullRequest || verified.status === "blocked")) {
+    // only when the bundle itself was accepted. A follow-up's branch is an open pull request under review,
+    // so only its succeeded result is published there; no_changes never has a bundle.
+    const publishable = opensPullRequest || (!context.followUp && verified.status === "blocked");
+    if (!this.options.shadowMode && bundlePresent && publishable) {
       if (report.tip === undefined) throw new PermanentRunnerError("Ingest accepted a bundle without a tip");
       await this.publish(context, verifiedDirectory, report.tip, knowledgeTip);
     }
@@ -647,6 +664,7 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--max-files", String(limits.maxArtifactFiles - DENIAL_RESERVE_FILES),
         "--wall-clock-ms", String(limits.ingestTimeoutSeconds * 1000),
         ...knowledgeIngestArguments(context),
+        ...context.highRiskPaths.flatMap((pattern) => ["--high-risk-path", pattern]),
       ],
       environment: { PATH: CONTAINER_PATH, HOME: CONTAINER_SCRATCH },
       mounts: [bindMount(join(context.root, QUARANTINE_DIRECTORY), CONTAINER_QUARANTINE, false)],
@@ -685,6 +703,7 @@ export class StagedDockerRunner implements RunnerLauncher {
         "--bundle", `${CONTAINER_PUBLISH}/${BRANCH_BUNDLE_FILE}`,
         "--branch", context.branch,
         "--expected-tip", tip,
+        ...(context.followUp ? ["--expected-remote-tip", context.baseSha] : []),
         "--remote", remote,
         ...(knowledgeTip === undefined ? [] : [
           "--knowledge-bundle", `${CONTAINER_PUBLISH}/${KNOWLEDGE_BUNDLE}`,
@@ -1006,7 +1025,13 @@ export class StagedDockerRunner implements RunnerLauncher {
     }
     await writeFile(
       reference.resultPath,
-      `${JSON.stringify({ ...reference.result, artifacts: resultArtifacts, manifest: { file, sha256 }, egress_denied_count: record.count })}\n`,
+      `${JSON.stringify({
+        ...reference.result,
+        artifacts: resultArtifacts,
+        manifest: { file, sha256 },
+        egress_denied_count: record.count,
+        ...(context.riskPathMatches === undefined ? {} : { risk_path_matches: context.riskPathMatches }),
+      })}\n`,
     );
     await verifyRunArtifactDirectory(verifiedDirectory, context.runId, this.artifactLimits());
   }
@@ -1251,9 +1276,10 @@ interface IngestReport {
     touched_paths: string[];
     proposal?: { verdict: "accept" | "reject"; tip?: string; reason?: string; files: Array<{ path: string; added_lines: number }> };
   };
+  riskPathMatches: string[];
 }
 
-async function readIngestReport(quarantine: string): Promise<IngestReport | undefined> {
+async function readIngestReport(quarantine: string, highRiskPaths: readonly string[]): Promise<IngestReport | undefined> {
   let bytes: Buffer;
   try {
     bytes = await readBounded(join(quarantine, INGEST_REPORT_FILE), 256 * 1024);
@@ -1267,10 +1293,17 @@ async function readIngestReport(quarantine: string): Promise<IngestReport | unde
   const reasons = Array.isArray(value.reasons) ? value.reasons.filter((reason): reason is string => typeof reason === "string") : [];
   const reason = reasons.length > 0 ? sanitizeReason(reasons[0]!) : undefined;
   const knowledge = readKnowledgeReport(value.knowledge);
+  // Only rules this run handed to ingest (or the always-high ones) can come back, each once.
+  const allowed = new Set([...ALWAYS_HIGH_RISK_PATHS, ...highRiskPaths]);
+  const matches = value.risk_path_matches ?? [];
+  if (!Array.isArray(matches) || !matches.every((rule) => typeof rule === "string" && allowed.has(rule)) || new Set(matches).size !== matches.length) {
+    throw new PermanentRunnerError("Ingest report has invalid risk path matches");
+  }
   return {
     verdict: value.verdict,
     ...(tip === undefined ? {} : { tip }),
     ...(reason === undefined ? {} : { reason }),
+    riskPathMatches: matches as string[],
     ...(knowledge === undefined ? {} : { knowledge }),
   };
 }

@@ -93,6 +93,26 @@ describe("agent-stage branch bundle", () => {
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "verification_failed" } });
     await expect(access(join(artifactDirectory, "branch.bundle"))).resolves.toBeUndefined();
   });
+
+  it("keeps a no_changes result without a commit and writes no bundle", async () => {
+    const { artifactDirectory, requestPath, base } = await fixture();
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), status: "no_changes", artifacts: {} });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result.status).toBe("no_changes");
+    await expect(access(join(artifactDirectory, "branch.bundle"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("blocks a no_changes result that has commits", async () => {
+    const { requestPath, base, repository } = await fixture();
+    await commitFile(repository, "work.txt", "change\n", "change");
+    const workflow = await workflowProgram(`send("result", { ...succeededResult(request.run_id), status: "no_changes", artifacts: {} });`);
+
+    const result = await new Runner(workflow, { baseSha: base }).execute(requestPath);
+
+    expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "no_changes_with_commits" } });
+  });
 });
 
 describe("agent-stage knowledge bundle", () => {

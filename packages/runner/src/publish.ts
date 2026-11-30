@@ -17,6 +17,7 @@ export type PublishErrorCode =
   | "token-expired"
   | "bundle-invalid"
   | "tip-mismatch"
+  | "branch-moved"
   | "push-failed"
   | "timeout";
 
@@ -38,6 +39,11 @@ export interface PublishOptions {
   bundlePath: string;
   branch: string;
   expectedTip: string;
+  /**
+   * Set for a follow-up, which adds commits to an existing branch: the remote branch must still be at this commit
+   * (the pull request head the run started from), or nothing is pushed. Absent for a new branch.
+   */
+  expectedRemoteTip?: string;
   remote: string;
   credential: PublishCredential;
   /**
@@ -90,6 +96,9 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
   if (options.knowledge !== undefined && !isObjectId(options.knowledge.expectedTip)) {
     throw new PublishError("invalid-input", "Knowledge expected tip must be a full commit id");
   }
+  if (options.expectedRemoteTip !== undefined && !isObjectId(options.expectedRemoteTip)) {
+    throw new PublishError("invalid-input", "Expected remote tip must be a full commit id");
+  }
   checkRemote(options.remote, options.testing);
   checkCredential(options.credential, options.now ?? new Date());
 
@@ -110,13 +119,19 @@ export async function publishBranch(options: PublishOptions): Promise<PublishRes
     const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`], repository, timeoutMs, "bundle-invalid")).stdout.trim();
     if (tip !== options.expectedTip) throw new PublishError("tip-mismatch", "Bundle tip does not match the expected tip");
 
-    // Only the push process sees the token, as a header for the remote's origin. No askpass
-    // file is written, so nothing needs an executable mount. Credential helpers are cleared so
-    // that no other source of credentials can answer in its place.
-    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", {
-      ...proxyEnvironment(process.env),
-      ...credentialEnvironment(options.remote, options.credential.token),
-    });
+    // Only the remote calls (ls-remote for a follow-up, then the push) see the token, as a header for the
+    // remote's origin. No askpass file is written, so nothing needs an executable mount. Credential helpers
+    // are cleared so that no other source of credentials can answer in its place.
+    const remoteEnvironment = { ...proxyEnvironment(process.env), ...credentialEnvironment(options.remote, options.credential.token) };
+    if (options.expectedRemoteTip !== undefined) {
+      // The push is never forced, so the remote would refuse a non-fast-forward anyway. Checking first tells a
+      // person's concurrent push apart from any other refusal. --force-with-lease is not used: it would let a
+      // non-fast-forward through whenever the lease matched.
+      const listed = (await git(["ls-remote", options.remote, ref], repository, timeoutMs, "push-failed", remoteEnvironment)).stdout;
+      const current = listed.split("\n").find((line) => line.endsWith(`\t${ref}`))?.split("\t")[0];
+      if (current !== options.expectedRemoteTip) throw new PublishError("branch-moved", "Remote branch is no longer at the expected tip");
+    }
+    await git(["push", "--no-follow-tags", options.remote, `${tip}:${ref}`], repository, timeoutMs, "push-failed", remoteEnvironment);
     if (options.knowledge === undefined) return { branch: options.branch, tip };
     return { branch: options.branch, tip, knowledge: await pushKnowledge(options, options.knowledge, repository, timeoutMs, deadline) };
   } catch (error: unknown) {

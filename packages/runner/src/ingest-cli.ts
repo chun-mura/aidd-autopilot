@@ -7,7 +7,7 @@ export const INGEST_EXIT = { accept: 0, reject: 1, usage: 2, internal: 3 } as co
 
 const USAGE = "Usage: aidd-ingest --input <dir> --output <dir> --base <sha> --branch <aidd/...> "
   + "[--scratch-dir <dir>] [--max-total-bytes n] [--max-files n] [--max-file-bytes n] [--max-bundle-bytes n] "
-  + "[--max-json-depth n] [--max-json-bytes n] [--wall-clock-ms n] [--auto-exec-path <pattern>]... "
+  + "[--max-json-depth n] [--max-json-bytes n] [--wall-clock-ms n] [--auto-exec-path <pattern>]... [--high-risk-path <pattern>]... "
   + "[--knowledge-path <pattern>]... [--knowledge-branch <aidd/...> --knowledge-max-added-lines n --knowledge-max-bytes n]\n";
 
 const NUMERIC_FLAGS: Record<string, keyof IngestLimits> = {
@@ -47,6 +47,7 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
   const autoExecPaths: string[] = [];
   const knowledgePaths: string[] = [];
   const knowledgeLimits = new Map<string, number>();
+  const highRiskPaths: string[] = [];
   const limits: Partial<IngestLimits> = {};
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
@@ -56,6 +57,8 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
     }
     if (flag === "--auto-exec-path") {
       autoExecPaths.push(value);
+    } else if (flag === "--high-risk-path") {
+      highRiskPaths.push(value);
     } else if (flag === "--knowledge-path") {
       knowledgePaths.push(value);
     } else if (flag === "--knowledge-max-added-lines" || flag === "--knowledge-max-bytes") {
@@ -97,6 +100,7 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
         ...(knowledgeBranch === undefined ? {} : { proposal: { branch: knowledgeBranch, maxAddedLines: maxAddedLines!, maxBytes: maxBytes! } }),
       },
     }),
+    ...(highRiskPaths.length === 0 ? {} : { highRiskPaths }),
   };
 }
 

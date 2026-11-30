@@ -70,6 +70,37 @@ async function exists(path: string): Promise<boolean> {
   return access(path).then(() => true, () => false);
 }
 
+describe("pruneTerminalRuns follow-up ledgers", () => {
+  async function writeLedger(root: string, number: number, closedAt?: string): Promise<string> {
+    const directory = join(root, "production", "pull-requests");
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, `owner__repo__${number}.json`);
+    await writeFile(path, JSON.stringify({
+      schema_version: 1, repository: "owner/repo", number, branch: "aidd/x", runs: [], notified: [], consecutive_failures: { run: 0 },
+      ...(closedAt === undefined ? {} : { closed: { at: closedAt } }),
+    }));
+    return path;
+  }
+
+  it("deletes only ledgers whose pull request closed before the cutoff, and keeps open ones however old", async () => {
+    const root = await dataDirectory();
+    const closedOld = await writeLedger(root, 1, OLD);
+    const closedRecent = await writeLedger(root, 2, RECENT);
+    const open = await writeLedger(root, 3);
+
+    const dry = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: true });
+    expect(dry.deleted.ledgers).toBe(1);
+    expect(await exists(closedOld)).toBe(true);
+
+    const result = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false });
+
+    expect(result.deleted.ledgers).toBe(1);
+    expect(await exists(closedOld)).toBe(false);
+    expect(await exists(closedRecent)).toBe(true);
+    expect(await exists(open)).toBe(true);
+  });
+});
+
 describe("pruneTerminalRuns", () => {
   it("keeps runs dispatched in the current UTC month, which the period caps still count", async () => {
     const root = await dataDirectory();
@@ -90,7 +121,7 @@ describe("pruneTerminalRuns", () => {
 
     const result = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false });
 
-    expect(result.deleted).toEqual({ runs: 2, artifacts: 2, workspaces: 2 });
+    expect(result.deleted).toEqual({ runs: 2, artifacts: 2, workspaces: 2, ledgers: 0 });
     expect(await exists(join(root, "production", "runs", "old-blocked.json"))).toBe(false);
     expect(await exists(old.artifacts)).toBe(false);
     expect(await exists(old.workspace)).toBe(false);
@@ -196,7 +227,7 @@ describe("pruneTerminalRuns", () => {
 
     const result = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false });
 
-    expect(result.deleted).toEqual({ runs: 1, artifacts: 2, workspaces: 2 });
+    expect(result.deleted).toEqual({ runs: 1, artifacts: 2, workspaces: 2, ledgers: 0 });
     for (const path of [firstArtifacts, retryArtifacts, firstWorkspace, retryWorkspace]) expect(await exists(path)).toBe(false);
     expect(await exists(join(root, "production", "runs", `${first}.json`))).toBe(false);
   });
@@ -252,7 +283,7 @@ describe("pruneTerminalRuns", () => {
 
     const second = await pruneTerminalRuns({ dataDirectory: root, olderThanDays: 30, now: NOW, dryRun: false });
 
-    expect(second.deleted).toEqual({ runs: 0, artifacts: 0, workspaces: 0 });
+    expect(second.deleted).toEqual({ runs: 0, artifacts: 0, workspaces: 0, ledgers: 0 });
     expect(second.candidates).toEqual([]);
   });
 

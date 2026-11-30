@@ -11,11 +11,11 @@ import { PublishError, publishBranch, type PublishOptions } from "./publish.js";
 export const PUBLISH_EXIT = { published: 0, refused: 1, usage: 2, internal: 3 } as const;
 
 const USAGE = "Usage: aidd-publish --bundle <file> --branch <aidd/...> --expected-tip <sha> "
-  + "--remote <https://github.com/owner/repo.git> "
+  + "--remote <https://github.com/owner/repo.git> [--expected-remote-tip <sha>] "
   + "[--knowledge-bundle <file> --knowledge-branch <aidd/...> --knowledge-expected-tip <sha>] [--time-budget-ms n]\n"
   + "  stdin: one JSON line {\"schema\":\"aidd-runner-secrets/v1\",\"token\":...,\"expires_at\":...}\n";
 
-type PublishFlag = "bundle" | "branch" | "expectedTip" | "remote" | "testingLocalRemote" | "testingRemote"
+type PublishFlag = "bundle" | "branch" | "expectedTip" | "expectedRemoteTip" | "remote" | "testingLocalRemote" | "testingRemote"
   | "knowledgeBundle" | "knowledgeBranch" | "knowledgeExpectedTip" | "timeBudgetMs";
 
 /**
@@ -27,6 +27,8 @@ const FLAGS: Record<string, PublishFlag> = {
   "--bundle": "bundle",
   "--branch": "branch",
   "--expected-tip": "expectedTip",
+  // A follow-up's push onto an existing branch: the remote branch must still be at this commit.
+  "--expected-remote-tip": "expectedRemoteTip",
   "--remote": "remote",
   "--testing-local-remote": "testingLocalRemote",
   "--testing-remote": "testingRemote",
@@ -36,7 +38,7 @@ const FLAGS: Record<string, PublishFlag> = {
   "--time-budget-ms": "timeBudgetMs",
 };
 const KNOWLEDGE_FLAGS: readonly PublishFlag[] = ["knowledgeBundle", "knowledgeBranch", "knowledgeExpectedTip"];
-const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["testingLocalRemote", "testingRemote", "timeBudgetMs", ...KNOWLEDGE_FLAGS]);
+const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["expectedRemoteTip", "testingLocalRemote", "testingRemote", "timeBudgetMs", ...KNOWLEDGE_FLAGS]);
 
 /** Credential input limits. The line carries one short token and one timestamp. */
 const ENVELOPE_MAX_BYTES = 8 * 1024;
@@ -76,6 +78,7 @@ export async function runPublishCli(argv: readonly string[], stdin: Readable): P
       bundlePath: flags.bundle,
       branch: flags.branch,
       expectedTip: flags.expectedTip,
+      ...(flags.expectedRemoteTip === undefined ? {} : { expectedRemoteTip: flags.expectedRemoteTip }),
       remote: flags.remote,
       credential,
       ...(knowledge === undefined ? {} : { knowledge }),

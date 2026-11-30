@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RunRequest } from "@aidd-autopilot/contracts";
 import { prepareBaseBundle } from "../../apps/controller/src/main.js";
+import { reviewRiskOutcome } from "../../packages/core/src/index.js";
 import { runDocker, StagedDockerRunner, type StagedRunnerOptions } from "../../packages/platform-docker/src/index.js";
 
 // Real-Docker run of harness verification. The fixture repository declares `sh check.sh`, which fails
@@ -73,13 +74,15 @@ describe.skipIf(!enabled)("harness verification on real Docker", () => {
       limits: { max_usd: 5, max_wall_clock_seconds: 300, max_attempts: 1 },
       workspace: { branch, artifact_dir: artifactDirectory, working_dir: prepared.directory },
       verify: { commands: ["sh check.sh"], timeout_seconds: 60 },
+      // state.txt is changed by the fix phase, so the workflow's own path check must make the level high.
+      review_risk: { mode: "label", high_risk_paths: ["state.txt"] },
     };
     const requestPath = join(artifactDirectory, "request.json");
     await writeFile(requestPath, `${JSON.stringify(request)}\n`);
     const launcher = new StagedDockerRunner(options(artifactRoot, remote));
 
     const launched = await launcher.launch(requestPath);
-    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string> };
+    const collected = await launcher.collect(launched) as { status: string; artifacts: Record<string, string>; risk_path_matches?: string[] };
     await launcher.cleanup(launched);
 
     expect(collected).toMatchObject({ status: "succeeded", artifacts: { branch } });
@@ -98,6 +101,20 @@ describe.skipIf(!enabled)("harness verification on real Docker", () => {
     const procEnviron = git(remote, ["show", `${branch}:proc-environ.txt`]);
     expect(procEnviron).toMatch(/^PROC_ENVIRON_CREDENTIAL_PROCESSES=(\d+|unknown)$/u);
     console.info(`harness-verify: ${procEnviron}`);
+    // Review risk: the stub answers the risk phase with a valid low assessment, and the path rule from the
+    // request raises it to high. The controller's section is rendered from the same artifact.
+    expect(collected.artifacts).not.toHaveProperty("review_risk_error");
+    expect(JSON.parse(collected.artifacts.review_risk ?? "null")).toEqual({
+      level: "high",
+      model: { level: "low", reasons: ["高リスク領域に該当しない (fixture)"], checklist: ["state.txt の変更を確認する"] },
+      matched_rules: ["state.txt"],
+    });
+    // The trusted match comes from the ingest stage (every commit), written into the result by the runner parent.
+    expect(collected.risk_path_matches).toEqual(["state.txt"]);
+    const risk = reviewRiskOutcome(request.review_risk, collected.artifacts, collected.risk_path_matches);
+    expect(risk).toMatchObject({ label: "aidd:risk-high", apply: true });
+    expect(risk.text).toContain("高リスクのパス規則に一致した変更があります (ingest がすべてのコミットで照合):\n- `state.txt`");
+    expect(risk.text).toContain("### 確認観点\n\n- [ ] state.txt の変更を確認する");
     // Command output never enters the result artifacts.
     expect(JSON.stringify(collected.artifacts)).not.toContain("HARNESS_MARKER_FAIL");
     expect(JSON.stringify(collected)).not.toContain(MODEL_SECRET);

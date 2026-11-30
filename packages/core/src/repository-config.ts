@@ -1,4 +1,5 @@
 import { knowledgePathPatternProblem, validateRepositoryConfig, type RepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
+import { defaultFollowUpPolicy, type FollowUpPolicy } from "./follow-up.js";
 import type { HostBudgets, PeriodCaps } from "./budget.js";
 
 export const REPOSITORY_CONFIG_PATH = ".aidd/autopilot.json";
@@ -27,6 +28,9 @@ export type RepositoryKnowledge = NonNullable<RunRequest["knowledge"]> & { max_o
 /** The resolved harness verification pinned into the run request. Present only when the repository declares `verify`. */
 export type RepositoryVerify = NonNullable<RunRequest["verify"]>;
 
+/** The resolved review risk policy pinned into the run request. Present only when the repository declares `review_risk`. */
+export type RepositoryReviewRisk = NonNullable<RunRequest["review_risk"]>;
+
 export type ResolvedRepositoryConfig = {
   ok: true;
   base_branch: string;
@@ -37,7 +41,10 @@ export type ResolvedRepositoryConfig = {
   setup?: RepositorySetup;
   /** Present only when the repository declares `knowledge`. */
   knowledge?: RepositoryKnowledge;
+  /** The follow-up policy narrowed by the repository. Absent when it declares none: the host policy applies. */
+  follow_up?: FollowUpPolicy;
   verify?: RepositoryVerify;
+  reviewRisk?: RepositoryReviewRisk;
   /** This repository's period caps: its declared ones, else the host's for it. Absent when neither sets one. */
   budgets?: PeriodCaps;
 };
@@ -98,6 +105,8 @@ function truncateError(error: string): string {
 interface ResolveInput {
   hostLimits: RunRequest["limits"];
   hostMaxConcurrentRuns: number;
+  /** The host follow-up policy. Defaults to defaultFollowUpPolicy(hostLimits.max_usd). */
+  hostFollowUp?: FollowUpPolicy;
   /** The host's period caps. Absent: the host sets none. */
   hostBudgets?: HostBudgets;
   /** Which repository the snapshot is of. Needed to find the host's caps for it. */
@@ -154,6 +163,11 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
   const setup = resolveSetup(declared.setup, errors);
   const knowledge = resolveKnowledge(declared.knowledge, hostLimits.max_usd, errors);
   const verify = resolveVerify(declared.verify, errors);
+  const followUp = resolveFollowUp(declared.follow_up, input.hostFollowUp ?? defaultFollowUpPolicy(hostLimits.max_usd), errors);
+  // Default shadow: the classification is shown in the pull request body, and no label is applied.
+  const reviewRisk: RepositoryReviewRisk | undefined = declared.review_risk === undefined
+    ? undefined
+    : { mode: declared.review_risk.mode ?? "shadow", high_risk_paths: [...(declared.review_risk.high_risk_paths ?? [])] };
   const budgets = resolveBudgets(declared.budgets, input.hostBudgets ?? { per_repository: {} }, hostRepositoryCaps, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
   return withBudgets({
@@ -165,6 +179,8 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
     ...(knowledge === undefined ? {} : { knowledge }),
     ...(setup === undefined ? {} : { setup }),
     ...(verify === undefined ? {} : { verify }),
+    ...(followUp === undefined ? {} : { follow_up: followUp }),
+    ...(reviewRisk === undefined ? {} : { reviewRisk }),
   }, budgets);
 }
 
@@ -191,6 +207,20 @@ function resolveBudgets(declared: RepositoryConfig["budgets"], host: HostBudgets
 
 function withBudgets(resolution: ResolvedRepositoryConfig, budgets: PeriodCaps): ResolvedRepositoryConfig {
   return Object.keys(budgets).length === 0 ? resolution : { ...resolution, budgets: { ...budgets } };
+}
+
+const FOLLOW_UP_LIMIT_KEYS = ["max_runs_per_pull_request", "max_usd_per_pull_request", "max_consecutive_failures"] as const;
+
+function resolveFollowUp(declared: RepositoryConfig["follow_up"], host: FollowUpPolicy, errors: string[]): FollowUpPolicy | undefined {
+  if (declared === undefined) return undefined;
+  const policy: FollowUpPolicy = { ...host, review: host.review && (declared.review ?? true) };
+  for (const key of FOLLOW_UP_LIMIT_KEYS) {
+    const value = declared[key];
+    if (value === undefined) continue;
+    if (value > host[key]) errors.push(`/follow_up/${key} ${value} exceeds the host limit ${host[key]}`);
+    else policy[key] = value;
+  }
+  return policy;
 }
 
 function resolveVerify(declared: RepositoryConfig["verify"], errors: string[]): RepositoryVerify | undefined {
@@ -251,6 +281,7 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
     private readonly repositories: readonly string[],
     private readonly hostLimits: RunRequest["limits"],
     private readonly hostMaxConcurrentRuns: number,
+    private readonly hostFollowUp?: FollowUpPolicy,
     private readonly hostBudgets?: HostBudgets,
   ) {}
 
@@ -261,6 +292,7 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
       entries.push([repository, resolveRepositoryConfig({
         hostLimits: this.hostLimits,
         hostMaxConcurrentRuns: this.hostMaxConcurrentRuns,
+        ...(this.hostFollowUp === undefined ? {} : { hostFollowUp: this.hostFollowUp }),
         ...(this.hostBudgets === undefined ? {} : { hostBudgets: this.hostBudgets }),
         repository,
         snapshot,

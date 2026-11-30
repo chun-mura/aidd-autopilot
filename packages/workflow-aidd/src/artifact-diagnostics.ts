@@ -83,6 +83,11 @@ export function diagnoseDesignFixArtifact(value: unknown): FieldFailure[] {
   return isRecord(value) ? requireBoolean(value, "fixed", "fixed") : rootFailure();
 }
 
+/** The risk artifact's fields are not in the diagnostic allowlist; a rejected object reports as unidentified. */
+export function diagnoseRiskArtifact(value: unknown): FieldFailure[] {
+  return isRecord(value) ? [] : rootFailure();
+}
+
 export function diagnoseImplementationArtifact(value: unknown): FieldFailure[] {
   return isRecord(value) ? requireString(value, "summary", "summary") : rootFailure();
 }
@@ -119,6 +124,38 @@ export function diagnoseReviewArtifact(value: unknown): FieldFailure[] {
     failures.push(...toolMarkupFailures(value.pr, "title", "pr.title"), ...toolMarkupFailures(value.pr, "body", "pr.body"));
   }
   return failures;
+}
+
+const FOLLOW_UP_FIELDS: Record<string, ArtifactDiagnosticField> = {
+  "findings[]": "dispositions[]",
+  "findings[].finding_id": "dispositions[].finding_id",
+  "findings[].status": "dispositions[].status",
+  "findings[].evidence": "dispositions[].evidence",
+  "findings[].rationale": "dispositions[].rationale",
+};
+
+/** Mirrors isFollowUpArtifact in workflow.ts for the finding ids the request named. */
+export function diagnoseFollowUpArtifact(findingIds: readonly string[]): ArtifactDiagnoser {
+  return (value: unknown) => {
+    if (!isRecord(value)) return rootFailure();
+    const failures: FieldFailure[] = [];
+    if (!Array.isArray(value.dispositions)) {
+      failures.push(fail("dispositions", value.dispositions === undefined ? "missing" : "not_array"));
+    } else {
+      const itemFailures = value.dispositions.flatMap((entry: unknown) => [
+        ...dispositionFailures(entry),
+        ...(isRecord(entry) && typeof entry.rationale === "string" && containsToolMarkup(entry.rationale) ? [fail("findings[].rationale", "tool_markup")] : []),
+      ]).map((failure) => ({ ...failure, field: FOLLOW_UP_FIELDS[failure.field] ?? failure.field }));
+      failures.push(...itemFailures);
+      const ids = value.dispositions.map((entry: unknown) => (isRecord(entry) ? entry.finding_id : undefined));
+      if (itemFailures.length === 0 && new Set(ids).size !== ids.length) failures.push(fail("dispositions[].finding_id", "duplicate_id"));
+      else if (itemFailures.length === 0 && (ids.length !== findingIds.length || !ids.every((id) => typeof id === "string" && findingIds.includes(id)))) {
+        failures.push(fail("dispositions", "invalid_format"));
+      }
+    }
+    failures.push(...requireString(value, "summary", "summary"), ...toolMarkupFailures(value, "summary", "summary"));
+    return failures;
+  };
 }
 
 /** Mirrors validateDisposition in review-disposition.ts. */

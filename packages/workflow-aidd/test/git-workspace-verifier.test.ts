@@ -11,6 +11,21 @@ afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
+describe("GitWorkspaceVerifier.commitsSince", () => {
+  it("lists the full ids of the commits after base, oldest first, and refuses a base that is not a full id", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const base = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["commit", "--allow-empty", "-m", "one"]);
+    const first = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await git(repository, ["commit", "--allow-empty", "-m", "two"]);
+    const second = (await git(repository, ["rev-parse", "HEAD"])).trim();
+
+    await expect(new GitWorkspaceVerifier().commitsSince({ cwd: repository, base })).resolves.toEqual([first, second]);
+    await expect(new GitWorkspaceVerifier().commitsSince({ cwd: repository, base: second })).resolves.toEqual([]);
+    await expect(new GitWorkspaceVerifier().commitsSince({ cwd: repository, base: "HEAD~1" })).rejects.toThrow();
+  });
+});
+
 describe("GitWorkspaceVerifier", () => {
   it("reports the branch, cleanliness, and the commit the branch points at", async () => {
     const repository = await repositoryWithDesignDirectory();
@@ -167,6 +182,35 @@ describe("GitWorkspaceVerifier.verifyDesignDocumentOnlyChange", () => {
       .resolves.toBe(false);
     await expect(new GitWorkspaceVerifier().verifyDesignDocumentOnlyChange({ cwd: repository, base: "HEAD~1", path: "docs/design/new.md" }))
       .resolves.toBe(false);
+  });
+});
+
+describe("GitWorkspaceVerifier.changedPaths", () => {
+  async function commitFile(repository: string, path: string, content: string): Promise<void> {
+    await mkdir(join(repository, path, ".."), { recursive: true });
+    await writeFile(join(repository, path), content);
+    await git(repository, ["add", path]);
+    await git(repository, ["commit", "-m", `change ${path}`]);
+  }
+
+  it("lists every path the branch changes against the base, a rename as both paths", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const base = (await git(repository, ["rev-parse", "HEAD"])).trim();
+    await commitFile(repository, ".aidd/autopilot.json", "{}\n");
+    await commitFile(repository, "src/a b.ts", "code\n");
+    await git(repository, ["mv", "docs/design/committed.md", "docs/moved.md"]);
+    await git(repository, ["commit", "-m", "rename"]);
+
+    const paths = await new GitWorkspaceVerifier().changedPaths({ cwd: repository, base });
+
+    expect(paths.sort()).toEqual([".aidd/autopilot.json", "docs/design/committed.md", "docs/moved.md", "src/a b.ts"]);
+  });
+
+  it("throws for a base that is not a full commit id or does not resolve", async () => {
+    const repository = await repositoryWithDesignDirectory();
+
+    await expect(new GitWorkspaceVerifier().changedPaths({ cwd: repository, base: "HEAD~1" })).rejects.toThrow();
+    await expect(new GitWorkspaceVerifier().changedPaths({ cwd: repository, base: "b".repeat(40) })).rejects.toThrow();
   });
 });
 

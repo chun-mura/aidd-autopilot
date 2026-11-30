@@ -28,6 +28,10 @@ export interface ModelDataPolicy {
 
 export interface RunRecord {
   run_id: string;
+  /** Absent for an Issue run. A follow_up run adds commits to an existing autopilot pull request. */
+  kind?: "follow_up";
+  /** Present exactly when `kind` is follow_up. */
+  follow_up?: FollowUpRunState;
   state: RunState;
   state_changed_at: string;
   attempt: number;
@@ -70,6 +74,22 @@ export interface RunRecord {
   transient_failures?: number;
   /** Earliest time a retry_wait run may be relaunched (exponential backoff). */
   next_attempt_at?: string;
+}
+
+/** What a follow-up run was dispatched for, pinned when it was queued. */
+export interface FollowUpRunState {
+  pull_request: { number: number; url: string };
+  /** The Issue run that opened the pull request. */
+  origin_run_id: string;
+  /** The pull request head the run starts from. Publish pushes only if the remote branch is still here. */
+  head_sha: string;
+  trigger: {
+    /** Event ids the run took, such as `review:<id>`. Recorded here before the ledger, so a crash never loses them. */
+    event_ids: string[];
+    review_ids: number[];
+  };
+  /** Set when the pull request head moved before launch: the run started nothing and its events are given back. */
+  superseded?: true;
 }
 
 export interface RunStore {

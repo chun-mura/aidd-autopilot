@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isKnowledgeFile, KNOWLEDGE_BUNDLE_FILE, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
+import { ALWAYS_HIGH_RISK_PATHS, isKnowledgeFile, KNOWLEDGE_BUNDLE_FILE, matchesAnyPattern, matchesPattern, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
 import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
 
 /**
@@ -33,8 +33,9 @@ export interface IngestLimits {
   maxJsonBytes: number;
   wallClockMs: number;
   /**
-   * Glob-like patterns: `dir/**` (prefix) or an exact path, anchored at the repository root. A pattern whose first path
-   * component is `**` also matches the rest of the pattern below any directory. Matched case-insensitively.
+   * Glob-like patterns (matchesAnyPattern in contracts): `dir/**` (prefix) or an exact path, anchored at the repository
+   * root. A pattern whose first path component is `**` also matches the rest of the pattern below any directory.
+   * Matched case-insensitively.
    */
   autoExecPaths: readonly string[];
 }
@@ -93,6 +94,11 @@ export interface IngestOptions {
   /** Parent for the scratch repository. Production points this at tmpfs. */
   scratchDirectory?: string;
   /**
+   * The run's pinned `review_risk.high_risk_paths`. Ingest reports which of these (and ALWAYS_HIGH_RISK_PATHS) a path
+   * touched by any commit matches, so the review risk level does not depend on the agent stage's own report.
+   */
+  highRiskPaths?: readonly string[];
+  /**
    * Knowledge settings pinned in the request (Issue #30). `paths` marks which work-branch paths are knowledge files.
    * `proposal` is set only when the run may propose: it names the knowledge branch and its limits.
    */
@@ -120,6 +126,8 @@ export interface IngestReport {
   status: RunResult["status"] | null;
   tip: string | null;
   counts: { files: number; total_bytes: number; commits: number };
+  /** High-risk path rules matched by a path any commit touched, in rule order. Empty without a bundle. */
+  risk_path_matches: string[];
   limits: IngestLimits;
   knowledge?: KnowledgeReport;
 }
@@ -166,6 +174,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
   let status: RunResult["status"] | null = null;
   let tip: string | null = null;
   let counts = { files: 0, total_bytes: 0, commits: 0 };
+  let riskPathMatches: string[] = [];
   let contents = new Map<string, Buffer>();
   let knowledge: KnowledgeReport | undefined;
   const budget = new Budget(limits.wallClockMs);
@@ -176,6 +185,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       status = verified.status;
       tip = verified.tip;
       counts = { ...verified.counts, commits: verified.commits };
+      riskPathMatches = verified.riskPathMatches;
       contents = verified.contents;
       knowledge = verified.knowledge;
       if (budget.expired()) reasons.push("timeout");
@@ -194,6 +204,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       status,
       tip,
       counts,
+      risk_path_matches: riskPathMatches,
       limits,
       ...(knowledge === undefined ? {} : { knowledge }),
     };
@@ -215,6 +226,7 @@ interface Verified {
   counts: { files: number; total_bytes: number };
   contents: Map<string, Buffer>;
   knowledge?: KnowledgeReport;
+  riskPathMatches: string[];
 }
 
 async function verify(
@@ -264,6 +276,10 @@ async function verify(
   if ((runResult.status === "succeeded" || runResult.status === "split_proposed") && (!contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] === undefined)) {
     reasons.push("bundle-missing");
   }
+  // no_changes means the run added no commit, so it has nothing to publish.
+  if (runResult.status === "no_changes" && (contents.has(BUNDLE_FILE) || artifacts[BUNDLE_FILE] !== undefined)) {
+    reasons.push("bundle-unexpected");
+  }
   const eventsBytes = contents.get(EVENTS_FILE);
   if (eventsBytes !== undefined) validateEvents(eventsBytes, limits, reasons);
   if (reasons.length > 0) throw new Rejection(reasons[0]!);
@@ -274,7 +290,7 @@ async function verify(
   };
   const bundleBytes = contents.get(BUNDLE_FILE);
   if (bundleBytes === undefined) {
-    return { status: runResult.status, tip: null, commits: 0, counts, contents };
+    return { status: runResult.status, tip: null, commits: 0, counts, contents, riskPathMatches: [] };
   }
   const splitDocument = runResult.status === "split_proposed" ? runResult.artifacts.doc_path ?? "" : undefined;
   const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons, splitDocument);
@@ -285,7 +301,10 @@ async function verify(
       touched_paths: [...bundle.touched].filter((path) => isKnowledgeFile(path, options.knowledge?.paths ?? [])).sort(),
       ...await knowledgeProposal(contents.get(KNOWLEDGE_BUNDLE_FILE), runResult, options, budget, scratch),
     };
-  return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents, ...(knowledge === undefined ? {} : { knowledge }) };
+  return {
+    status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents, riskPathMatches: bundle.riskPathMatches,
+    ...(knowledge === undefined ? {} : { knowledge }),
+  };
 }
 
 /**
@@ -524,6 +543,7 @@ interface BundleVerification {
   commits: number;
   /** Every path any commit of `base..tip` touched. */
   touched: Set<string>;
+  riskPathMatches: string[];
 }
 
 async function verifyBundle(
@@ -619,7 +639,9 @@ async function verifyBundle(
       reasons.push("split-not-design-only");
     }
   }
-  return { tip, commits, touched };
+  const rules = [...new Set([...ALWAYS_HIGH_RISK_PATHS, ...(options.highRiskPaths ?? [])])];
+  const riskPathMatches = rules.filter((rule) => [...touched].some((path) => matchesPattern(path, rule)));
+  return { tip, commits, riskPathMatches, touched };
 }
 
 /** Runs git on the untrusted bundle. A timeout ends the whole run; any other failure rejects the bundle. */
@@ -650,23 +672,6 @@ export function gitPathProblem(path: string): string | undefined {
     if (component.toLowerCase().replace(/[. ]+$/, "") === ".git") return `path-escape:${path}`;
   }
   return undefined;
-}
-
-export function matchesAnyPattern(path: string, patterns: readonly string[]): boolean {
-  const lowered = path.toLowerCase();
-  return patterns.some((pattern) => {
-    const normalized = pattern.toLowerCase();
-    if (!normalized.startsWith("**/")) return matchesRootPattern(lowered, normalized);
-    // Try the rest of the pattern against the path and against every suffix that starts after a "/".
-    const rest = normalized.slice(3);
-    const segments = lowered.split("/");
-    return segments.some((_, index) => matchesRootPattern(segments.slice(index).join("/"), rest));
-  });
-}
-
-function matchesRootPattern(path: string, pattern: string): boolean {
-  if (pattern.endsWith("/**")) return path.startsWith(pattern.slice(0, -2));
-  return path === pattern;
 }
 
 /** Rejects nesting deeper than `maxDepth` by scanning brackets outside strings, before any parse. */
