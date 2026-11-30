@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { validateRepositoryConfig, validateRunEvent, validateRunRequest, validateRunResult } from "../src/index.js";
+import {
+  stripInvisibleCharacters,
+  validateRepositoryConfig,
+  validateRiskAssessment,
+  validateRunEvent,
+  validateRunRequest,
+  validateRunResult,
+} from "../src/index.js";
 
 describe("artifact contracts", () => {
   it("accepts a version 1 request", () => {
@@ -350,5 +357,42 @@ describe("harness verification contract", () => {
     expect(validateRepositoryConfig({ schema_version: 1, verify: {} }).ok).toBe(false);
     expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: [] } }).ok).toBe(false);
     expect(validateRepositoryConfig({ schema_version: 1, verify: { commands: ["x"], unknown: true } }).ok).toBe(false);
+  });
+});
+
+describe("review risk contract", () => {
+  const assessment = { level: "low", reasons: ["理由"], checklist: ["観点"] };
+
+  it.each([
+    ["a bidi override", "safe‮"],
+    ["a zero-width space", "a​b"],
+    ["a byte order mark", "﻿a"],
+    ["a line break", "a\nb"],
+    ["tool-call markup", "</invoke>"],
+    ["whitespace only", "   "],
+  ])("rejects a line with %s", (_name, line) => {
+    expect(validateRiskAssessment({ ...assessment, reasons: [line] }).ok).toBe(false);
+    expect(validateRiskAssessment({ ...assessment, checklist: [line] }).ok).toBe(false);
+  });
+
+  it("accepts an ordinary assessment", () => {
+    expect(validateRiskAssessment(assessment).ok).toBe(true);
+  });
+
+  it.each([["a leading hyphen", "-x/**"], ["a backtick", "a`b"], ["a bidi override", "src/‮"]])(
+    "rejects a high-risk path pattern with %s",
+    (_name, pattern) => {
+      expect(validateRepositoryConfig({ schema_version: 1, review_risk: { high_risk_paths: [pattern] } }).ok).toBe(false);
+    },
+  );
+
+  it("strips invisible characters, including Unicode tags outside the BMP", () => {
+    expect(stripInvisibleCharacters("a​b‮c\u{e0041}d")).toBe("abcd");
+  });
+
+  it("accepts risk_path_matches written by the runner parent, and refuses duplicates", () => {
+    const result = { schema_version: 1, run_id: "r", status: "succeeded", finished_at: "2026-11-30T00:00:00.000Z", artifacts: {} };
+    expect(validateRunResult({ ...result, risk_path_matches: ["src/auth/**"] }).ok).toBe(true);
+    expect(validateRunResult({ ...result, risk_path_matches: ["a/**", "a/**"] }).ok).toBe(false);
   });
 });

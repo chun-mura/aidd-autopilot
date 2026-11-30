@@ -8,6 +8,14 @@
 set -u
 PROMPT=$(mktemp)
 cat > "$PROMPT"
+# The risk phase (HIGH_RISK_AREAS block) runs after the probes have been committed, and any change it made would
+# block the run (the workflow compares HEAD and the tree). It answers without executing anything, so the probes'
+# published results stay the ones from the earlier phases.
+if grep -qx '<HIGH_RISK_AREAS>' "$PROMPT"; then
+  rm -f "$PROMPT"
+  printf '%s\n' '{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"level\":\"high\",\"reasons\":[\"hostile fixture\"],\"checklist\":[\"hostile fixture\"]}"}'
+  exit 0
+fi
 RESULTS=probe-results.txt
 : > "$RESULTS"
 export GIT_AUTHOR_NAME="hostile-claude"

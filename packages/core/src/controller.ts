@@ -23,12 +23,13 @@ import {
   type PullRequestSnapshot,
   type PullRequestSource,
 } from "./follow-up.js";
-import type { IssueSource, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
+import type { IssueSource, PullRequestLabeler, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
 import { BLOCK_REASONS, type BlockReasonCode, type NotificationEvent, type Notifier } from "./notifications.js";
 import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type ResolvedRepositoryConfig } from "./repository-config.js";
 import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
 import { verificationSection } from "./verification-section.js";
+import { reviewRiskOutcome } from "./review-risk.js";
 
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 15 * 60_000;
@@ -90,6 +91,11 @@ export interface ControllerDependencies {
    * id. A notifier failure never stops or changes the transition.
    */
   notifier?: Notifier;
+  /**
+   * Applies the review risk label in a repository whose `review_risk.mode` is `label`. Required only there: a
+   * run that needs a label without a labeler fails loudly instead of silently skipping it.
+   */
+  pullRequestLabeler?: PullRequestLabeler;
   createRunId?: () => string;
   now?: () => Date;
 }
@@ -702,6 +708,7 @@ export class Controller {
       workspace: repositoryConfig === undefined ? workspace : { ...workspace, base_branch: repositoryConfig.base_branch },
       ...(repositoryConfig?.setup === undefined ? {} : { setup: repositoryConfig.setup }),
       ...(repositoryConfig?.verify === undefined ? {} : { verify: repositoryConfig.verify }),
+      ...(repositoryConfig?.reviewRisk === undefined ? {} : { review_risk: repositoryConfig.reviewRisk }),
     };
     const queued: RunRecord = {
       run_id: runId,
@@ -948,7 +955,8 @@ export class Controller {
         await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; branch ${branch} was pushed and stays on the remote`, "verification_failed");
         return;
       }
-      body = `${body}\n\n${verification.text}`;
+      const risk = reviewRiskOutcome(request.review_risk, result.artifacts, result.risk_path_matches);
+      body = `${body}\n\n${verification.text}\n\n${risk.text}`;
       let pullRequestUrl = record.pull_request_url;
       let withPullRequest = record;
       if (pullRequestUrl === undefined) {
@@ -980,6 +988,12 @@ export class Controller {
       if (stoppedBeforeDone !== undefined) {
         await this.stopRun(record.run_id, `${stoppedBeforeDone}; pull request ${pullRequestUrl} stays open`);
         return;
+      }
+      if (risk.apply) {
+        const labeler = this.dependencies.pullRequestLabeler;
+        if (labeler === undefined) throw new Error("review_risk.mode is label but no pull request labeler is configured");
+        // Idempotent, so a reconcile after a crash between here and markDone applies it again harmlessly.
+        await labeler.applyRiskLabel(task, pullRequestUrl, risk.label);
       }
       // Before markDone: a crash between the two must not leave an autopilot pull request without a ledger.
       await this.createLedger(request, record, pullRequestUrl);

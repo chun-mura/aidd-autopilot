@@ -6,13 +6,12 @@
  * state (unique finding ids, URL parsing) stay only in the guards, which still run on the parsed
  * value, so a schema that accepts more than its guard is never the last check.
  */
+import { riskAssessmentSchema, toolMarkupPattern } from "@aidd-autopilot/contracts";
+
 export type JsonSchema = Record<string, unknown>;
 
-/**
- * Tool-call markup that leaked into model text, such as the closing tags of a tool call. Free text that
- * reaches a PR body, an Issue comment, or validation_summary must not carry it. Matches containsToolMarkup.
- */
-export const toolMarkupPattern = "</?(?:antml:)?(?:invoke|parameter|function_calls)\\b";
+/** Defined in contracts so the controller checks text it renders with the same pattern. Matches containsToolMarkup. */
+export { toolMarkupPattern };
 
 export function containsToolMarkup(text: string): boolean {
   return new RegExp(toolMarkupPattern).test(text);
@@ -156,6 +155,8 @@ const phaseSchemas: Record<string, JsonSchema> = {
   implement: implementSchema,
   verify: verifySchema,
   review: reviewSchema,
+  // The contract schema itself: its guard (validateRiskAssessment) and the controller use the same one.
+  risk: riskAssessmentSchema,
 };
 
 /** Maps a workflow phase such as "verify-2" or "design-review-1" onto the schema of its artifact. */

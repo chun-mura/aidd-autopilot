@@ -49,6 +49,11 @@ export class GitWorkspaceVerifier implements WorkspaceVerifier {
     return changes === `A\0${input.path}\0`;
   }
 
+  async changedPaths(input: { cwd: string; base: string }): Promise<string[]> {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(input.base)) throw new Error("base must be a full commit id");
+    const changes = await git(input.cwd, ["diff", "--name-only", "--no-renames", "-z", `${input.base}...HEAD`]);
+    return changes.split("\0").filter((path) => path.length > 0);
+  }
 }
 
 function isContainedPath(root: string, candidate: string): boolean {

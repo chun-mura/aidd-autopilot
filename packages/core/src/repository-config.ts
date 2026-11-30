@@ -26,6 +26,9 @@ export type RepositorySetup = NonNullable<RunRequest["setup"]>;
 /** The resolved harness verification pinned into the run request. Present only when the repository declares `verify`. */
 export type RepositoryVerify = NonNullable<RunRequest["verify"]>;
 
+/** The resolved review risk policy pinned into the run request. Present only when the repository declares `review_risk`. */
+export type RepositoryReviewRisk = NonNullable<RunRequest["review_risk"]>;
+
 export type ResolvedRepositoryConfig = {
   ok: true;
   base_branch: string;
@@ -37,6 +40,7 @@ export type ResolvedRepositoryConfig = {
   /** The follow-up policy narrowed by the repository. Absent when it declares none: the host policy applies. */
   follow_up?: FollowUpPolicy;
   verify?: RepositoryVerify;
+  reviewRisk?: RepositoryReviewRisk;
   /** This repository's period caps: its declared ones, else the host's for it. Absent when neither sets one. */
   budgets?: PeriodCaps;
 };
@@ -152,6 +156,10 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
   const setup = resolveSetup(declared.setup, errors);
   const verify = resolveVerify(declared.verify, errors);
   const followUp = resolveFollowUp(declared.follow_up, input.hostFollowUp ?? defaultFollowUpPolicy(hostLimits.max_usd), errors);
+  // Default shadow: the classification is shown in the pull request body, and no label is applied.
+  const reviewRisk: RepositoryReviewRisk | undefined = declared.review_risk === undefined
+    ? undefined
+    : { mode: declared.review_risk.mode ?? "shadow", high_risk_paths: [...(declared.review_risk.high_risk_paths ?? [])] };
   const budgets = resolveBudgets(declared.budgets, input.hostBudgets ?? { per_repository: {} }, hostRepositoryCaps, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
   return withBudgets({
@@ -163,6 +171,7 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
     ...(setup === undefined ? {} : { setup }),
     ...(verify === undefined ? {} : { verify }),
     ...(followUp === undefined ? {} : { follow_up: followUp }),
+    ...(reviewRisk === undefined ? {} : { reviewRisk }),
   }, budgets);
 }
 

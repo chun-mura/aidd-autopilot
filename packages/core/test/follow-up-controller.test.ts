@@ -387,12 +387,15 @@ describe("follow-up worker", () => {
   it("pins the repository's verify commands and blocks a success whose harness verification is missing", async () => {
     const verify = { commands: ["npm test"], timeout_seconds: 300 };
     const f = await dispatched({
-      repositoryConfig: () => ({ ok: true, blob_sha: "b".repeat(40), base_branch: "main", limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 }, verify }),
+      repositoryConfig: () => ({ ok: true, blob_sha: "b".repeat(40), base_branch: "main", limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 }, verify,
+        reviewRisk: { mode: "label", high_risk_paths: ["src/**"] } }),
     });
 
     await f.controller.advance(f.runId);
 
     expect(f.artifacts.requests[0]!.verify).toEqual(verify);
+    // A follow-up carries no review_risk: it runs no risk phase and applies no risk label.
+    expect(f.artifacts.requests[0]!.review_risk).toBeUndefined();
     expect(f.store.records.get(f.runId)).toMatchObject({
       state: "blocked",
       block_reason: expect.stringContaining("Harness verification did not pass"),

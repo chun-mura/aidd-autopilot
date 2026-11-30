@@ -1,3 +1,4 @@
+import { stripInvisibleCharacters } from "@aidd-autopilot/contracts";
 import { toolMarkupPattern } from "./phase-schemas.js";
 
 /**
@@ -6,13 +7,12 @@ import { toolMarkupPattern } from "./phase-schemas.js";
  * text (zero-width, bidi controls, BOM, Unicode tags) are removed, and tool-call markup is defused.
  */
 export function sanitizeUntrustedText(raw: string): string {
-  return raw
-    // CSI and OSC escape sequences, then any other escape.
+  // CSI and OSC escape sequences, then any other escape, then invisible characters (shared with the PR body text).
+  return stripInvisibleCharacters(raw
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, "")
     .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
-    .replace(/[​-‏‪-‮⁠-⁩﻿\u{e0000}-\u{e007f}]/gu, "")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, ""))
     .replace(new RegExp(toolMarkupPattern, "g"), (match) => match.replace("<", "&lt;"));
 }
 

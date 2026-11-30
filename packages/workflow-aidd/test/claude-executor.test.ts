@@ -119,6 +119,14 @@ describe("ClaudeCodeExecutor cost accounting", () => {
       "--no-session-persistence",
     ]);
   });
+
+  it("withholds Write, Edit, Skill, and Agent from a read-only phase", () => {
+    const argv = buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25, jsonSchema: summarySchema, readOnly: true });
+
+    expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--tools") + 4))
+      .toEqual(["--tools", "Read,Glob,Grep,Bash", "--allowedTools", "Read,Glob,Grep,Bash"]);
+    expect(argv).toContain("--disallowedTools");
+  });
 });
 
 const summarySchema = { type: "object", required: ["summary"] };

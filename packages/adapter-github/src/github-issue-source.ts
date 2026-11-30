@@ -1,9 +1,12 @@
-import type {
-  PullRequestPolicySource,
-  IssueContext,
-  IssueSource,
-  PullRequestInput,
-  TaskRef,
+import {
+  isRiskLabel,
+  type PullRequestPolicySource,
+  type IssueContext,
+  type IssueSource,
+  type PullRequestInput,
+  type PullRequestLabeler,
+  type RiskLabel,
+  type TaskRef,
 } from "@aidd-autopilot/core";
 import {
   OctokitGitHubTransport,
@@ -120,7 +123,17 @@ export class GitHubBranchProtection implements PullRequestPolicySource {
   }
 }
 
-export class GitHubIssueSource implements IssueSource {
+/** Created once per repository when missing. The description says what the label is not. */
+const RISK_LABEL_DEFINITIONS: Record<RiskLabel, { color: string; description: string }> = {
+  "aidd:risk-low": { color: "0e8a16", description: "aidd-autopilot: low review risk (routing only, not an approval)" },
+  "aidd:risk-high": { color: "b60205", description: "aidd-autopilot: high review risk (routing only, not an approval)" },
+};
+
+interface GitHubLabel {
+  name: string;
+}
+
+export class GitHubIssueSource implements IssueSource, PullRequestLabeler {
   private readonly repositories: readonly string[];
   private readonly transport: GitHubTransport;
 
@@ -281,6 +294,45 @@ export class GitHubIssueSource implements IssueSource {
     return created.html_url;
   }
 
+  /**
+   * Adds one review risk label to a pull request of the task's repository. Only RISK_LABELS are accepted. The label is
+   * created when the repository lacks it (a concurrent creation is accepted when the label is there afterwards), and
+   * adding a label the pull request already has changes nothing, so a retry is harmless. Needs Issues write only.
+   */
+  async applyRiskLabel(task: TaskRef, pullRequestUrl: string, label: RiskLabel): Promise<void> {
+    if (!isRiskLabel(label)) throw new Error(`Refusing to apply a label outside the review risk allowlist: ${String(label)}`);
+    const { owner, repo } = this.taskRepository(task);
+    const issueNumber = pullRequestNumber(pullRequestUrl, owner, repo);
+    if (!await this.hasLabel(owner, repo, label)) {
+      try {
+        await this.transport.request<GitHubLabel>({
+          method: "POST",
+          path: "/repos/{owner}/{repo}/labels",
+          parameters: { owner, repo, name: label, ...RISK_LABEL_DEFINITIONS[label] },
+        });
+      } catch (error: unknown) {
+        if (!await this.hasLabel(owner, repo, label)) throw error;
+      }
+    }
+    await this.transport.request<GitHubLabel[]>({
+      method: "POST",
+      path: "/repos/{owner}/{repo}/issues/{issue_number}/labels",
+      parameters: { owner, repo, issue_number: issueNumber, labels: [label] },
+    });
+  }
+
+  private async hasLabel(owner: string, repo: string, label: string): Promise<boolean> {
+    for (let page = 1; ; page += 1) {
+      const labels = await this.transport.request<GitHubLabel[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/labels",
+        parameters: { owner, repo, per_page: 100, page },
+      });
+      if (labels.some((existing) => existing.name.toLowerCase() === label.toLowerCase())) return true;
+      if (labels.length < 100) return false;
+    }
+  }
+
   async markDone(task: TaskRef, pullRequestUrl: string, idempotencyKey: string): Promise<void> {
     const marker = stateMarker(idempotencyKey, "done");
     await this.postStateComment(task, `Pull request: ${pullRequestUrl}\n\n${AGENT_MARKER} ${marker}`, marker);
@@ -364,6 +416,15 @@ function classicRequiresPullRequestsWithoutBypass(value: unknown): boolean {
   if (!isRecord(allowances)) return false;
   return [allowances.users, allowances.teams, allowances.apps]
     .every((actors) => Array.isArray(actors) && actors.length === 0);
+}
+
+/** The number of a pull request URL in the given repository. Any other URL is refused, so no other Issue is labeled. */
+function pullRequestNumber(url: string, owner: string, repo: string): number {
+  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/([1-9][0-9]{0,9})$/.exec(url);
+  if (match === null || match[1]!.toLowerCase() !== owner.toLowerCase() || match[2]!.toLowerCase() !== repo.toLowerCase()) {
+    throw new Error(`Not a pull request of ${owner}/${repo}: ${url}`);
+  }
+  return Number(match[3]);
 }
 
 function labelName(label: string | { name?: string }): string | undefined {
