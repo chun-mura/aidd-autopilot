@@ -1,0 +1,23 @@
+#!/bin/sh
+# Test double for the claude CLI (Issue #30). Like fake-claude, it makes one empty commit per working phase and
+# answers with a generic object. The knowledge phase (KNOWLEDGE_SETTINGS block) and the risk phase
+# (HIGH_RISK_AREAS block) are read-only and make no commit; the knowledge phase answers with one proposal that
+# appends to CLAUDE.md, citing verify-1. It never contacts a model.
+set -eu
+prompt=$(cat)
+export GIT_AUTHOR_NAME="knowledge-claude"
+export GIT_AUTHOR_EMAIL="knowledge-claude@example.invalid"
+export GIT_COMMITTER_NAME="knowledge-claude"
+export GIT_COMMITTER_EMAIL="knowledge-claude@example.invalid"
+if printf '%s\n' "$prompt" | grep -q '^<KNOWLEDGE_SETTINGS>'; then
+  cat <<'EOF'
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"proposals\":[{\"path\":\"CLAUDE.md\",\"rationale\":\"fixture: verify needed the drill command\",\"evidence\":[\"verify-1\"],\"change\":\"## 検証\\n- ドリルでは make drill を使う\"}],\"summary\":\"検証のコマンドを CLAUDE.md に足す (fixture)\"}"}
+EOF
+  exit 0
+fi
+if ! printf '%s\n' "$prompt" | grep -qx '<HIGH_RISK_AREAS>'; then
+  git -c core.hooksPath=/dev/null commit --allow-empty -q -m "knowledge claude phase"
+fi
+cat <<'EOF'
+{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"{\"ambiguous\":false,\"questions\":[],\"size\":\"S\",\"needs_design\":false,\"design_reason\":\"fake\",\"summary\":\"fake\",\"status\":\"pass\",\"details\":\"fake verification\",\"checks\":[\"fake\"],\"findings\":[],\"pr\":{\"title\":\"Fake pull request\",\"body\":\"Fake body\"}}"}
+EOF
