@@ -227,7 +227,8 @@ triage の L だけでは止めない (設計を実施させ、分割の要否�
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
 - 各 Claude 呼び出しには残予算を `--max-budget-usd` として渡す。残予算が0なら呼び出さない。
   呼び出しは `acceptEdits` permission mode で行い、使えるツールを `--tools` で
-  Read・Write・Edit・Glob・Grep・Bash・Skill・Agent に限る (`--allowedTools` は許可の確認を省くだけで、ツールを絞らない)
+  Read・Write・Edit・Glob・Grep・Bash・Skill・Agent に限る (`--allowedTools` は許可の確認を省くだけで、ツールを絞らない)。
+  知見の phase だけは Read・Glob・Grep・Skill に限る
 
 ### コマンド
 
@@ -449,6 +450,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
 | notifications.webhook_url_file | (なし) | Webhook の URL を1行で置いたファイルの絶対パス。書くと通知が有効になる。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は送信のときに検査する。詳細は [通知 (Webhook)](#通知-webhook) |
+| knowledge_proposals | false | `true` で知見の提案 (リポジトリの `knowledge.enabled` と両方が要る) を有効にする。詳細は [知見の提案 (knowledge)](#知見の提案-knowledge) |
 | notifications.events | 全イベント | 送るイベントの配列 (`needs_info`・`blocked`・`pull_request_created`・`split_proposed`・`emergency_stop`・`emergency_resume`・`budget_cap_reached`)。書くと、その種類だけを送る |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
@@ -472,6 +474,12 @@ config.json の値で動く。
 | setup.timeout_seconds | | deps stage の実行時間上限。既定 900。900 を超える値は不正 |
 | verify.commands | | ハーネス検証のコマンド (文字列の配列、1〜20件、各1000文字以内、制御文字は不可)。例: `["npm run lint", "npm run typecheck", "npm test"]`。`verify` を書くなら必須 |
 | verify.timeout_seconds | | ハーネス検証のコマンド1件ごとの実行時間上限。既定 900。900 を超える値は不正。残りの実行時間がこれより短ければ、そちらで打ち切る |
+| knowledge.enabled | | `true` で、成功した run の知見を知識ファイルへの別 PR として提案する。既定 `false`。config.json の `knowledge_proposals` も `true` のときだけ動く |
+| knowledge.paths | | 知識ファイルの置き場 (1〜20件)。`CLAUDE.md`・`AGENTS.md`・`docs/` 配下の `.md` か `docs/<dir>/**`。既定 `["CLAUDE.md", "AGENTS.md"]`。`.claude/`・`.github/`・`.aidd/`・`..`・絶対パスなどは不正 |
+| knowledge.max_added_lines | | 1回の提案で足せる行数 (1〜200、既定 40) |
+| knowledge.max_bytes | | 1回の提案で足せるバイト数 (1〜16384、既定 4096) |
+| knowledge.max_usd | | 知見の phase の予算 (USD)。既定 0.5 (config.json の `max_usd_per_task` の 20% がそれより小さければその値)。20% を超える値は不正 |
+| knowledge.max_open_pull_requests | | open の `aidd:knowledge` PR がこの数 (1〜3、既定 1) 以上なら、新しい run は提案しない |
 
 - `setup` は deps stage だけに効く。秘密は渡さず、network は `config/egress/deps.txt` の依存レジストリだけ。
   runner image には python3・pip・venv と Go (`GOTOOLCHAIN=local`) が入っている
@@ -522,6 +530,40 @@ config.json の値で動く。
   `harness_verification` が宣言と合わない、または最後の実行が全コマンド成功でなければ、run の結果が succeeded でも PR を作らずに止める
 - `verify` を書かないリポジトリは、今までどおりモデルが検証を判定する。PR 本文の「## 検証」節には、ハーネス検証が宣言されていないことを書く
 - コマンドは作業ツリーを書き換えないこと。未追跡の生成物が残ると、レビュー後の clean 検査で `workspace_not_ready` になる
+
+### 知見の提案 (knowledge)
+
+run は毎回まっさらな状態で始まる。前の run で分かったこと (落とし穴、繰り返し指摘されたこと) は、対象リポジトリの
+知識ファイル (`CLAUDE.md`・`AGENTS.md`・`docs/`) に、人のレビューを通した PR として入れる。リポジトリの外には貯めない。
+設計は `docs/superpowers/specs/2026-11-30-knowledge-proposals-design.md`。
+
+- 有効にする条件: リポジトリの `knowledge.enabled` と config.json の `knowledge_proposals` の両方が `true`。
+  dispatch の時点でそのリポジトリの open の `aidd:knowledge` PR が `knowledge.max_open_pull_requests` 以上なら、その run は提案しない。
+  設定は run request の `knowledge` に固定され、retry も同じ値を使う
+- いつ動くか: Issue の run が `succeeded` になる直前 (review の後) だけ。`needs_info`・`blocked`・`split_proposed` では動かない。
+  shadow mode では動かない
+- 抽出: workflow は aidd の `aidd:knowledge-proposal` を1回起動させ、その JSON (`proposals` と `summary`) を検査する。
+  何を知見とするかは aidd が持つ。この phase のモデルは読むツール (Read・Glob・Grep・Skill) しか使えず、ファイルの編集も
+  commit もできない。予算は run の残りと `knowledge.max_usd` の小さい方
+- 書き込み: 提案の置き場・根拠の id・量の上限を検査し、aidd の見出しの規則で base commit の知識ファイルに追記して、
+  `aidd/<作業の branch>-knowledge` に commit する。作業の branch とは別の、base commit から作る branch で、作業の branch と HEAD は変えない。
+  提案0件・検査に通らない・予算不足・モデルの失敗はどれも、成果物 `knowledge_skipped` に理由を残すだけで、作業の結果は変えない
+- 検査: ingest は知見の branch の thin bundle (`knowledge.bundle`) を、作業の branch を検証した同じリポジトリで検査する。
+  `base..tip` のどの commit も `knowledge.paths` に合う通常の `.md` ファイルの追加・変更だけで (削除・rename・symlink・
+  自動実行される path は拒否)、足した行とバイトが上限以内であること。外れたら知見の branch だけを捨て (`knowledge_rejected`)、
+  作業の branch はそのまま publish する
+- publish: publish stage が作業の branch、続けて知見の branch を同じ runner token で push する。知見の push の失敗は作業の結果を変えない
+- PR: controller は作業の PR を作ったあと、`markDone` の前に知見の PR (`知見: #<番号>`、ラベル `aidd:knowledge`) を作る。
+  本文は固定の書式で、冒頭に「この PR は次の run から読まれる指示を変えます。自動ではマージされません。…」を置き、元の Issue と
+  作業の PR、変更したファイルと行数 (ingest が数えたもの) を書く。モデルの要約は 2000 文字に切り、`@` をメンションとして効かない形にし、
+  `<` を無害化して引用にする。知見の PR の作成に失敗したら、作業の PR に一度だけコメントで知らせ、run は `succeeded` にする
+- 作業の PR が `knowledge.paths` の知識ファイルに触れている場合 (ingest が数える)、controller は作業の PR 本文の末尾に
+  「この PR は知識ファイル (<path>) を変更しています。次の run からの指示が変わります」を足す。拒否はしない
+- 人のレビュー: autopilot は approve もマージもしない。知見の PR の base は作業の PR と同じ base branch で、release gate が
+  「PR 必須」の ruleset を確かめている。**base branch の ruleset で必須の承認数を 1 以上にすること** (release gate は承認数までは見ない)
+- 次の run で効く経路: agent stage の Claude Code は workspace を cwd にし、project の設定の読み込みを止めていないので、
+  マージされた `CLAUDE.md`・`AGENTS.md` を読む
+- controller の GitHub App の権限は今のまま (Pull requests・Issues の Read and write でラベルとコメントを付ける)
 
 ## 実行の境界 (staged runner)
 
@@ -701,7 +743,7 @@ CI が確かめること:
   削除・追加・変更はすべて失敗になる (`tests/e2e/check-vendor.test.ts`)
 - `scripts/check-home-paths.sh` (追跡しているファイルに `/Users/<名前>`・`/home/<名前>`・`-Users-<名前>-` の形が無いこと。名前の後の `/` の有無は問わない)。
   手元でも同じコマンドで実行できる。伏せ字 (`<USER>`・`$USER` など)・`~`・個人でない名前 (`user`・`runner`・image のアカウントなど) は許し、
-  第三者の写しである `image/vendor/superpowers` は見ない。作業ツリーではなく index (ステージした内容) を読むので、
+  pin した upstream の写しである `image/vendor/superpowers` と `image/vendor/aidd` は見ない (aidd は自分のリポジトリで同じ検査をしている)。作業ツリーではなく index (ステージした内容) を読むので、
   手元ではステージしていない変更は見ない。バイナリとシンボリックリンクの参照先も検査し、検査できないときは
   0 ではなく 2 で終わる (`tests/e2e/check-home-paths.test.ts`)
 

@@ -17,6 +17,7 @@ export type {
   PullRequestPolicySource,
   IssueContext,
   IssueSource,
+  KnowledgePullRequestSource,
   LaunchedRun,
   PullRequestInput,
   RunArtifacts,
@@ -37,5 +38,7 @@ export {
   type RepositoryConfigSnapshot,
   type RepositoryConfigSource,
   type RepositoryVerify,
+  type RepositoryKnowledge,
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";
+export { KNOWLEDGE_LABEL } from "./knowledge-pull-request.js";

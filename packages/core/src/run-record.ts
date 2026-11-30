@@ -47,6 +47,8 @@ export interface RunRecord {
   /** Egress proxy denials across the run's stages, from the result's egress-denials artifact. Absent until a result is recorded. */
   egress_denied_count?: number;
   pull_request_url?: string;
+  /** The knowledge proposal's pull request (Issue #30), or why it could not be opened (the work pull request was told). */
+  knowledge_pull_request?: { url: string } | { error: string };
   runner_cleanup_completed?: boolean;
   /** Approval in force when this run was dispatched. Retries keep the original approval. */
   model_data_policy?: ModelDataPolicy;

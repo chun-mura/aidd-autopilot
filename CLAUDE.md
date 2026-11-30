@@ -137,6 +137,12 @@ migration commit and restore its pinned image/configuration as a reviewed deploy
   label, and counts the leftovers afterwards.
 - Workspaces are isolated per run. The workspace is a fixed copy of the base commit, transferred as
   a git bundle, and the host never runs git inside the source workspace.
+- A knowledge proposal (Issue #30) is a separate branch, `<work branch>-knowledge`, made from the base commit by the
+  workflow code (the knowledge phase has read-only tools). Ingest verifies its thin bundle on its own: every commit of
+  `base..tip` may only add or modify regular `.md` files within the pinned `knowledge.paths`, within the line and byte
+  limits. A rejected proposal or a failed knowledge push drops only the proposal; the work branch's outcome never
+  changes. The controller opens the `aidd:knowledge` pull request after the work pull request and before the done mark,
+  under the same emergency-stop checks, and never approves or merges it.
 - A repository's `.aidd/autopilot.json` is read only from its default branch, once per tick, and its resolved base
   branch and limits are pinned into the request and RunRecord. A repository may narrow the host limits, never widen them.
 - Declared `verify.commands` are run by the workflow itself in the agent stage, never by the model. The model token is

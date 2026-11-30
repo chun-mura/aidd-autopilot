@@ -70,6 +70,8 @@ export interface ControllerConfig {
   maxConcurrentRuns: number;
   /** Absent when no notification is configured. */
   notifications?: NotificationsConfig;
+  /** Host switch for knowledge proposals (Issue #30). A repository's `knowledge.enabled` is needed as well. */
+  knowledgeProposals?: boolean;
   limits: {
     max_usd: number;
     max_wall_clock_seconds: number;
@@ -110,6 +112,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "max_attempts",
   "max_concurrent_runs",
   "notifications",
+  "knowledge_proposals",
 ]);
 
 export async function loadConfig(path: string): Promise<ControllerConfig> {
@@ -186,6 +189,7 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
     maxArtifactFiles: optionalPositiveInteger(value.max_artifact_files, 2000, "max_artifact_files"),
     ingestTimeoutSeconds: optionalPositiveInteger(value.ingest_timeout_seconds, 120, "ingest_timeout_seconds"),
     maxConcurrentRuns: optionalPositiveInteger(value.max_concurrent_runs, 1, "max_concurrent_runs"),
+    knowledgeProposals: optionalBoolean(value.knowledge_proposals, "knowledge_proposals"),
     ...(notifications === undefined ? {} : { notifications }),
     limits: {
       max_usd: optionalNonNegativeNumber(value.max_usd_per_task, 10, "max_usd_per_task"),
@@ -424,6 +428,12 @@ function egressAllowlistStages(value: unknown): EgressAllowlist {
     stages[stage] = [...new Set(domains as string[])];
   }
   return stages;
+}
+
+function optionalBoolean(value: unknown, name: string): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") throw new Error(`${name} must be a boolean`);
+  return value;
 }
 
 function notificationsConfig(value: unknown): NotificationsConfig | undefined {

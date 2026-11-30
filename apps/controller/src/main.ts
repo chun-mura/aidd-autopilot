@@ -315,6 +315,8 @@ export function composeController(config: ControllerConfig, shadowMode = false):
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
     ...(notifier === undefined ? {} : { notifier }),
+    // A shadow run never publishes, so it never proposes knowledge either.
+    ...(shadowMode ? {} : { knowledge: { enabled: config.knowledgeProposals === true, pullRequests: productionIssue } }),
     issue,
     runner,
     store: new FileRunStore(stateDirectory),

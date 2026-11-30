@@ -42,6 +42,19 @@ export interface IssueSource {
   markSplitProposed(task: TaskRef, comment: string, idempotencyKey: string): Promise<void>;
 }
 
+/**
+ * GitHub operations for knowledge proposals (Issue #30). Kept apart from IssueSource: a controller without it never
+ * proposes knowledge. It only reads and opens pull requests and comments; it never approves or merges.
+ */
+export interface KnowledgePullRequestSource {
+  /** Open pull requests of the repository that carry the aidd:knowledge label. */
+  countOpenKnowledgePullRequests(repository: string): Promise<number>;
+  /** Opens the pull request with the aidd:knowledge label, idempotently by `idempotency_key` like publishPullRequest. */
+  publishKnowledgePullRequest(task: TaskRef, input: PullRequestInput): Promise<string>;
+  /** Comments on a pull request of the task's repository once per idempotency key. */
+  commentOnPullRequest(task: TaskRef, pullRequestUrl: string, body: string, idempotencyKey: string): Promise<void>;
+}
+
 export type SplitTrigger = "review" | "size_label";
 
 /**
