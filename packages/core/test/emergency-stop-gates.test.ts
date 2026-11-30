@@ -16,6 +16,11 @@ import {
   type TaskRef,
 } from "../src/index.js";
 
+/** One in-process tick: dispatch at most one run, then run it the way its worker would. */
+async function tick(controller: Controller, records: readonly RunRecord[] = []): Promise<void> {
+  for (const runId of await controller.dispatch({ records, owned: new Set(), maxConcurrentRuns: 1 })) await controller.advance(runId);
+}
+
 // The emergency-stop gates inside the controller. The stop marker can appear at any point between the
 // start of a tick and the publication of a result, so every gate is checked at the point where its
 // side effect happens, not only once at the start of the tick.
@@ -96,7 +101,7 @@ describe("emergency stop gates in the controller", () => {
       return { title: "t", body: "b", comments: [] };
     });
 
-    await controller.tick();
+    await tick(controller);
 
     expect(fetch).toHaveBeenCalled();
     expect(runner.launches).toBe(0);
@@ -114,7 +119,7 @@ describe("emergency stop gates in the controller", () => {
       return FakeRunnerLauncher.prototype.collect.call(runner, run);
     });
 
-    await controller.tick();
+    await tick(controller);
 
     expect(collect).toHaveBeenCalled();
     expect(issue.calls).not.toContain("publishPullRequest");
@@ -133,7 +138,7 @@ describe("emergency stop gates in the controller", () => {
       return QueuedIssue.prototype.publishPullRequest.call(issue, taskRef, input);
     });
 
-    await controller.tick();
+    await tick(controller);
 
     expect(publish).toHaveBeenCalled();
     expect(issue.calls).not.toContain("markDone");
@@ -152,7 +157,7 @@ describe("emergency stop gates in the controller", () => {
       throw new Error("Docker daemon unavailable");
     });
 
-    await expect(controller.tick()).resolves.toBeUndefined();
+    await expect(tick(controller)).resolves.toBeUndefined();
 
     expect(issue.blocked).toEqual([{ message: REASON, idempotencyKey: "run-1" }]);
     expect(store.records.get("run-1")).toMatchObject({ state: "blocked", runner_cleanup_completed: true });

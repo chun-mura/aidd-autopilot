@@ -40,6 +40,15 @@ export interface ControllerDependencies {
   now?: () => Date;
 }
 
+export interface DispatchInput {
+  /** Every readable RunRecord. */
+  records: readonly RunRecord[];
+  /** Run ids that a live worker owns right now. */
+  owned: ReadonlySet<string>;
+  /** Host bound on runs holding a slot at once. */
+  maxConcurrentRuns: number;
+}
+
 export class Controller {
   private readonly createRunId: () => string;
   private readonly now: () => Date;
@@ -49,12 +58,96 @@ export class Controller {
     this.now = dependencies.now ?? (() => new Date());
   }
 
-  async tick(): Promise<void> {
+  /**
+   * Chooses what to start now and records it, without starting a container. Due retry_wait runs come first
+   * (earliest `next_attempt_at` first), then answered needs-info Issues, then queued Issues in the order the
+   * source lists them (oldest first). A run holds a slot while it is queued, starting, running, or collecting,
+   * or while a live worker owns it. An Issue that still has an unfinished run is never dispatched again.
+   *
+   * Returns the run ids to hand to workers. A retry_wait run is returned unchanged: its worker relaunches it.
+   * An Issue gets a new RunRecord in the `queued` state. The caller serializes calls (the tick lock), so two
+   * dispatches never decide from the same records.
+   */
+  async dispatch(input: DispatchInput): Promise<string[]> {
     await this.blockSizeConflicts();
-    const resumable = (await this.dependencies.issue.listResumable())[0];
-    const task = resumable ?? (await this.dependencies.issue.listQueued())[0];
-    if (task === undefined) return;
+    const dispatched: string[] = [];
+    const activeByRepository = new Map<string, number>();
+    let free = input.maxConcurrentRuns;
+    const unfinishedIssues = new Set<string>();
+    for (const record of input.records) {
+      const task = record.request?.task;
+      if (task !== undefined && !isTerminalState(record.state)) unfinishedIssues.add(issueKey(task));
+      if (!holdsSlot(record, input.owned)) continue;
+      free -= 1;
+      if (task !== undefined) activeByRepository.set(task.repository, (activeByRepository.get(task.repository) ?? 0) + 1);
+    }
+    const fits = (repository: string): boolean => (activeByRepository.get(repository) ?? 0) < this.repositoryBound(repository);
+    const take = (repository: string): void => {
+      free -= 1;
+      activeByRepository.set(repository, (activeByRepository.get(repository) ?? 0) + 1);
+    };
 
+    const now = this.now().getTime();
+    const dueRetries = input.records
+      .filter((record) => record.state === "retry_wait" && record.request !== undefined && !input.owned.has(record.run_id)
+        && (record.next_attempt_at === undefined || Date.parse(record.next_attempt_at) <= now))
+      .sort((first, second) => (first.next_attempt_at ?? first.state_changed_at).localeCompare(second.next_attempt_at ?? second.state_changed_at));
+    for (const record of dueRetries) {
+      if (free <= 0) return dispatched;
+      const repository = record.request!.task.repository;
+      if (!fits(repository)) continue;
+      take(repository);
+      dispatched.push(record.run_id);
+    }
+
+    for (const resumed of [true, false]) {
+      if (free <= 0) return dispatched;
+      const tasks = resumed ? await this.dependencies.issue.listResumable() : await this.dependencies.issue.listQueued();
+      for (const task of tasks) {
+        if (free <= 0) return dispatched;
+        if (unfinishedIssues.has(issueKey(task)) || !fits(task.repository)) continue;
+        const runId = await this.dispatchIssue(task, resumed);
+        if (runId === undefined) continue;
+        unfinishedIssues.add(issueKey(task));
+        take(task.repository);
+        dispatched.push(runId);
+      }
+    }
+    return dispatched;
+  }
+
+  /**
+   * Runs one run as far as it goes, for the worker that owns it. A queued run is launched, a retry_wait run is
+   * retried, and any other run is reconciled (this is how a run whose worker died is adopted).
+   */
+  async advance(runId: string): Promise<void> {
+    const record = await this.dependencies.store.load(runId);
+    if (record === undefined || record.request === undefined) throw new Error(`Run record not found: ${runId}`);
+    if (record.state === "retry_wait") {
+      await this.retry(runId);
+      return;
+    }
+    // Another worker or a stop finished this run before this worker took its lock. Nothing is left to do.
+    if (isTerminalState(record.state) && record.runner_cleanup_completed !== false && record.pending_notice === undefined) return;
+    if (record.state !== "queued" || record.pending_notice !== undefined) {
+      await this.reconcile(runId);
+      return;
+    }
+    // Starting is durable before the request file or any container exists. A worker that dies after this
+    // point leaves a starting run, which reconcile blocks: whether a container started is then unknown.
+    const starting: RunRecord = transition(record, { type: "launch_requested" }, this.now());
+    await this.dependencies.store.save(starting);
+    const requestPath = await this.dependencies.artifacts.writeRequest(record.request);
+    await this.launch(record.request.task, starting, requestPath, true);
+  }
+
+  private repositoryBound(repository: string): number {
+    const resolution = this.dependencies.repositoryConfig?.(repository);
+    return resolution?.ok === true && resolution.max_concurrent_runs !== undefined ? resolution.max_concurrent_runs : Number.POSITIVE_INFINITY;
+  }
+
+  /** Records one Issue as dispatched, or blocks it. Returns the new run id, or undefined when the Issue was blocked. */
+  private async dispatchIssue(task: TaskRef, resumed: boolean): Promise<string | undefined> {
     const policy = this.dependencies.modelDataPolicy(task.repository);
     if (policy === undefined) throw new Error(`Dispatch refused: no model data policy for ${task.repository}`);
     const repositoryConfig = this.dependencies.repositoryConfig?.(task.repository);
@@ -67,21 +160,21 @@ export class Controller {
         `Repository configuration ${REPOSITORY_CONFIG_PATH} on the default branch is invalid. Fix it on the default branch, then requeue.\n\n\`\`\`text\n${errorText}\n\`\`\``,
         `repository-config:${task.repository}:${task.issue_number}:${repositoryConfig.blob_sha ?? "none"}:${errorDigest}`,
       );
-      return;
+      return undefined;
     }
     const context = await this.dependencies.issue.fetchContext(task);
-    if (resumable !== undefined) {
+    if (resumed) {
       if (await this.dependencies.issue.questionRoundCount(task) >= 2) {
         await this.dependencies.issue.markBlocked(
           task,
           "Question round limit exhausted; clarify the requirements before requeueing",
           `question-limit:${task.repository}:${task.issue_number}`,
         );
-        return;
+        return undefined;
       }
       await this.dependencies.issue.markQueued(task);
     }
-    await this.start(task, context, 0, true, policy, repositoryConfig);
+    return this.recordQueued(task, context, policy, repositoryConfig);
   }
 
   /**
@@ -191,14 +284,13 @@ export class Controller {
     await this.launch(record.request.task, starting, requestPath, false);
   }
 
-  private async start(
+  /** Saves the dispatched run as `queued`. Nothing is started until its worker advances it. */
+  private async recordQueued(
     task: TaskRef,
     context: RunRequest["issue_context"],
-    attempt: number,
-    markRunning: boolean,
     modelDataPolicy: ModelDataPolicy,
     repositoryConfig: ResolvedRepositoryConfig | undefined,
-  ): Promise<void> {
+  ): Promise<string> {
     const runId = this.createRunId();
     const startedAt = this.now().toISOString();
     const limits = repositoryConfig?.limits ?? this.dependencies.limits;
@@ -213,12 +305,11 @@ export class Controller {
       workspace: repositoryConfig === undefined ? workspace : { ...workspace, base_branch: repositoryConfig.base_branch },
       ...(repositoryConfig?.setup === undefined ? {} : { setup: repositoryConfig.setup }),
     };
-    const requestPath = await this.dependencies.artifacts.writeRequest(request);
-    const starting: RunRecord = {
+    const queued: RunRecord = {
       run_id: runId,
-      state: "starting",
+      state: "queued",
       state_changed_at: startedAt,
-      attempt,
+      attempt: 0,
       workflow: this.dependencies.workflow,
       runner_image_digest: this.dependencies.runnerImageDigest,
       ...(this.dependencies.proxyImageDigest === undefined ? {} : { proxy_image_digest: this.dependencies.proxyImageDigest }),
@@ -234,8 +325,8 @@ export class Controller {
         ? {}
         : { repository_config: { blob_sha: repositoryConfig.blob_sha, base_branch: repositoryConfig.base_branch } }),
     };
-    await this.dependencies.store.save(starting);
-    await this.launch(task, starting, requestPath, markRunning);
+    await this.dependencies.store.save(queued);
+    return runId;
   }
 
   private async launch(task: TaskRef, starting: RunRecord, requestPath: string, markRunning: boolean): Promise<void> {
@@ -598,6 +689,16 @@ function parseQuestions(value: string): string[] {
 
 function errorMessage(prefix: string, error: unknown): string {
   return error instanceof Error ? `${prefix}: ${error.message}` : prefix;
+}
+
+function issueKey(task: TaskRef): string {
+  return JSON.stringify([task.provider, task.repository, task.issue_number]);
+}
+
+/** Containers are in use, or about to be, for a run in these states, and for any run a worker owns. */
+function holdsSlot(record: RunRecord, owned: ReadonlySet<string>): boolean {
+  return record.state === "queued" || record.state === "starting" || record.state === "running" || record.state === "collecting"
+    || owned.has(record.run_id);
 }
 
 function isTerminalState(state: RunRecord["state"]): boolean {

@@ -185,6 +185,8 @@ export const repositoryConfigSchema = {
         max_wall_clock_seconds: { type: "integer", minimum: 1 },
         max_attempts: { type: "integer", minimum: 1 },
         max_usd_by_size: maxUsdBySize,
+        /** Runs of this repository that may hold a slot at once. Not a per-task limit, so it never enters a request. */
+        max_concurrent_runs: { type: "integer", minimum: 1 },
       },
     },
     setup: {

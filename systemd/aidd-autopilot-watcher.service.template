@@ -4,4 +4,6 @@ Description=aidd-autopilot controller tick
 [Service]
 Type=oneshot
 ExecStart=__EXEC_START__
+# The tick starts a detached run-worker per run. Only the tick is stopped when it exits; the workers finish their runs.
+KillMode=process
 Environment="PATH=__PATH__"

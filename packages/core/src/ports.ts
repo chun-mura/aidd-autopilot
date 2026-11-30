@@ -24,9 +24,11 @@ export interface PullRequestInput {
 }
 
 export interface IssueSource {
+  /** Queued Issues, oldest first across every repository. Dispatch fills its slots in this order. */
   listQueued(): Promise<TaskRef[]>;
   /** Queued Issues whose size labels conflict. They are never dispatched; the controller blocks them. Listing is read-only. */
   listSizeConflicts(): Promise<TaskRef[]>;
+  /** needs-info Issues with a trusted answer, oldest first. They are dispatched before queued Issues. */
   listResumable(): Promise<TaskRef[]>;
   questionRoundCount(task: TaskRef): Promise<number>;
   fetchContext(task: TaskRef): Promise<IssueContext>;

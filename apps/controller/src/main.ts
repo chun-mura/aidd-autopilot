@@ -4,7 +4,7 @@ import { constants, readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   Controller,
@@ -28,9 +28,11 @@ import {
   PREPARED_INPUT_DIRECTORY,
   StagedDockerRunner,
   countLabeledRunResources,
+  readDockerHostResources,
   removeRunContainers,
   resourceRunId,
   type DockerOptions,
+  type HostResources,
 } from "@aidd-autopilot/platform-docker";
 import { controllerArtifactLimits, loadConfig, readGitHubAppPrivateKey, type ControllerConfig, type EgressAllowlist } from "./config.js";
 import { withProcessLock, type ProcessLockOptions } from "./process-lock.js";
@@ -41,6 +43,7 @@ import { pruneTerminalRuns } from "./prune.js";
 import { buildRunReport, parseReportArguments, renderRunReportMarkdown } from "./run-report.js";
 import { loadReportRuns } from "./run-report-source.js";
 import { workspacePathFor } from "./run-paths.js";
+import { assertRunId, isRunLockHeld, reportWorkerHandshake, runLockPath, spawnDetachedWorker, withRunLock, workerLogPath } from "./run-worker.js";
 import {
   activeEmergencyStopMessage,
   emergencyStopMessage,
@@ -290,6 +293,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     new GitHubRepositoryConfigSource({ token: controllerToken }),
     config.repositories,
     config.limits,
+    config.maxConcurrentRuns,
   );
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
@@ -328,9 +332,20 @@ export interface CliDependencies {
   lockPollMs?: number;
   /** Dispatch-time image check. Defaults to the local Docker inspection of both pinned images. */
   verifyImages?: (config: ControllerConfig) => Promise<void>;
-  /** Test seam for stop: runs at each wait iteration, after the tick-lock attempt and before the marker re-write. */
+  /** Test seam for stop: runs at each pass made without the tick lock, before the marker re-write. */
   stopHooks?: { onWaitIteration?: () => Promise<void> };
+  /**
+   * How tick hands a run to its worker. "detached" (the tick default) spawns a `run-worker` process and
+   * returns once it holds the run lock. "inline" (the dry-run default) runs the worker to the end in this
+   * process, under the same run lock. A function replaces both, for tests.
+   */
+  workers?: "detached" | "inline" | ((runId: string) => Promise<void>);
+  /** The Docker host's CPUs and memory for the dispatch capacity check. Defaults to `docker info`. */
+  hostResources?: (config: ControllerConfig) => Promise<HostResources>;
 }
+
+/** The bundled entry point. A spawned worker runs the same file the tick runs. */
+const CONTROLLER_ENTRYPOINT = fileURLToPath(import.meta.url);
 
 const DEFAULT_LOCK_WAIT_MS = 30_000;
 const LOCK_POLL_MS = 250;
@@ -348,12 +363,23 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
   if (command === "prune" && prune === undefined) return usage(stderr);
   const report = command === "report" ? parseReportArguments(arguments_.slice(1), (dependencies.now ?? (() => new Date()))()) : undefined;
   if (command === "report" && report === undefined) return usage(stderr);
+  const workerRunId = command === "run-worker" ? parseRunId(arguments_.slice(1)) : undefined;
+  if (command === "run-worker" && workerRunId === undefined) return usage(stderr);
   const waitOptions = { timeoutMs: dependencies.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, pollMs: dependencies.lockPollMs ?? LOCK_POLL_MS };
   try {
     const path = dependencies.configPath ?? process.env.AIDD_AUTOPILOT_CONFIG ?? join(homedir(), ".aidd-autopilot", "config.json");
     const config = await (dependencies.load ?? loadConfig)(path);
     await ensureControllerDataDirectory(config.dataDirectory);
     const system = (dependencies.compose ?? composeController)(config, command === "dry-run");
+    if (command === "run-worker") {
+      // The tick that spawned this worker waits for the handshake, so it is sent before the run is advanced.
+      const owned = await withRunLock(runLockPath(system.stateDirectory, workerRunId!), async () => {
+        await reportWorkerHandshake("ready");
+        await system.controller.advance(workerRunId!);
+      });
+      if (!owned.acquired) await reportWorkerHandshake("busy");
+      return 0;
+    }
     if (command === "status") {
       const stop = await readEmergencyStop(config.dataDirectory);
       const scan = await readStatuses(system.stateDirectory);
@@ -362,7 +388,11 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
         stdout.write(`${JSON.stringify(scan.records)}\n`);
       } else {
         const now = dependencies.now ?? (() => new Date());
-        const gate = await firstRefusedGate(localDispatchGates({ config, verifyImages: dependencies.verifyImages ?? defaultVerifyImages }));
+        const gate = await firstRefusedGate(localDispatchGates({
+          config,
+          verifyImages: dependencies.verifyImages ?? defaultVerifyImages,
+          hostResources: dependencies.hostResources ?? defaultHostResources,
+        }));
         stdout.write(renderStatusReport({ records: scan.records, now: now(), emergencyStop: stop, gate }));
       }
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
@@ -389,7 +419,7 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       if (outcome.markerWriteError !== undefined) stderr.write(`${outcome.markerWriteError}\n`);
       for (const failure of outcome.failures) stderr.write(`run ${failure.run_id}: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}\n`);
       if (outcome.pending.length > 0) {
-        stderr.write(`Emergency stop is in force, but runs are still pending: ${outcome.pending.join(", ")}. A tick holds the tick lock and will finish them, or re-run stop after it exits.\n`);
+        stderr.write(`Emergency stop is in force, but runs are still pending: ${outcome.pending.join(", ")}. Their containers were removed; the worker that owns each run will block it, or re-run stop after the worker exits.\n`);
       }
       if (outcome.markerWriteError !== undefined || outcome.failures.length > 0 || outcome.pending.length > 0) return 1;
     } else if (command === "resume") {
@@ -425,9 +455,20 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
       if (checks.some((check) => !check.ok)) return 1;
     } else {
       const runFailures: string[] = [];
+      const workers = dependencies.workers ?? (command === "dry-run" ? "inline" : "detached");
+      const startWorker = typeof workers === "function"
+        ? workers
+        : workers === "inline"
+          ? (runId: string) => runInlineWorker(system, runId)
+          : (runId: string) => spawnWorker(system, resolve(path), runId);
       try {
         // dry-run is the same tick against shadow adapters: same lock, same gates, same recovery order.
-        await withTickLock(config.dataDirectory, () => gatedTick(system, config, runFailures, dependencies.verifyImages ?? defaultVerifyImages));
+        await withTickLock(config.dataDirectory, () => gatedTick(system, config, {
+          runFailures,
+          verifyImages: dependencies.verifyImages ?? defaultVerifyImages,
+          hostResources: dependencies.hostResources ?? defaultHostResources,
+          startWorker,
+        }));
       } catch (error: unknown) {
         if (system.shadow !== undefined) await persistShadowPrediction(system);
         throw error;
@@ -462,22 +503,24 @@ export interface EmergencyStopOutcome {
   /** Runs that were unfinished when stop started, with their state after this stop's attempts. */
   runs: EmergencyStopRun[];
   failures: RunFailure[];
-  /** Runs still unfinished when stop returned. Non-empty only when a tick kept the lock for the whole wait. */
+  /** Runs still unfinished when stop returned. Non-empty when a worker kept its run for the whole wait, or a stop attempt failed. */
   pending: string[];
-  /** Container removals that failed while a tick held the lock. Each is retried on the next poll. */
+  /** Container removals that failed for runs a worker owns. Each is retried on the next pass. */
   removal_errors: string[];
   unreadable: RunFailure[];
 }
 
 /**
- * Stops every unfinished run. The marker goes first, so no new dispatch starts. A tick that holds the
- * tick lock is not waited for: stop removes the in-flight run containers (idempotent, no lock), and the
- * tick finalizes each run as blocked when its collect fails. Whenever the lock is free, stop takes it and
- * finalizes the remaining runs itself. Stop returns when the lock was obtained, or after the wait, and
- * then reports the runs still pending.
+ * Stops every unfinished run. The marker goes first, so no new dispatch starts. Neither the tick lock nor a
+ * run lock is waited for. Each pass looks at every unfinished run: a run whose run lock stop can take is
+ * finalized by stop itself (its containers are removed before the block is sent). A run that a live worker
+ * owns has its labeled containers removed (idempotent, no lock), and that worker finalizes it as blocked
+ * when its collect fails. Passes repeat only while some worker still owns a run, until the wait ends; stop
+ * then reports the runs still pending. The tick lock is taken when free, only so a corrupt record can be
+ * moved aside and the marker reported is the one read under it.
  *
- * The stop writes its own marker (its id is fixed for the whole stop) on every attempt, so a resume that
- * removed it is undone by the next attempt. A marker that cannot be written does not stop the stop: the
+ * The stop writes its own marker (its id is fixed for the whole stop) on every pass, so a resume that
+ * removed it is undone by the next pass. A marker that cannot be written does not stop the stop: the
  * runs are still removed and finalized (core treats an unreadable marker as stopped), and the failure is reported.
  */
 async function runEmergencyStop(input: {
@@ -503,31 +546,48 @@ async function runEmergencyStop(input: {
   let markerReadUnderLock = false;
   let failures: RunFailure[] = [];
   let unreadable: RunFailure[] = [];
+  let ownedByWorkers: string[] = [];
   const removalErrors: string[] = [];
-  await assertMarker();
-  // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
-  const initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
-  const deadline = Date.now() + wait.timeoutMs;
-  for (;;) {
-    const finalized = await withTickLock(dataDirectory, async () => {
-      await assertMarker();
-      markerReadUnderLock = markerWriteError === undefined;
-      const scan = await readStatuses(system.stateDirectory);
-      unreadable = scan.unreadable;
-      failures = await stopRuns(system.controller, scan.records, emergencyStopMessage(marker));
-    });
-    if (finalized) break;
-    await input.hooks?.onWaitIteration?.();
-    await assertMarker();
-    const scan = await readStatuses(system.stateDirectory, { quarantine: false });
-    for (const record of scan.records.filter(isUnfinished)) {
+  const stopPass = async (records: RunRecord[]): Promise<void> => {
+    const owned: string[] = [];
+    // A run is finalized here only under its run lock. Without it, a worker is advancing the run.
+    const claiming = {
+      stopRun: async (runId: string, message: string): Promise<void> => {
+        const claimed = await withRunLock(runLockPath(system.stateDirectory, runId), () => system.controller.stopRun(runId, message));
+        if (!claimed.acquired) owned.push(runId);
+      },
+    };
+    failures = await stopRuns(claiming, records, emergencyStopMessage(marker));
+    for (const record of records.filter((candidate) => owned.includes(candidate.run_id))) {
       for (const executionId of executionIdsOf(record)) {
         await removeRunContainers(resourceRunId(executionId), input.docker).catch((error: unknown) => {
           removalErrors.push(`run ${executionId}: ${error instanceof Error ? error.message : String(error)}`);
         });
       }
     }
-    if (Date.now() >= deadline) break;
+    ownedByWorkers = owned;
+  };
+  await assertMarker();
+  // Scans outside the tick lock never quarantine: only a scan under the lock moves a corrupt record.
+  const initiallyUnfinished = (await readStatuses(system.stateDirectory, { quarantine: false })).records.filter(isUnfinished).map((record) => record.run_id);
+  const deadline = Date.now() + wait.timeoutMs;
+  for (;;) {
+    const underLock = await withTickLock(dataDirectory, async () => {
+      await assertMarker();
+      markerReadUnderLock = markerWriteError === undefined;
+      const scan = await readStatuses(system.stateDirectory);
+      unreadable = scan.unreadable;
+      await stopPass(scan.records);
+    });
+    if (!underLock) {
+      await input.hooks?.onWaitIteration?.();
+      await assertMarker();
+      const scan = await readStatuses(system.stateDirectory, { quarantine: false });
+      unreadable = scan.unreadable;
+      await stopPass(scan.records);
+    }
+    // Waiting helps only while a worker still owns a run. A failed attempt of stop's own is reported now.
+    if (ownedByWorkers.length === 0 || Date.now() >= deadline) break;
     await new Promise((resolveWait) => setTimeout(resolveWait, wait.pollMs));
   }
   if (!markerReadUnderLock) {
@@ -564,17 +624,25 @@ function executionIdsOf(record: RunRecord): string[] {
   return [...new Set([record.run_id, ...(record.execution_ids ?? []), ...(record.request === undefined ? [] : [record.request.run_id])])];
 }
 
-async function gatedTick(
-  system: ControllerSystem,
-  config: ControllerConfig,
-  runFailures: string[],
-  verifyImages: (config: ControllerConfig) => Promise<void>,
-): Promise<void> {
-  // Recovery runs before the gates so terminal cleanup proceeds even while dispatch is refused.
+interface TickEnvironment {
+  runFailures: string[];
+  verifyImages: (config: ControllerConfig) => Promise<void>;
+  hostResources: (config: ControllerConfig) => Promise<HostResources>;
+  startWorker: (runId: string) => Promise<void>;
+}
+
+/**
+ * One tick under the tick lock. It never waits for a run to finish: every run is advanced by its own worker.
+ * Recovery comes before the gates, so a started run whose worker died is picked up (and terminal cleanup
+ * proceeds) even while dispatch is refused. A queued run has started nothing, and launching it would start
+ * containers, so it is handed to a worker only after every gate passed, in the same phase as new dispatch.
+ */
+async function gatedTick(system: ControllerSystem, config: ControllerConfig, environment: TickEnvironment): Promise<void> {
+  const { runFailures } = environment;
   const beforeGates = await readStatuses(system.stateDirectory);
   runFailures.push(...beforeGates.unreadable.map(describeRunFailure));
-  runFailures.push(...(await reconcileExistingRuns(system.controller, beforeGates.records)).map(describeRunFailure));
-  for (const gate of localDispatchGates({ config, verifyImages })) await gate.check();
+  runFailures.push(...(await adoptRuns(system.stateDirectory, beforeGates.records, environment.startWorker, "recovery")).map(describeRunFailure));
+  for (const gate of localDispatchGates({ config, ...environment })) await gate.check();
   await Promise.all(config.repositories.map((repository) => verifyWorkspaceRepository(config.repositoryWorkspaces[repository]!, repository)));
   const repositoryConfigs = await system.repositoryConfigs.load();
   const beforeDispatch = await readStatuses(system.stateDirectory);
@@ -594,8 +662,86 @@ async function gatedTick(
   }
   await Promise.all([...targets.values()].map(({ repository, branch }) => system.pullRequestPolicy.assertPullRequestRequired(repository, branch)));
   runFailures.push(...beforeDispatch.unreadable.map(describeRunFailure));
-  runFailures.push(...(await resumeRetryWaitRuns(system.controller, beforeDispatch.records)).map(describeRunFailure));
-  await system.controller.tick();
+  // A queued run that lost its worker before launch already holds its slot; dispatch counts it as active.
+  runFailures.push(...(await adoptRuns(system.stateDirectory, beforeDispatch.records, environment.startWorker, "launch")).map(describeRunFailure));
+  const owned = await ownedRuns(system.stateDirectory, beforeDispatch.records);
+  const dispatched = await system.controller.dispatch({ records: beforeDispatch.records, owned, maxConcurrentRuns: config.maxConcurrentRuns });
+  runFailures.push(...(await startWorkers(dispatched, environment.startWorker)).map(describeRunFailure));
+}
+
+/** A run still has work for a worker: it is not terminal (retry_wait aside), its runner is not cleaned, or its notice is pending. */
+export function runNeedsWorker(record: Pick<RunRecord, "state" | "runner_cleanup_completed" | "pending_notice">): boolean {
+  return record.state === "queued"
+    || record.state === "starting"
+    || record.state === "running"
+    || record.state === "collecting"
+    || record.runner_cleanup_completed === false
+    || record.pending_notice !== undefined;
+}
+
+/** A queued run with no pending notice has started nothing. Launching it is a dispatch, so it waits for the gates. */
+export function awaitsLaunch(record: Pick<RunRecord, "state" | "pending_notice">): boolean {
+  return record.state === "queued" && record.pending_notice === undefined;
+}
+
+/**
+ * Starts a worker for every run whose run lock is free (its worker died or never started). "recovery" takes
+ * the runs that already started or still need cleanup or a notice, and runs before the gates. "launch" takes
+ * the queued runs awaiting launch, and runs only after the gates passed.
+ */
+export async function adoptRuns(
+  stateDirectory: string,
+  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>,
+  startWorker: (runId: string) => Promise<void>,
+  phase: "recovery" | "launch",
+): Promise<RunFailure[]> {
+  const orphaned: string[] = [];
+  for (const record of records) {
+    const selected = phase === "launch" ? awaitsLaunch(record) : runNeedsWorker(record) && !awaitsLaunch(record);
+    if (selected && !await isRunLockHeld(runLockPath(stateDirectory, record.run_id))) orphaned.push(record.run_id);
+  }
+  return startWorkers(orphaned, startWorker);
+}
+
+/** Run ids whose run lock a live worker holds now. Terminal runs are not probed: no worker keeps one. */
+async function ownedRuns(stateDirectory: string, records: readonly RunRecord[]): Promise<Set<string>> {
+  const owned = new Set<string>();
+  for (const record of records) {
+    if (!isUnfinished(record)) continue;
+    if (await isRunLockHeld(runLockPath(stateDirectory, record.run_id))) owned.add(record.run_id);
+  }
+  return owned;
+}
+
+/** Hands each run to its worker. One run's failure is returned, never allowed to stop the others. */
+async function startWorkers(runIds: readonly string[], startWorker: (runId: string) => Promise<void>): Promise<RunFailure[]> {
+  const failures: RunFailure[] = [];
+  for (const runId of runIds) {
+    try {
+      await startWorker(runId);
+    } catch (error: unknown) {
+      failures.push({ run_id: runId, error });
+    }
+  }
+  return failures;
+}
+
+/** The dry-run and test worker: the run is advanced in this process, under the same run lock a worker takes. */
+async function runInlineWorker(system: ControllerSystem, runId: string): Promise<void> {
+  await withRunLock(runLockPath(system.stateDirectory, runId), () => system.controller.advance(runId));
+}
+
+/** Spawns a detached `run-worker` that loads the same config file. A worker that reports busy already has an owner. */
+async function spawnWorker(system: ControllerSystem, configPath: string, runId: string): Promise<void> {
+  try {
+    await spawnDetachedWorker({
+      argv: [process.execPath, CONTROLLER_ENTRYPOINT, "run-worker", runId],
+      logPath: workerLogPath(system.stateDirectory, runId),
+      environment: { ...process.env, AIDD_AUTOPILOT_CONFIG: configPath },
+    });
+  } catch (error: unknown) {
+    throw new Error(`worker did not start (log: ${workerLogPath(system.stateDirectory, runId)}): ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
 }
 
 function describeRunFailure({ run_id, error }: RunFailure): string {
@@ -686,44 +832,6 @@ export interface RunFailure {
   error: unknown;
 }
 
-/** Reconciles every run that needs it. One run's failure is returned, never allowed to stop the others. */
-export async function reconcileExistingRuns(
-  controller: Pick<Controller, "reconcile">,
-  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state" | "runner_cleanup_completed" | "pending_notice">>,
-): Promise<RunFailure[]> {
-  const failures: RunFailure[] = [];
-  for (const record of records) {
-    const needsReconcile = record.state === "starting"
-      || record.state === "running"
-      || record.state === "collecting"
-      || record.runner_cleanup_completed === false
-      || record.pending_notice !== undefined;
-    if (!needsReconcile) continue;
-    try {
-      await controller.reconcile(record.run_id);
-    } catch (error: unknown) {
-      failures.push({ run_id: record.run_id, error });
-    }
-  }
-  return failures;
-}
-
-export async function resumeRetryWaitRuns(
-  controller: Pick<Controller, "retry">,
-  records: ReadonlyArray<Pick<RunRecord, "run_id" | "state">>,
-): Promise<RunFailure[]> {
-  const failures: RunFailure[] = [];
-  for (const record of records) {
-    if (record.state !== "retry_wait") continue;
-    try {
-      await controller.retry(record.run_id);
-    } catch (error: unknown) {
-      failures.push({ run_id: record.run_id, error });
-    }
-  }
-  return failures;
-}
-
 function githubRepositoryFromRemote(remote: string): string | undefined {
   const match = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^/\s]+\/[^/\s]+?)(?:\.git)?$/.exec(remote);
   return match?.[1];
@@ -789,6 +897,10 @@ function pinnedImages(config: ControllerConfig): Array<{ role: "runner" | "proxy
 
 function defaultVerifyImages(config: ControllerConfig): Promise<void> {
   return assertImagePins(config.containerRuntime, pinnedImages(config), config.containerRuntimeArgv0);
+}
+
+function defaultHostResources(config: ControllerConfig): Promise<HostResources> {
+  return readDockerHostResources({ runtime: config.containerRuntime, runtimeArgv0: config.containerRuntimeArgv0 });
 }
 
 export interface StatusScan {
@@ -886,7 +998,7 @@ async function writeOwnerOnlyJson(path: string, value: unknown): Promise<void> {
   }
 }
 
-const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune", "report"] as const;
+const COMMANDS = ["tick", "dry-run", "status", "stop", "resume", "verify-images", "prune", "report", "run-worker"] as const;
 
 /** Parses the optional `--json` flag of `status`. Returns undefined for anything else. */
 function parseStatus(arguments_: string[]): { json: boolean } | undefined {
@@ -909,6 +1021,17 @@ function parsePrune(arguments_: string[]): { olderThanDays: number; dryRun: bool
   return olderThanDays === undefined ? undefined : { olderThanDays, dryRun };
 }
 
+/** Returns the run id of `run-worker <run_id>`, or undefined for anything else. */
+function parseRunId(arguments_: string[]): string | undefined {
+  if (arguments_.length !== 1) return undefined;
+  try {
+    assertRunId(arguments_[0]!);
+  } catch {
+    return undefined;
+  }
+  return arguments_[0];
+}
+
 /** Returns the stop reason, or undefined when `--reason <text>` is missing or empty. */
 function parseReason(arguments_: string[]): string | undefined {
   if (arguments_.length !== 2 || arguments_[0] !== "--reason") return undefined;
@@ -917,7 +1040,7 @@ function parseReason(arguments_: string[]): string | undefined {
 }
 
 function usage(output: NodeJS.WritableStream): number {
-  output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]|report --since <date|Nd|Nh> [--until <date>] [--format markdown|json]>\n");
+  output.write("Usage: aidd-autopilot controller <tick|dry-run|status [--json]|stop --reason <text>|resume|verify-images|prune --older-than <days> [--dry-run]|report --since <date|Nd|Nh> [--until <date>] [--format markdown|json]|run-worker <run_id>>\n");
   return 2;
 }
 

@@ -10,11 +10,14 @@ import { fixedRepositoryConfigs } from "../../../fixtures/repository-configs.js"
 import { testGitHubApp, testGitHubAppKeyPem } from "../../../fixtures/github-app.js";
 import { loadConfig, readGitHubAppPrivateKey, type ControllerConfig } from "../src/config.js";
 import { readPreparedBase } from "@aidd-autopilot/platform-docker";
-import { composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, reconcileExistingRuns, resumeRetryWaitRuns, runCli, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
+import { adoptRuns, composeController, controllerDefaultEgressDomains, ensureControllerDataDirectory, GitWorkspaceManager, prepareBaseBundle, runCli, runNeedsWorker, ShadowIssueSource, verifyWorkspaceRepository, withTickLock } from "../src/main.js";
+import { runLockPath, withRunLock } from "../src/run-worker.js";
 
 const temporaryDirectories: string[] = [];
 // The fixture images are fictional, so the dispatch image check is stubbed here. The real check runs in the docker drill.
 const imagesPinned = async () => undefined;
+// The Docker host is fictional too: a host large enough for any test config.
+const hostFits = async () => ({ cpus: 64, memoryBytes: 1024 ** 4 });
 
 afterEach(async () => {
   const { rm } = await import("node:fs/promises");
@@ -325,7 +328,7 @@ describe("shadow execution", () => {
       modelDataPolicy: () => modelDataPolicy(),
     });
 
-    await controller.tick();
+    await controller.dispatch({ records: [], owned: new Set(), maxConcurrentRuns: 1 });
 
     expect(real.mutations).toEqual([]);
     expect(shadow.predictedTerminalResult()).toEqual({
@@ -372,7 +375,7 @@ describe("shadow execution", () => {
     });
 
     const exitCode = await runCli(["dry-run"], {
-      load: async () => config, verifyImages: imagesPinned,
+      load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
       compose: () => ({
         controller,
         repositoryConfigs: fixedRepositoryConfigs(config.repositories),
@@ -403,7 +406,7 @@ describe("production command gate", () => {
     expect(() => composeController(config)).not.toThrow();
     expect(composeController(config).repositoryConfigs).toBeDefined();
     const status = captureStream();
-    await expect(runCli(["status", "--json"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
+    await expect(runCli(["status", "--json"], { load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, stdout: status.stream, stderr: captureStream().stream })).resolves.toBe(0);
     expect(JSON.parse(status.text())).toEqual([]);
 
     for (const command of ["tick", "dry-run"] as const) {
@@ -432,12 +435,11 @@ describe("production command gate", () => {
     const config = { ...controllerConfigAt(directory), egress: "open" as const };
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config as unknown as ControllerConfig, verifyImages: imagesPinned,
+      load: async () => config as unknown as ControllerConfig, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
       compose: () => ({
         controller: {
-          reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
-          retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-          tick: async () => { calls.push("tick"); },
+          advance: async (runId: string) => { calls.push(`advance:${runId}`); },
+          dispatch: async () => { calls.push("dispatch"); return []; },
         } as never,
         repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
@@ -447,7 +449,7 @@ describe("production command gate", () => {
     });
 
     expect(exitCode).toBe(1);
-    expect(calls).toEqual(["reconcile:run-1"]);
+    expect(calls).toEqual(["advance:run-1"]);
     expect(stderr.text()).toContain("allowlist");
   });
 
@@ -478,12 +480,11 @@ describe("production command gate", () => {
     await initializeMappedRepository(config.repositoryWorkspaces["owner/repo"]!);
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config, verifyImages: imagesPinned,
+      load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
       compose: () => ({
         controller: {
-          reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
-          retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-          tick: async () => { calls.push("tick"); },
+          advance: async (runId: string) => { calls.push(`advance:${runId}`); },
+          dispatch: async () => { calls.push("dispatch"); return []; },
         } as never,
         repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: {
@@ -498,7 +499,7 @@ describe("production command gate", () => {
     });
 
     expect(exitCode).toBe(1);
-    expect(calls).toEqual(["reconcile:run-cleanup", "protect:owner/repo:main"]);
+    expect(calls).toEqual(["advance:run-cleanup", "protect:owner/repo:main"]);
     expect(stderr.text()).toContain(gateFailure);
   });
 
@@ -521,9 +522,8 @@ describe("production command gate", () => {
     const stderr = captureStream();
     const compose = () => ({
       controller: {
-        reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
-        retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-        tick: async () => { calls.push("tick"); },
+        advance: async (runId: string) => { calls.push(`advance:${runId}`); },
+        dispatch: async () => { calls.push("dispatch"); return []; },
       } as never,
       repositoryConfigs: fixedRepositoryConfigs(config.repositories),
       pullRequestPolicy: {
@@ -532,10 +532,10 @@ describe("production command gate", () => {
       stateDirectory,
     });
 
-    const exitCode = await runCli(["tick"], { load: async () => config, verifyImages: imagesPinned, compose, stderr: stderr.stream, stdout: captureStream().stream });
+    const exitCode = await runCli(["tick"], { load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline", compose, stderr: stderr.stream, stdout: captureStream().stream });
 
     expect(exitCode).toBe(1);
-    expect(calls).toEqual(["reconcile:run-healthy", "protect:owner/repo:main", "tick"]);
+    expect(calls).toEqual(["advance:run-healthy", "protect:owner/repo:main", "dispatch"]);
     expect(stderr.text()).toContain("run-corrupt");
     await expect(stat(join(stateDirectory, "run-corrupt.json"))).rejects.toThrow();
     const quarantined = join(stateDirectory, "run-corrupt.json.unreadable");
@@ -543,7 +543,7 @@ describe("production command gate", () => {
     expect((await stat(quarantined)).mode & 0o777).toBe(0o600);
 
     const status = captureStream();
-    const statusExitCode = await runCli(["status", "--json"], { load: async () => config, verifyImages: imagesPinned, stdout: status.stream, stderr: captureStream().stream });
+    const statusExitCode = await runCli(["status", "--json"], { load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, stdout: status.stream, stderr: captureStream().stream });
     expect(statusExitCode).toBe(0);
     expect(JSON.parse(status.text()).map((record: { run_id: string }) => record.run_id)).toEqual(["run-healthy"]);
   });
@@ -568,12 +568,11 @@ describe("production command gate", () => {
     const calls: string[] = [];
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config, verifyImages: imagesPinned,
+      load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
       compose: () => ({
         controller: {
-          reconcile: async () => undefined,
-          retry: async () => undefined,
-          tick: async () => { calls.push("tick"); },
+          advance: async () => undefined,
+          dispatch: async () => { calls.push("dispatch"); return []; },
         } as never,
         pullRequestPolicy: {
           assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
@@ -591,7 +590,7 @@ describe("production command gate", () => {
     });
 
     expect(exitCode).toBe(0);
-    expect(calls).toEqual(["protect:owner/repo:develop", "tick"]);
+    expect(calls).toEqual(["protect:owner/repo:develop", "dispatch"]);
   });
 
   it.each([
@@ -599,19 +598,19 @@ describe("production command gate", () => {
       name: "a retry_wait run pinned to a base branch of a repository whose config is now invalid",
       resolution: { ok: false, errors: ["bad"], blob_sha: "b2" } as RepositoryConfigResolution,
       request: { task: { repository: "owner/repo" }, workspace: { base_branch: "develop" } },
-      expected: ["protect:owner/repo:develop", "retry:run-retry", "tick"],
+      expected: ["protect:owner/repo:develop", "dispatch"],
     },
     {
       name: "a legacy retry_wait run without base_branch",
       resolution: { ok: false, errors: ["bad"], blob_sha: "b2" } as RepositoryConfigResolution,
       request: { task: { repository: "owner/repo" }, workspace: {} },
-      expected: ["protect:owner/repo:main", "retry:run-retry", "tick"],
+      expected: ["protect:owner/repo:main", "dispatch"],
     },
     {
       name: "a retry_wait run pinned to the resolved base branch (checked once)",
       resolution: { ok: true, base_branch: "develop", limits: { max_usd: 1, max_wall_clock_seconds: 60, max_attempts: 1 }, blob_sha: "b1" } as RepositoryConfigResolution,
       request: { task: { repository: "owner/repo" }, workspace: { base_branch: "develop" } },
-      expected: ["protect:owner/repo:develop", "retry:run-retry", "tick"],
+      expected: ["protect:owner/repo:develop", "dispatch"],
     },
   ])("checks the ruleset before retry for $name", async ({ resolution, request, expected }) => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-gate-retry-")));
@@ -630,12 +629,11 @@ describe("production command gate", () => {
     const calls: string[] = [];
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config, verifyImages: imagesPinned,
+      load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
       compose: () => ({
         controller: {
-          reconcile: async () => undefined,
-          retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-          tick: async () => { calls.push("tick"); },
+          advance: async () => undefined,
+          dispatch: async () => { calls.push("dispatch"); return []; },
         } as never,
         pullRequestPolicy: {
           assertPullRequestRequired: async (repository: string, branch: string) => { calls.push(`protect:${repository}:${branch}`); },
@@ -669,12 +667,11 @@ describe("production command gate", () => {
     const stderr = captureStream();
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config, verifyImages: imagesPinned,
+      load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
       compose: () => ({
         controller: {
-          reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
-          retry: async () => undefined,
-          tick: async () => { calls.push("tick"); },
+          advance: async (runId: string) => { calls.push(`advance:${runId}`); },
+          dispatch: async () => { calls.push("dispatch"); return []; },
         } as never,
         repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: { assertPullRequestRequired: async () => undefined },
@@ -685,7 +682,7 @@ describe("production command gate", () => {
     });
 
     expect(exitCode).toBe(1);
-    expect(calls).toEqual(["reconcile:run-healthy", "tick"]);
+    expect(calls).toEqual(["advance:run-healthy", "dispatch"]);
     expect(stderr.text()).toContain("run-untimed");
     expect(await readFile(join(stateDirectory, "run-untimed.json.unreadable"), "utf8")).toBe(JSON.stringify({ run_id: "run-untimed", state: "running" }));
   });
@@ -705,7 +702,7 @@ describe("production command gate", () => {
     const result = await runGate("tick", config);
 
     expect(result.exitCode).toBe(1);
-    expect(result.calls).toEqual(["reconcile:run-live"]);
+    expect(result.calls).toEqual(["advance:run-live"]);
     expect(result.stderr).toContain("Production dispatch refused: github_app.private_key_path must be owner-only");
   });
 
@@ -799,12 +796,11 @@ async function runGate(
   const calls: string[] = [];
   const stderr = captureStream();
   const exitCode = await runCli([command], {
-    load: async () => config, verifyImages: imagesPinned,
+    load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
     compose: () => ({
       controller: {
-        reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
-        retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-        tick: async () => { calls.push("tick"); },
+        advance: async (runId: string) => { calls.push(`advance:${runId}`); },
+        dispatch: async () => { calls.push("dispatch"); return []; },
       } as never,
       repositoryConfigs: fixedRepositoryConfigs(config.repositories),
       pullRequestPolicy: {
@@ -961,15 +957,9 @@ describe("scheduled tick locking", () => {
     expect({ acquired, ran }).toEqual({ acquired: true, ran: true });
   });
 
-  it("separates recovery from retry and new dispatch", async () => {
-    const calls: string[] = [];
-    const controller = {
-      reconcile: async (runId: string) => { calls.push(`reconcile:${runId}`); },
-      retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-      tick: async () => { calls.push("tick"); },
-    };
-
-    await reconcileExistingRuns(controller, [
+  it("gives a worker to every run with work left, and leaves retry_wait runs to dispatch", () => {
+    const needs = [
+      { run_id: "run-0", state: "queued" },
       { run_id: "run-1", state: "running" },
       { run_id: "run-2", state: "succeeded" },
       { run_id: "run-3", state: "collecting" },
@@ -977,72 +967,56 @@ describe("scheduled tick locking", () => {
       { run_id: "run-5", state: "blocked", runner_cleanup_completed: false },
       { run_id: "run-6", state: "succeeded", runner_cleanup_completed: false },
       { run_id: "run-7", state: "failed", runner_cleanup_completed: true },
-    ]);
+      { run_id: "run-8", state: "blocked", pending_notice: { kind: "blocked", message: "notice" } },
+    ] as const;
 
-    expect(calls).toEqual([
-      "reconcile:run-1",
-      "reconcile:run-3",
-      "reconcile:run-5",
-      "reconcile:run-6",
-    ]);
+    expect(needs.filter((record) => runNeedsWorker(record)).map((record) => record.run_id))
+      .toEqual(["run-0", "run-1", "run-3", "run-5", "run-6", "run-8"]);
+  });
+});
 
-    await resumeRetryWaitRuns(controller, [
-      { run_id: "run-1", state: "running" },
-      { run_id: "run-4", state: "retry_wait" },
-    ]);
-    expect(calls).toEqual([
-      "reconcile:run-1",
-      "reconcile:run-3",
-      "reconcile:run-5",
-      "reconcile:run-6",
-      "retry:run-4",
-    ]);
+describe("adoption", () => {
+  it("starts a worker only for runs whose run lock is free, and keeps going after one start fails", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-adopt-")));
+    temporaryDirectories.push(directory);
+    const stateDirectory = join(directory, "production", "runs");
+    const started: string[] = [];
+    let unblock: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    let locked: (() => void) | undefined;
+    const acquired = new Promise<void>((resolve) => { locked = resolve; });
+    const worker = withRunLock(runLockPath(stateDirectory, "run-owned"), async () => { locked?.(); await blocked; });
+    await acquired;
+
+    try {
+      const records = [
+        { run_id: "run-owned", state: "running" },
+        { run_id: "run-orphan", state: "collecting" },
+        { run_id: "run-broken", state: "starting" },
+        { run_id: "run-queued", state: "queued", runner_cleanup_completed: false },
+        { run_id: "run-queued-notice", state: "queued", pending_notice: { kind: "blocked", message: "stop" } },
+        { run_id: "run-done", state: "succeeded", runner_cleanup_completed: true },
+      ] as const;
+      const failures = await adoptRuns(stateDirectory, records, async (runId) => {
+        started.push(runId);
+        if (runId === "run-broken") throw new Error("worker did not start");
+      }, "recovery");
+
+      // Recovery never launches a queued run: that is a dispatch and waits for the gates.
+      expect(started).toEqual(["run-orphan", "run-broken", "run-queued-notice"]);
+      expect(failures.map(({ run_id, error }) => [run_id, (error as Error).message])).toEqual([["run-broken", "worker did not start"]]);
+
+      started.length = 0;
+      await adoptRuns(stateDirectory, records, async (runId) => { started.push(runId); }, "launch");
+      expect(started).toEqual(["run-queued"]);
+    } finally {
+      unblock?.();
+      await worker;
+    }
   });
 });
 
 describe("per-run failure isolation", () => {
-  it("keeps reconciling other runs after one run fails and reports the failure", async () => {
-    const calls: string[] = [];
-    const controller = {
-      reconcile: async (runId: string) => {
-        calls.push(`reconcile:${runId}`);
-        if (runId === "run-1") throw new Error("run-1 cannot be collected");
-      },
-      retry: async (runId: string) => { calls.push(`retry:${runId}`); },
-    };
-
-    const failures = await reconcileExistingRuns(controller, [
-      { run_id: "run-1", state: "running" },
-      { run_id: "run-2", state: "collecting" },
-      { run_id: "run-3", state: "blocked", runner_cleanup_completed: false },
-      { run_id: "run-4", state: "blocked", pending_notice: { kind: "blocked", message: "notice" } },
-      { run_id: "run-5", state: "succeeded", runner_cleanup_completed: true },
-    ]);
-
-    expect(calls).toEqual(["reconcile:run-1", "reconcile:run-2", "reconcile:run-3", "reconcile:run-4"]);
-    expect(failures.map(({ run_id, error }) => [run_id, (error as Error).message])).toEqual([
-      ["run-1", "run-1 cannot be collected"],
-    ]);
-  });
-
-  it("keeps resuming other retry_wait runs after one retry fails", async () => {
-    const calls: string[] = [];
-    const controller = {
-      retry: async (runId: string) => {
-        calls.push(`retry:${runId}`);
-        if (runId === "run-4") throw new Error("run-4 relaunch rejected");
-      },
-    };
-
-    const failures = await resumeRetryWaitRuns(controller, [
-      { run_id: "run-4", state: "retry_wait" },
-      { run_id: "run-5", state: "retry_wait" },
-    ]);
-
-    expect(calls).toEqual(["retry:run-4", "retry:run-5"]);
-    expect(failures.map(({ run_id }) => run_id)).toEqual(["run-4"]);
-  });
-
   it("still runs the release gates and dispatch when one run's reconciliation fails", async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "aidd-controller-run-isolation-")));
     temporaryDirectories.push(directory);
@@ -1060,15 +1034,14 @@ describe("per-run failure isolation", () => {
     const stderr = captureStream();
 
     const exitCode = await runCli(["tick"], {
-      load: async () => config, verifyImages: imagesPinned,
+      load: async () => config, verifyImages: imagesPinned, hostResources: hostFits, workers: "inline",
       compose: () => ({
         controller: {
-          reconcile: async (runId: string) => {
-            calls.push(`reconcile:${runId}`);
+          advance: async (runId: string) => {
+            calls.push(`advance:${runId}`);
             throw new Error("run-1 container unreachable");
           },
-          retry: async () => undefined,
-          tick: async () => { calls.push("tick"); },
+          dispatch: async () => { calls.push("dispatch"); return []; },
         } as never,
         repositoryConfigs: fixedRepositoryConfigs(config.repositories),
         pullRequestPolicy: {
@@ -1082,7 +1055,7 @@ describe("per-run failure isolation", () => {
     });
 
     expect(exitCode).toBe(1);
-    expect(calls).toEqual(["reconcile:run-1", "protect:owner/repo:main", "tick"]);
+    expect(calls).toEqual(["advance:run-1", "protect:owner/repo:main", "dispatch"]);
     expect(stderr.text()).toContain("run-1 container unreachable");
   });
 });
@@ -1210,6 +1183,7 @@ function controllerConfigAt(dataDirectory: string): ControllerConfig {
     maxBundleBytes: 512 * 1024 * 1024,
     maxArtifactFiles: 2000,
     ingestTimeoutSeconds: 120,
+    maxConcurrentRuns: 1,
     limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
   };
 }

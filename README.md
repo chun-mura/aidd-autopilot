@@ -141,7 +141,8 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
      "output_size": "256m",
      "max_artifact_bytes": 67108864,
      "max_artifact_files": 2000,
-     "ingest_timeout_seconds": 120
+     "ingest_timeout_seconds": 120,
+     "max_concurrent_runs": 1
    }
    EOF
    chmod 600 ~/.aidd-autopilot/config.json
@@ -154,7 +155,7 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
    ```
 
 3. controller をビルドする: `npm --prefix apps/controller run build`
-4. Watcher を常駐させる。macOS は `scripts/install-launchd.sh` (LaunchAgent が 60 秒ごとに tick を起動し、ログは `~/.aidd-autopilot/watcher.{out,err}.log`)。Linux は `scripts/install-systemd.sh` (systemd の user timer が 60 秒ごとに tick を起動し、ログは `journalctl --user -u aidd-autopilot-watcher.service`)。Linux でログアウト中も動かすには `sudo loginctl enable-linger <user>` が要る (スクリプトも注意を表示する)
+4. Watcher を常駐させる。macOS は `scripts/install-launchd.sh` (LaunchAgent が 60 秒ごとに tick を起動し、ログは `~/.aidd-autopilot/watcher.{out,err}.log`)。Linux は `scripts/install-systemd.sh` (systemd の user timer が 60 秒ごとに tick を起動し、ログは `journalctl --user -u aidd-autopilot-watcher.service`)。Linux でログアウト中も動かすには `sudo loginctl enable-linger <user>` が要る (スクリプトも注意を表示する)。tick が起動する run の worker は tick が終わっても動き続けるよう、plist は `AbandonProcessGroup`、service は `KillMode=process` を持つ。worker のログは `data_directory/production/logs/<run-id>.log`
 
 ## 使い方
 
@@ -169,6 +170,16 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 
 ### 実行時の挙動
 
+- tick は run の完了を待たない。空き枠 (`max_concurrent_runs` とリポジトリの `limits.max_concurrent_runs`) の分だけ
+  dispatch し、run ごとに別プロセスの worker (`controller run-worker <run-id>`) を起動して返る。worker は run lock
+  (`data_directory/production/locks/<run-id>.lock` への flock) を持ったまま、launch から PR・blocked までを進める
+- 枠を使うのは `queued`・`starting`・`running`・`collecting` の run と、worker が持つ run。dispatch の順は、
+  期限の来た `retry_wait` → 回答の付いた `aidd:needs-info` → `aidd:run` (Issue の作成日時の古い順、リポジトリをまたぐ)。
+  リポジトリの上限で入らない Issue は飛ばし、他のリポジトリの Issue を入れる
+- 終わっていない RunRecord がある Issue は dispatch しない (ラベルの変更が失敗しても二重にならない)。tick 同士は tick lock で直列になる
+- worker が死んだ run (run lock が空いていて作業が残る run) は、次の tick が新しい worker に引き継ぐ。
+  `starting`・`running`・`collecting` は dispatch ゲートより前に引き継ぎ、今までの再起動時と同じく blocked にして片付ける。
+  `queued` (まだ何も起動していない run) は launch すると container が起動するため、dispatch ゲートを全部通った後にだけ worker に渡す
 - Claude のレート上限だけは、セッション内で自動再試行する (1回・既定60秒待機)。
   認証エラーやその他の失敗は再試行せず `aidd:blocked` になる
 - 各 Claude 呼び出しには残予算を `--max-budget-usd` として渡す。残予算が0なら呼び出さない。
@@ -180,7 +191,8 @@ App を ruleset の bypass actor に入れない (入れると release gate が 
 | コマンド | 用途 |
 |---|---|
 | `bin/aidd-autopilot controller tick` | 1回実行する。本番の実行経路はこれだけ |
-| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・release 設定・container runtime・image pin) だけ確認し、workspace と GitHub 側は `dry-run` で確認する |
+| `bin/aidd-autopilot controller run-worker <run-id>` | tick が内部で起動する。1つの run を run lock の下で進める。手で起動する必要はない |
+| `bin/aidd-autopilot controller status` | 状況を人向けに表示する。先頭に緊急停止と dispatch ゲートの状態、続けて state ごとの件数、要対応の run の表 (対象 Issue・状態・経過・消費額・run ID・理由)。表は未完了の run と、直近24時間に blocked・needs-info・failed になった run を出す。dispatch ゲートはローカルのもの (停止・release 設定・container runtime・image pin・host の資源) だけ確認し、workspace と GitHub 側は `dry-run` で確認する |
 | `bin/aidd-autopilot controller status --json` | RunRecord の JSON 配列を出す (従来の出力と同じ) |
 | `bin/aidd-autopilot controller dry-run` | 外部更新を抑止した shadow 実行 |
 
@@ -202,15 +214,16 @@ bin/aidd-autopilot controller stop --reason "<理由>"
 
 1. 最初に `data_directory/emergency-stop.json` (owner-only、一意な `id` つき) を書く。既にあれば書き換えず、
    最初の理由と時刻を残す。以後 `tick` と `dry-run` は新規 dispatch を拒否する
-2. tick lock は待たない。tick が lock を持っていれば、未完了 run の stage container を `docker rm -f` で消す
-   (label で絞る。冪等で、lock を取らない)。消された stage は失敗し、その run を持つ tick 側が cleanup のうえ
-   `aidd:blocked` にする
-3. 途中の stage は、起動前に停止 marker を確かめる。停止中なら次の stage (publish を含む) を起動せず、
+2. tick lock も run lock も待たない。未完了の run を1つずつ見て、run lock を取れた run (worker がいない run) は、
+   stop が自分で cleanup して理由つきで blocked にする
+3. worker が run lock を持つ run は、その run の stage container を `docker rm -f` で消す (label で絞る。冪等で、
+   lock を取らない)。消された stage は失敗し、その run を持つ worker が cleanup のうえ `aidd:blocked` にする。
+   並列に動いている全 run に、run ごとにこれを行う
+4. 途中の stage は、起動前に停止 marker を確かめる。停止中なら次の stage (publish を含む) を起動せず、
    run は publish せずに終わる
-4. tick が lock を離した後、stop が lock を取り、残りの未完了 run を自分で cleanup して、理由つきで blocked にする。
-   lock を取った時点で marker を読み直し、出力する (`marker_read_under_lock`)
-5. 最大30秒 (lock の待ち時間) 待っても lock を取れなければ、終了コード1で、未完了 run を `pending_runs` に出す。
-   marker は残るので、その後の dispatch も止まる
+5. worker が持つ run が残る間だけ、最大30秒待ちながら 2・3 を繰り返す。それでも残れば、終了コード1で `pending_runs` に出す。
+   marker は残るので、その後の dispatch も止まる。tick lock が空いていれば取り、その下で marker を読み直して出力する
+   (`marker_read_under_lock`)
 
 出力 JSON:
 
@@ -295,7 +308,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 ```
 
 - 対象: 終了済み (`succeeded` / `needs_info` / `blocked` / `failed`) で、最後の状態変更が日数より古い run
-- 全 execution (retry を含む) の artifact と workspace の directory を削除し、最後に RunRecord を削除する。
+- 全 execution (retry を含む) の artifact と workspace の directory、run lock の file と worker のログを削除し、最後に RunRecord を削除する。
   途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
 - 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
@@ -341,6 +354,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_wall_clock_seconds | 7200 | タスクの実行時間上限。agent stage はこれに猶予を足した時間で host が kill する |
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
+| max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
 
@@ -356,6 +370,7 @@ config.json の値で動く。
 | limits.max_usd | | タスクの予算 (USD)。config.json の `max_usd_per_task` 以下 |
 | limits.max_wall_clock_seconds | | タスクの実行時間上限。config.json の `max_wall_clock_seconds` 以下 |
 | limits.max_attempts | | runner の総試行回数。config.json の `max_attempts` 以下 |
+| limits.max_concurrent_runs | | このリポジトリの run が同時に使える枠の数。config.json の `max_concurrent_runs` 以下 |
 | limits.max_usd_by_size | | 規模ごとのタスク予算 (USD)。`{"S": 2, "M": 4, "L": 6}` のように一部だけでもよい。各値は実効の `max_usd` (`limits.max_usd`、省略時は config.json の `max_usd_per_task`) 以下。triage の後に規模 (`aidd:size-*` ラベル、無ければ triage の判定) が決まった時点で、残予算を「今の残予算」と「その規模の予算 − それまでの消費額」の小さい方にする。この時点で規模の予算を使い切っていれば `budget_exceeded` で blocked。retry でもタスク全体の消費額を差し引いて効く |
 | setup.commands | | deps stage で順に実行するコマンド (文字列の配列、最大20件、各1000文字以内、制御文字は不可)。`sh -c` で repository の中で動く。省略時は lockfile の既定 (下記)。配列を書くと既定の `npm ci` は実行されない |
 | setup.allow_install_scripts | | `true` で npm の install script を動かす。既定は `false` (`npm_config_ignore_scripts=true` を deps stage に渡す) |
@@ -466,7 +481,11 @@ production の `controller tick` は、新規 dispatch と `retry_wait` 再試�
   - target branch や rule が無い
   - API を権限不足・通信障害などで確認できない (fail closed で dispatch を止める)
 
-既存 run の reconciliation と terminal runner cleanup は、この gate より前に引き続き実行する。
+同じ検査の中で、`max_concurrent_runs` が 2 以上なら、その数 × 1 run の資源上限が `docker info` の CPU 数・メモリに収まることも確かめる
+(収まらなければ、超えた値と変えるべきキーを示して dispatch を拒否する)。
+
+起動済みの run の引き継ぎ (worker が死んだ run の reconciliation) と terminal runner cleanup は、この gate より前に引き続き実行する。
+worker の無い `queued` の run は、gate を全部通った後にだけ launch する。
 
 ## プラグインの pin を上げる
 
@@ -523,6 +542,8 @@ rm -rf image/.update-vendor.*
 - 試験は全部が label の付いたオブジェクトを作り、`afterAll` で残数 0 を確かめる
 - 緊急停止の試験は `tests/docker/ops-stop.test.ts` (同一プロセス) と `tests/docker/ops-stop-two-process.test.ts`
   (tick を持つ別プロセスを止める)。認証情報失効の試験は `tests/docker/ops-revoke.test.ts`
+- 同時実行の試験は `tests/docker/concurrent-runs.test.ts` (`max_concurrent_runs: 2` で2件が同時に agent stage にいて
+  両方 PR まで進む / 2件が動いている間の stop で両方が blocked になり、label の付いた資源が残らない)
 - 試験の内容と主張 ID の対応、実行の記録は `docs/verification/2026-11-28-assurance-boundary-docker.md` に残す
 
 `npm run test:docker` は `--no-file-parallelism` で実行し、試験ファイルを1つずつ直列に走らせる。

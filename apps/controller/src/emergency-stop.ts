@@ -119,7 +119,8 @@ async function readEmergencyStopText(dataDirectory: string): Promise<string | un
 
 /** A run still needs work when it is not terminal, its runner is not cleaned, or its block notice is pending. */
 export function isUnfinished(record: Pick<RunRecord, "state" | "runner_cleanup_completed" | "pending_notice">): boolean {
-  return record.state === "starting"
+  return record.state === "queued"
+    || record.state === "starting"
     || record.state === "running"
     || record.state === "retry_wait"
     || record.state === "collecting"

@@ -21,6 +21,11 @@ import {
   type TaskRef,
 } from "../src/index.js";
 
+/** One in-process tick: dispatch at most one run, then run it the way its worker would. */
+async function tick(controller: Controller, records: readonly RunRecord[] = []): Promise<void> {
+  for (const runId of await controller.dispatch({ records, owned: new Set(), maxConcurrentRuns: 1 })) await controller.advance(runId);
+}
+
 const task: TaskRef = { provider: "github", repository: "o/r", issue_number: 7 };
 const issueContext: IssueContext = { title: "Implement x", body: "Details", comments: [] };
 
@@ -174,7 +179,7 @@ describe("Controller", () => {
       repositoryConfig: (_repository: string) => resolvedConfig(),
     };
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     const limits = { max_usd: 4, max_wall_clock_seconds: 600, max_attempts: 2 };
     expect(ports.artifacts.requests[0]?.limits).toEqual(limits);
@@ -192,14 +197,14 @@ describe("Controller", () => {
       ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
       repositoryConfig: (_repository: string) => ({ ...resolvedConfig(), setup }),
     };
-    await new Controller(declared).tick();
+    await tick(new Controller(declared));
     expect(declared.artifacts.requests[0]?.setup).toEqual(setup);
 
     const undeclared = {
       ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
       repositoryConfig: (_repository: string) => resolvedConfig(),
     };
-    await new Controller(undeclared).tick();
+    await tick(new Controller(undeclared));
     expect(undeclared.artifacts.requests[0]).not.toHaveProperty("setup");
   });
 
@@ -213,7 +218,7 @@ describe("Controller", () => {
       }),
     };
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markBlocked"]);
     expect(ports.issue.blocked).toEqual([{
@@ -231,7 +236,7 @@ describe("Controller", () => {
         ...makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } })),
         repositoryConfig: (_repository: string): RepositoryConfigResolution => ({ ok: false, errors, blob_sha: null }),
       };
-      await new Controller(ports).tick();
+      await tick(new Controller(ports));
       keys.push(ports.issue.blocked[0]!.idempotencyKey);
     }
 
@@ -249,7 +254,7 @@ describe("Controller", () => {
       }),
     };
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     const message = ports.issue.blocked[0]!.message;
     const lines = message.split("\n");
@@ -264,7 +269,7 @@ describe("Controller", () => {
   it("keeps the pinned base branch when a run is retried", async () => {
     const ports = { ...makePorts(retryableModelFailure("rate limited")), repositoryConfig: (_repository: string) => resolvedConfig() };
     const controller = new Controller(ports);
-    await controller.tick();
+    await tick(controller);
     const waiting = ports.store.records.get("run-1")!;
     delete waiting.next_attempt_at;
 
@@ -282,7 +287,7 @@ describe("Controller", () => {
       repositoryConfig: (_repository: string): RepositoryConfigResolution => ({ ok: true, base_branch: "develop", limits, blob_sha: "blob-1" }),
     };
     const controller = new Controller(ports);
-    await controller.tick();
+    await tick(controller);
     const waiting = ports.store.records.get("run-1")!;
     delete waiting.next_attempt_at;
 
@@ -296,7 +301,7 @@ describe("Controller", () => {
   it("publishes against main when the request has no base branch", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.artifacts.requests[0]?.workspace).not.toHaveProperty("base_branch");
     expect(ports.issue.pullRequests[0]?.base).toBe("main");
@@ -311,7 +316,7 @@ describe("Controller", () => {
       }),
     };
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.artifacts.requests[0]?.workspace).toEqual({
       branch: "aidd/run-1-issue-7",
@@ -323,7 +328,7 @@ describe("Controller", () => {
   it("copies the approved model data policy into the run record at dispatch", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.store.records.get("run-1")?.model_data_policy).toEqual(policy);
   });
@@ -334,7 +339,7 @@ describe("Controller", () => {
       proxyImageDigest: "sha256:proxy",
     };
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.store.records.get("run-1")).toMatchObject({ runner_image_digest: "sha256:runner", proxy_image_digest: "sha256:proxy" });
   });
@@ -343,7 +348,7 @@ describe("Controller", () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
     ports.modelDataPolicy = () => undefined;
 
-    await expect(new Controller(ports).tick()).rejects.toThrow("no model data policy for o/r");
+    await expect(tick(new Controller(ports))).rejects.toThrow("no model data policy for o/r");
 
     expect(ports.issue.calls).toEqual([]);
     expect(ports.runner.launches).toBe(0);
@@ -353,7 +358,7 @@ describe("Controller", () => {
   it("creates a PR and then marks the issue done for a succeeded result", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
   });
@@ -362,7 +367,7 @@ describe("Controller", () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
     ports.artifacts.result = undefined;
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.pullRequests).toEqual([]);
     expect(ports.store.records.get("run-1")?.state).toBe("blocked");
@@ -372,7 +377,7 @@ describe("Controller", () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
     ports.artifacts.result = () => { throw new Error("artifact manifest digest mismatch"); };
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.pullRequests).toEqual([]);
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
@@ -386,7 +391,7 @@ describe("Controller", () => {
     });
     const controller = new Controller(ports);
 
-    await controller.tick();
+    await tick(controller);
 
     expect(ports.issue.blocked).toEqual([
       expect.objectContaining({ task: conflict, idempotencyKey: "size-conflict:o/r:8" }),
@@ -401,7 +406,7 @@ describe("Controller", () => {
       issue: { sizeConflicts: [conflict], markBlockedFailures: 1 },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.artifacts.requests.map((request) => request.task.issue_number)).toEqual([7]);
     expect(ports.issue.blocked).toEqual([]);
@@ -413,7 +418,7 @@ describe("Controller", () => {
       issue: { resumable: true },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markQueued", "markRunning", "publishPullRequest", "markDone"]);
   });
@@ -423,7 +428,7 @@ describe("Controller", () => {
       issue: { resumable: true, questionRounds: 2 },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markBlocked"]);
     expect(ports.runner.launches).toBe(0);
@@ -440,7 +445,7 @@ describe("Controller", () => {
       },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(resultWasDurableAtCleanup).toBe(true);
     expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
@@ -449,7 +454,7 @@ describe("Controller", () => {
   it("copies the result's egress denial count onto the run record", async () => {
     const ports = makePorts({ ...succeededResult({ branch: "aidd/issue-8", pr: { title: "x", body: "y" } }), egress_denied_count: 3 });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.store.records.get("run-1")).toMatchObject({ egress_denied_count: 3 });
   });
@@ -460,7 +465,7 @@ describe("Controller", () => {
     });
     const controller = new Controller(ports);
 
-    await expect(controller.tick()).rejects.toThrow("Runner cleanup failed");
+    await expect(tick(controller)).rejects.toThrow("Runner cleanup failed");
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "collecting", result: { status: "succeeded" } });
     expect(ports.runner.collectedRuns).toHaveLength(1);
 
@@ -474,7 +479,7 @@ describe("Controller", () => {
   it("cleans up when the runner result is unreadable", async () => {
     const ports = makePorts(undefined, { runner: { collectError: new Error("Runner exited without a readable result") } });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
@@ -487,7 +492,7 @@ describe("Controller", () => {
   it("keeps the runner recoverable when collection fails transiently", async () => {
     const ports = makePorts(undefined, { runner: { collectError: new Error("Docker daemon unavailable") } });
 
-    await expect(new Controller(ports).tick()).rejects.toThrow("Docker daemon unavailable");
+    await expect(tick(new Controller(ports))).rejects.toThrow("Docker daemon unavailable");
 
     expect(ports.runner.cleanedRuns).toEqual([]);
     expect(ports.store.records.get("run-1")).toMatchObject({
@@ -501,7 +506,7 @@ describe("Controller", () => {
       issue: { markBlockedFailures: 1 },
     });
 
-    await expect(new Controller(ports).tick()).rejects.toThrow("GitHub timeout while marking blocked");
+    await expect(tick(new Controller(ports))).rejects.toThrow("GitHub timeout while marking blocked");
 
     expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
     expect(ports.store.records.get("run-1")).toMatchObject({
@@ -516,7 +521,7 @@ describe("Controller", () => {
       issue: { markBlockedFailures: 1 },
     });
     const controller = new Controller(ports);
-    await expect(controller.tick()).rejects.toThrow("GitHub timeout while marking blocked");
+    await expect(tick(controller)).rejects.toThrow("GitHub timeout while marking blocked");
 
     await controller.reconcile("run-1");
 
@@ -532,7 +537,7 @@ describe("Controller", () => {
       issue: { markBlockedError: githubError("Not Found", 404) },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.store.records.get("run-1")).toMatchObject({
       state: "blocked",
@@ -547,7 +552,7 @@ describe("Controller", () => {
       issue: { publishError: githubError("Validation Failed", 422) },
     });
 
-    await expect(new Controller(ports).tick()).resolves.toBeUndefined();
+    await expect(tick(new Controller(ports))).resolves.toBeUndefined();
 
     expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markBlocked"]);
     expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
@@ -558,7 +563,7 @@ describe("Controller", () => {
     const ports = makePorts(undefined, { runner: { collectError: new Error("Docker daemon unavailable") } });
     const controller = new Controller(ports);
 
-    await expect(controller.tick()).rejects.toThrow("Docker daemon unavailable");
+    await expect(tick(controller)).rejects.toThrow("Docker daemon unavailable");
     for (let attempt = 2; attempt <= 4; attempt += 1) {
       await expect(controller.reconcile("run-1")).rejects.toThrow("Docker daemon unavailable");
     }
@@ -576,7 +581,7 @@ describe("Controller", () => {
     const ports = makePorts(retryableModelFailure("rate limited"));
     const clock = { now: new Date("2026-07-31T00:00:00.000Z") };
     const controller = new Controller({ ...ports, now: () => clock.now });
-    await controller.tick();
+    await tick(controller);
 
     expect(ports.store.records.get("run-1")).toMatchObject({
       state: "retry_wait",
@@ -593,9 +598,10 @@ describe("Controller", () => {
 
   it("cleans up a launched runner when persisting the running state fails", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
-    ports.store.failOnSaveCalls.add(2);
+    // Saves: queued (dispatch), starting (worker), running (after launch).
+    ports.store.failOnSaveCalls.add(3);
 
-    await expect(new Controller(ports).tick()).rejects.toThrow("state persistence failed");
+    await expect(tick(new Controller(ports))).rejects.toThrow("state persistence failed");
 
     expect(ports.runner.launches).toBe(1);
     expect(ports.runner.cleanedRuns).toEqual([{ run_id: "run-1" }]);
@@ -636,7 +642,7 @@ describe("Controller", () => {
   it("posts questions without starting another runner", async () => {
     const ports = makePorts(needsInfoResult(["対象環境は?"]));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markNeedsInfo"]);
     expect(ports.issue.questions).toEqual([["対象環境は?"]]);
@@ -656,7 +662,7 @@ describe("Controller", () => {
       artifacts,
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.issue.questions).toEqual([]);
@@ -668,7 +674,7 @@ describe("Controller", () => {
       issue: { fetchContextError: new Error("GitHub timeout") },
     });
 
-    await expect(new Controller(ports).tick()).rejects.toThrow("GitHub timeout");
+    await expect(tick(new Controller(ports))).rejects.toThrow("GitHub timeout");
 
     expect(ports.issue.calls).toEqual([]);
     expect(ports.runner.launches).toBe(0);
@@ -680,7 +686,7 @@ describe("Controller", () => {
       runner: { launchError: new Error("runner launch timeout") },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.artifacts.requests).toHaveLength(1);
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
@@ -692,7 +698,7 @@ describe("Controller", () => {
       runner: { launchError: new Error("runner launch timeout") },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.store.records.get("run-1")).toMatchObject({
       state: "blocked",
@@ -706,7 +712,7 @@ describe("Controller", () => {
       runner: { launchedRun: { run_id: "run-other" } },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.runner.collectedRuns).toEqual([]);
@@ -716,7 +722,7 @@ describe("Controller", () => {
   it("blocks an invalid collected result without using its contents", async () => {
     const ports = makePorts({ schema_version: 1, run_id: "run-1", status: "succeeded" });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.store.records.get("run-1")?.state).toBe("blocked");
@@ -730,7 +736,7 @@ describe("Controller", () => {
     });
     const controller = new Controller(ports);
 
-    await expect(controller.tick()).rejects.toThrow("Runner cleanup failed");
+    await expect(tick(controller)).rejects.toThrow("Runner cleanup failed");
     expect(ports.store.records.get("run-1")).toMatchObject({
       state: "blocked",
       runner_cleanup_completed: false,
@@ -752,7 +758,7 @@ describe("Controller", () => {
       pr: { title: "wrong", body: "wrong" },
     }));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.issue.pullRequests).toEqual([]);
@@ -762,7 +768,7 @@ describe("Controller", () => {
   it("blocks a result that tries to publish from outside the requested workspace branch", async () => {
     const ports = makePorts(succeededResult({ branch: "main", pr: { title: "wrong", body: "wrong" } }));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.issue.pullRequests).toEqual([]);
@@ -778,7 +784,7 @@ describe("Controller", () => {
       artifacts: {},
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning", "markBlocked"]);
     expect(ports.issue.pullRequests).toEqual([]);
@@ -788,7 +794,7 @@ describe("Controller", () => {
   it("moves a retryable model failure to retry_wait without a terminal notification", async () => {
     const ports = makePorts(retryableModelFailure("rate limited"));
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning"]);
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "retry_wait", attempt: 1 });
@@ -803,7 +809,7 @@ describe("Controller", () => {
       artifacts: { failure_kind: "retryable_external", failure_code: "branch_push_failed", total_cost: "0" },
     });
 
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
 
     expect(ports.issue.calls).toEqual(["markRunning"]);
     expect(ports.store.records.get("run-1")).toMatchObject({ state: "retry_wait", attempt: 1 });
@@ -813,7 +819,7 @@ describe("Controller", () => {
     const ports = makePorts(retryableModelFailure("rate limited"));
     ports.limits.max_attempts = 1;
     const controller = new Controller(ports);
-    await controller.tick();
+    await tick(controller);
 
     await controller.retry("run-1");
 
@@ -826,7 +832,7 @@ describe("Controller", () => {
     const ports = makePorts(retryableModelFailure("model API returned 529 overloaded"));
     ports.limits.max_attempts = 1;
     const controller = new Controller(ports);
-    await controller.tick();
+    await tick(controller);
 
     await controller.retry("run-1");
 
@@ -837,7 +843,7 @@ describe("Controller", () => {
     const ports = makePorts(retryableModelFailure("rate limited"));
     const clock = { now: new Date("2026-07-31T00:00:00.000Z") };
     const controller = new Controller({ ...ports, now: () => clock.now });
-    await controller.tick();
+    await tick(controller);
     clock.now = new Date("2026-07-31T00:00:30.000Z");
     ports.store.failOnSaveCalls.add(ports.store.saveCalls + 1);
 
@@ -867,7 +873,7 @@ describe("Controller", () => {
     });
     const controller = new Controller(ports);
 
-    await controller.tick();
+    await tick(controller);
     currentTime = new Date("2026-07-31T00:00:30.000Z");
     await controller.retry("execution-1");
 
@@ -896,7 +902,7 @@ describe("Controller", () => {
     });
     const controller = new Controller(ports);
 
-    await expect(controller.tick()).rejects.toThrow("GitHub timeout while marking done");
+    await expect(tick(controller)).rejects.toThrow("GitHub timeout while marking done");
     expect(ports.store.records.get("run-1")).toMatchObject({
       state: "collecting",
       pull_request_url: "https://example.test/o/r/pull/1",
@@ -929,7 +935,7 @@ describe("Controller emergency stop", () => {
     };
     const controller = new Controller(ports);
 
-    const ticking = controller.tick();
+    const ticking = tick(controller);
     await vi.waitFor(() => expect(ports.store.records.get("run-1")?.state).toBe("collecting"));
     await controller.stopRun("run-1", "Emergency stop: test");
     release();
@@ -951,7 +957,7 @@ describe("Controller emergency stop", () => {
       throw new Error("Runner container vanished during the agent stage");
     };
     const controller = new Controller(ports);
-    const ticking = controller.tick().catch(() => undefined);
+    const ticking = tick(controller).catch(() => undefined);
     await vi.waitFor(() => expect(ports.store.records.get("run-1")?.state).toBe("collecting"));
 
     await controller.stopRun("run-1", "Emergency stop: race");
@@ -964,7 +970,7 @@ describe("Controller emergency stop", () => {
 
   it("blocks a run waiting for retry without launching it again", async () => {
     const ports = makePorts(retryableModelFailure("model overloaded"));
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
     expect(ports.store.records.get("run-1")?.state).toBe("retry_wait");
     const launchesBefore = ports.runner.launches;
 
@@ -987,7 +993,7 @@ describe("Controller emergency stop", () => {
       return collect(run);
     };
     const controller = new Controller(ports);
-    const ticking = controller.tick().catch(() => undefined);
+    const ticking = tick(controller).catch(() => undefined);
     await vi.waitFor(() => expect(ports.store.records.get("run-1")?.state).toBe("collecting"));
 
     await expect(controller.stopRun("run-1", "Emergency stop: flaky")).rejects.toThrow("Runner cleanup failed");
@@ -1005,7 +1011,7 @@ describe("Controller emergency stop", () => {
 
   it("leaves a run that already finished unchanged", async () => {
     const ports = makePorts(succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "y" } }));
-    await new Controller(ports).tick();
+    await tick(new Controller(ports));
     const before = ports.store.records.get("run-1");
 
     await new Controller(ports).stopRun("run-1", "Emergency stop: late");

@@ -272,6 +272,10 @@ interface StageSpec {
   timeoutMs: number;
 }
 
+/** Each run starts two of these idle holders (workspace and output). Exported for the host capacity check. */
+export const HOLDER_LIMITS = { cpus: "0.1", memory: "64m", pidsLimit: 32 } as const;
+export const HOLDERS_PER_RUN = 2;
+
 export class RunnerVanishedError extends PermanentRunnerError {
   constructor(stage: string) {
     super(`Runner container vanished during the ${stage} stage`);
@@ -958,10 +962,10 @@ export class StagedDockerRunner implements RunnerLauncher {
       "--read-only",
       "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges",
-      "--cpus", "0.1",
-      "--memory", "64m",
-      "--memory-swap", "64m",
-      "--pids-limit", "32",
+      "--cpus", HOLDER_LIMITS.cpus,
+      "--memory", HOLDER_LIMITS.memory,
+      "--memory-swap", HOLDER_LIMITS.memory,
+      "--pids-limit", String(HOLDER_LIMITS.pidsLimit),
       "--network", "none",
       "--user", `${COORDINATOR_UID}:${COORDINATOR_UID}`,
       "--tmpfs", `/tmp:rw,noexec,nosuid,nodev,size=${limits.tmpSize}`,

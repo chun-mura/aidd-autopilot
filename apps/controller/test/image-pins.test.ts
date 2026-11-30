@@ -218,6 +218,7 @@ describe("dispatch image gate", () => {
       maxBundleBytes: 512 * 1024 * 1024,
       maxArtifactFiles: 2000,
       ingestTimeoutSeconds: 120,
+      maxConcurrentRuns: 1,
       limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
     } as unknown as ControllerConfig;
 

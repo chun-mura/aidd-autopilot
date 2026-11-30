@@ -208,6 +208,7 @@ export function drillConfig(dataDirectory: string, repository: DrillRepository, 
     maxBundleBytes: 512 * 1024 * 1024,
     maxArtifactFiles: 100,
     ingestTimeoutSeconds: 60,
+    maxConcurrentRuns: 1,
     limits: { max_usd: 5, max_wall_clock_seconds: 300, max_attempts: 1 },
   } as ControllerConfig;
 }
