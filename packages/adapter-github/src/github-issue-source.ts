@@ -1,8 +1,10 @@
 import {
   isRiskLabel,
+  KNOWLEDGE_LABEL,
   type PullRequestPolicySource,
   type IssueContext,
   type IssueSource,
+  type KnowledgePullRequestSource,
   type PullRequestInput,
   type PullRequestLabeler,
   type RiskLabel,
@@ -39,6 +41,7 @@ interface GitHubComment {
 
 interface GitHubPullRequest {
   html_url: string;
+  number: number;
   body: string | null;
 }
 
@@ -133,7 +136,7 @@ interface GitHubLabel {
   name: string;
 }
 
-export class GitHubIssueSource implements IssueSource, PullRequestLabeler {
+export class GitHubIssueSource implements IssueSource, PullRequestLabeler, KnowledgePullRequestSource {
   private readonly repositories: readonly string[];
   private readonly transport: GitHubTransport;
 
@@ -259,6 +262,48 @@ export class GitHubIssueSource implements IssueSource, PullRequestLabeler {
   }
 
   async publishPullRequest(task: TaskRef, input: PullRequestInput): Promise<string> {
+    return (await this.findOrCreatePullRequest(task, input)).html_url;
+  }
+
+  async countOpenKnowledgePullRequests(repository: string): Promise<number> {
+    if (!this.repositories.includes(repository)) throw new Error(`GitHub repository is not configured: ${repository}`);
+    const { owner, repo } = parseRepository(repository);
+    let count = 0;
+    for (let page = 1; ; page += 1) {
+      const issues = await this.transport.request<GitHubIssue[]>({
+        method: "GET",
+        path: "/repos/{owner}/{repo}/issues",
+        parameters: { owner, repo, labels: KNOWLEDGE_LABEL, state: "open", per_page: 100, page },
+      });
+      count += issues.filter((issue) => issue.pull_request !== undefined).length;
+      if (issues.length < 100) return count;
+    }
+  }
+
+  /** Opens (or finds) the pull request, then labels it. Adding a label it already has changes nothing. */
+  async publishKnowledgePullRequest(task: TaskRef, input: PullRequestInput): Promise<string> {
+    const pullRequest = await this.findOrCreatePullRequest(task, input);
+    const { owner, repo } = this.taskRepository(task);
+    await this.transport.request<unknown>({
+      method: "POST",
+      path: "/repos/{owner}/{repo}/issues/{issue_number}/labels",
+      parameters: { owner, repo, issue_number: pullRequest.number, labels: [KNOWLEDGE_LABEL] },
+    });
+    return pullRequest.html_url;
+  }
+
+  async commentOnPullRequest(task: TaskRef, pullRequestUrl: string, body: string, idempotencyKey: string): Promise<void> {
+    const { owner, repo } = this.taskRepository(task);
+    const match = new RegExp(`^https://github\\.com/${escapeRegExp(owner)}/${escapeRegExp(repo)}/pull/([1-9][0-9]*)$`).exec(pullRequestUrl);
+    if (match === null) throw new Error("Pull request URL does not belong to the task's repository");
+    if (idempotencyKey.length === 0) throw new Error("Comment idempotency key is required");
+    const marker = `<!-- aidd-autopilot:run:${encodeURIComponent(idempotencyKey)} -->`;
+    const issue = { ...task, issue_number: Number(match[1]) };
+    if ((await this.listComments(issue)).some((comment) => comment.body?.includes(marker) === true)) return;
+    await this.postComment(issue, `${body}\n\n${AGENT_MARKER} ${marker}`);
+  }
+
+  private async findOrCreatePullRequest(task: TaskRef, input: PullRequestInput): Promise<GitHubPullRequest> {
     const { owner, repo } = this.taskRepository(task);
     const marker = `<!-- aidd-autopilot:run:${encodeURIComponent(input.idempotency_key)} -->`;
     for (let page = 1; ; page += 1) {
@@ -275,7 +320,7 @@ export class GitHubIssueSource implements IssueSource, PullRequestLabeler {
         },
       });
       const matching = existing.find((pullRequest) => pullRequest.body?.includes(marker) === true);
-      if (matching !== undefined) return matching.html_url;
+      if (matching !== undefined) return matching;
       if (existing.length < 100) break;
     }
 
@@ -291,7 +336,7 @@ export class GitHubIssueSource implements IssueSource, PullRequestLabeler {
         body: `${input.body}\n\n${marker}`,
       },
     });
-    return created.html_url;
+    return created;
   }
 
   /**
@@ -402,6 +447,10 @@ export class GitHubIssueSource implements IssueSource, PullRequestLabeler {
     }
     return parseRepository(task.repository);
   }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function isPullRequestRule(value: unknown): value is Record<string, unknown> & { type: "pull_request" } {

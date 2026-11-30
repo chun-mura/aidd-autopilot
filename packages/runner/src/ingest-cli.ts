@@ -7,7 +7,8 @@ export const INGEST_EXIT = { accept: 0, reject: 1, usage: 2, internal: 3 } as co
 
 const USAGE = "Usage: aidd-ingest --input <dir> --output <dir> --base <sha> --branch <aidd/...> "
   + "[--scratch-dir <dir>] [--max-total-bytes n] [--max-files n] [--max-file-bytes n] [--max-bundle-bytes n] "
-  + "[--max-json-depth n] [--max-json-bytes n] [--wall-clock-ms n] [--auto-exec-path <pattern>]... [--high-risk-path <pattern>]...\n";
+  + "[--max-json-depth n] [--max-json-bytes n] [--wall-clock-ms n] [--auto-exec-path <pattern>]... [--high-risk-path <pattern>]... "
+  + "[--knowledge-path <pattern>]... [--knowledge-branch <aidd/...> --knowledge-max-added-lines n --knowledge-max-bytes n]\n";
 
 const NUMERIC_FLAGS: Record<string, keyof IngestLimits> = {
   "--max-total-bytes": "maxTotalBytes",
@@ -44,6 +45,8 @@ export async function runIngestCli(argv: readonly string[]): Promise<number> {
 export function parseIngestArguments(argv: readonly string[]): IngestOptions {
   const values = new Map<string, string>();
   const autoExecPaths: string[] = [];
+  const knowledgePaths: string[] = [];
+  const knowledgeLimits = new Map<string, number>();
   const highRiskPaths: string[] = [];
   const limits: Partial<IngestLimits> = {};
   for (let index = 0; index < argv.length; index += 2) {
@@ -56,11 +59,16 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
       autoExecPaths.push(value);
     } else if (flag === "--high-risk-path") {
       highRiskPaths.push(value);
+    } else if (flag === "--knowledge-path") {
+      knowledgePaths.push(value);
+    } else if (flag === "--knowledge-max-added-lines" || flag === "--knowledge-max-bytes") {
+      if (!/^[1-9][0-9]*$/.test(value)) throw new Error(`${flag} must be a positive integer`);
+      knowledgeLimits.set(flag, Number(value));
     } else if (flag in NUMERIC_FLAGS) {
       const key = NUMERIC_FLAGS[flag]!;
       if (!/^[1-9][0-9]*$/.test(value)) throw new Error(`${flag} must be a positive integer`);
       Object.assign(limits, { [key]: Number(value) });
-    } else if (["--input", "--output", "--base", "--branch", "--scratch-dir"].includes(flag)) {
+    } else if (["--input", "--output", "--base", "--branch", "--scratch-dir", "--knowledge-branch"].includes(flag)) {
       values.set(flag, value);
     } else {
       throw new Error(`Unknown flag ${flag}`);
@@ -72,6 +80,13 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
   }
   if (autoExecPaths.length > 0) limits.autoExecPaths = autoExecPaths;
   const scratchDirectory = values.get("--scratch-dir");
+  const knowledgeBranch = values.get("--knowledge-branch");
+  const maxAddedLines = knowledgeLimits.get("--knowledge-max-added-lines");
+  const maxBytes = knowledgeLimits.get("--knowledge-max-bytes");
+  if ((knowledgeBranch === undefined) !== (maxAddedLines === undefined) || (knowledgeBranch === undefined) !== (maxBytes === undefined)) {
+    throw new Error("--knowledge-branch, --knowledge-max-added-lines and --knowledge-max-bytes go together");
+  }
+  if (knowledgeBranch !== undefined && knowledgePaths.length === 0) throw new Error("--knowledge-branch requires --knowledge-path");
   return {
     inputDirectory: values.get("--input")!,
     outputDirectory: values.get("--output")!,
@@ -79,6 +94,12 @@ export function parseIngestArguments(argv: readonly string[]): IngestOptions {
     branch: values.get("--branch")!,
     limits: { ...DEFAULT_INGEST_LIMITS, ...limits },
     ...(scratchDirectory === undefined ? {} : { scratchDirectory }),
+    ...(knowledgePaths.length === 0 ? {} : {
+      knowledge: {
+        paths: knowledgePaths,
+        ...(knowledgeBranch === undefined ? {} : { proposal: { branch: knowledgeBranch, maxAddedLines: maxAddedLines!, maxBytes: maxBytes! } }),
+      },
+    }),
     ...(highRiskPaths.length === 0 ? {} : { highRiskPaths }),
   };
 }

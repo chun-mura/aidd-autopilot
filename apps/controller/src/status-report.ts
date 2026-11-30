@@ -16,6 +16,8 @@ export interface StatusReportInput {
   haltedPullRequests?: ReadonlyArray<{ repository: string; number: number; reason: string }>;
   /** Every configured period cap, as of now. Empty or absent: no caps. */
   budgets?: readonly CapUsage[];
+  /** Open aidd:knowledge pull requests per repository; `open` is undefined when GitHub could not be asked. Absent: knowledge proposals are off. */
+  knowledgePullRequests?: ReadonlyArray<{ repository: string; open: number | undefined }>;
 }
 
 /** Terminal runs that still need a human look are listed for this long after they change state. */
@@ -173,6 +175,9 @@ export function renderStatusReport(input: StatusReportInput): string {
     ? "dispatch: 通過 (ローカルゲートのみ確認。リポジトリ workspace と GitHub 側のゲートは未確認。tick / dry-run で確認)"
     : `dispatch: 停止 (${gate.gate}) ${gate.message}`);
   for (const usage of input.budgets ?? []) lines.push(budgetLine(usage));
+  if (input.knowledgePullRequests !== undefined) {
+    lines.push(`知見の PR (open): ${input.knowledgePullRequests.map(({ repository, open }) => `${repository} ${open ?? "取得できません"}`).join(" / ")}`);
+  }
 
   const counts = countByGroup(input.records);
   const total = input.records.length;

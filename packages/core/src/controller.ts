@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import { knowledgeBranchFor, validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import { budgetCapReachedEvent, RecordBudgetLedger, type CapUsage, type HostBudgets } from "./budget.js";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES, PermanentRunnerError } from "./failure.js";
 import {
@@ -23,9 +23,16 @@ import {
   type PullRequestSnapshot,
   type PullRequestSource,
 } from "./follow-up.js";
-import type { IssueSource, PullRequestLabeler, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
+import type { IssueSource, KnowledgePullRequestSource, PullRequestLabeler, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
 import { BLOCK_REASONS, type BlockReasonCode, type NotificationEvent, type Notifier } from "./notifications.js";
-import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type ResolvedRepositoryConfig } from "./repository-config.js";
+import {
+  knowledgeFailureComment,
+  knowledgeFileChanges,
+  knowledgeFileNotice,
+  knowledgePullRequestBody,
+  knowledgePullRequestTitle,
+} from "./knowledge-pull-request.js";
+import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type RepositoryKnowledge, type ResolvedRepositoryConfig } from "./repository-config.js";
 import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
 import { verificationSection } from "./verification-section.js";
@@ -68,6 +75,11 @@ export interface ControllerDependencies {
    * arrives at any point ends the run as blocked instead of publishing it.
    */
   emergencyStop?: () => Promise<string | undefined>;
+  /**
+   * Knowledge proposals (Issue #30). Absent or with `enabled` false (the host's `knowledge_proposals`), no run
+   * proposes knowledge, although a repository's `knowledge.paths` still mark work pull requests that change them.
+   */
+  knowledge?: { enabled: boolean; pullRequests: KnowledgePullRequestSource };
   /**
    * Follow-up runs on autopilot pull requests. Absent (shadow mode, tests) means no ledger is written and no
    * pull request is followed up.
@@ -687,6 +699,60 @@ export class Controller {
     await this.launch(record.request.task, starting, requestPath, false);
   }
 
+  /**
+   * The knowledge settings pinned into a new request. The run may propose only when the repository and the host both
+   * enable it and the repository has fewer open aidd:knowledge pull requests than its limit.
+   */
+  private async requestKnowledge(repository: string, declared: RepositoryKnowledge): Promise<NonNullable<RunRequest["knowledge"]>> {
+    const { max_open_pull_requests: maxOpen, ...settings } = declared;
+    const host = this.dependencies.knowledge;
+    const enabled = settings.enabled && host?.enabled === true
+      && await host.pullRequests.countOpenKnowledgePullRequests(repository) < maxOpen;
+    return { ...settings, enabled };
+  }
+
+  /**
+   * Opens the knowledge pull request of a succeeded run after its work pull request (Issue #30). A failure is told on
+   * the work pull request and never stops the run from succeeding. Returns undefined when a stop ended the run.
+   */
+  private async publishKnowledge(request: RunRequest, record: RunRecord, result: RunResult, workPullRequestUrl: string): Promise<RunRecord | undefined> {
+    const knowledge = this.dependencies.knowledge;
+    const branch = knowledgeBranchFor(request.workspace.branch);
+    if (record.knowledge_pull_request !== undefined || knowledge === undefined || request.knowledge?.enabled !== true
+      || result.artifacts.knowledge_branch !== branch) return record;
+    const stopped = await this.activeStop();
+    if (stopped !== undefined) {
+      await this.stopRun(record.run_id, `${stopped}; pull request ${workPullRequestUrl} stays open`);
+      return undefined;
+    }
+    const task = request.task;
+    let outcome: NonNullable<RunRecord["knowledge_pull_request"]>;
+    try {
+      const files = knowledgeFileChanges(result.artifacts.knowledge_files);
+      if (files === undefined) throw new Error("knowledge_files is missing or invalid");
+      outcome = {
+        url: await knowledge.pullRequests.publishKnowledgePullRequest(task, {
+          branch,
+          base: request.workspace.base_branch ?? LEGACY_PULL_REQUEST_BASE,
+          title: knowledgePullRequestTitle(task.issue_number),
+          body: knowledgePullRequestBody({
+            issue_number: task.issue_number,
+            work_pull_request_url: workPullRequestUrl,
+            files,
+            summary: result.artifacts.knowledge_summary,
+          }),
+          idempotency_key: `${record.run_id}:knowledge`,
+        }),
+      };
+    } catch (error: unknown) {
+      await knowledge.pullRequests.commentOnPullRequest(task, workPullRequestUrl, knowledgeFailureComment(branch), `${record.run_id}:knowledge-failed`);
+      outcome = { error: errorMessage("Knowledge pull request was not opened", error) };
+    }
+    const updated: RunRecord = { ...record, knowledge_pull_request: outcome };
+    await this.dependencies.store.save(updated);
+    return updated;
+  }
+
   /** Saves the dispatched run as `queued`. Nothing is started until its worker advances it. */
   private async recordQueued(
     task: TaskRef,
@@ -707,6 +773,7 @@ export class Controller {
       limits,
       workspace: repositoryConfig === undefined ? workspace : { ...workspace, base_branch: repositoryConfig.base_branch },
       ...(repositoryConfig?.setup === undefined ? {} : { setup: repositoryConfig.setup }),
+      ...(repositoryConfig?.knowledge === undefined ? {} : { knowledge: await this.requestKnowledge(task.repository, repositoryConfig.knowledge) }),
       ...(repositoryConfig?.verify === undefined ? {} : { verify: repositoryConfig.verify }),
       ...(repositoryConfig?.reviewRisk === undefined ? {} : { review_risk: repositoryConfig.reviewRisk }),
     };
@@ -957,6 +1024,8 @@ export class Controller {
       }
       const risk = reviewRiskOutcome(request.review_risk, result.artifacts, result.risk_path_matches);
       body = `${body}\n\n${verification.text}\n\n${risk.text}`;
+      const notice = knowledgeFileNotice(result.artifacts.knowledge_paths_touched);
+      if (notice !== undefined) body = `${body}\n\n${notice}`;
       let pullRequestUrl = record.pull_request_url;
       let withPullRequest = record;
       if (pullRequestUrl === undefined) {
@@ -983,6 +1052,9 @@ export class Controller {
         withPullRequest = { ...record, pull_request_url: pullRequestUrl };
         await this.dependencies.store.save(withPullRequest);
       }
+      const withKnowledge = await this.publishKnowledge(request, withPullRequest, result, pullRequestUrl);
+      if (withKnowledge === undefined) return;
+      withPullRequest = withKnowledge;
       // A pull request opened before the stop stays open for the operator, who is told its URL. The issue is blocked.
       const stoppedBeforeDone = await this.activeStop();
       if (stoppedBeforeDone !== undefined) {

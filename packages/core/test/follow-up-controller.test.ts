@@ -404,6 +404,18 @@ describe("follow-up worker", () => {
     expect(f.pullRequests.comments).toEqual([expect.objectContaining({ key: `follow-up-blocked:${f.runId}` })]);
   });
 
+  it("carries no knowledge settings even when the repository enables knowledge proposals", async () => {
+    const f = await dispatched({
+      repositoryConfig: () => ({ ok: true, blob_sha: "b".repeat(40), base_branch: "main", limits: { max_usd: 5, max_wall_clock_seconds: 600, max_attempts: 2 },
+        knowledge: { enabled: true, paths: ["CLAUDE.md"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5, max_open_pull_requests: 1 } }),
+    });
+
+    await f.controller.advance(f.runId);
+
+    // Without request.knowledge the workflow runs no knowledge phase and the runner writes, checks, and pushes no knowledge branch.
+    expect(f.artifacts.requests[0]!.knowledge).toBeUndefined();
+  });
+
   it("answers without commits on a no_changes result", async () => {
     const f = await dispatched({ result: (runId) => followUpResult({ runId, branch: BRANCH, status: "no_changes", rejected: ["review-101", "comment-501"] }) });
 

@@ -28,3 +28,4 @@ export {
 } from "./schemas.js";
 export { matchesAnyPattern, matchesPattern } from "./path-patterns.js";
 export { validateHarnessVerification, validateRepositoryConfig, validateReviewRisk, validateRiskAssessment, validateRunEvent, validateRunRequest, validateRunResult, type ValidationResult } from "./validate.js";
+export { isKnowledgeFile, KNOWLEDGE_BUNDLE_FILE, knowledgeBranchFor, knowledgePathPatternProblem } from "./knowledge.js";

@@ -39,7 +39,7 @@
     {
       "kind": "skill",
       "name": "doctor",
-      "description": "aidd/superpowers の導入状態・バージョン整合・hooks 実行可否・Codex custom agents の導入・利用側の sandbox 設定と、明示選択した保証構成の適合判定を診断する"
+      "description": "aidd/superpowers の導入状態・バージョン整合・hooks 実行可否・Codex custom agents の導入・利用側の sandbox 設定と `.aidd/` のコミット方針 (`.gitignore`)・明示選択した保証構成の適合判定を診断する"
     },
     {
       "kind": "skill",
@@ -80,6 +80,11 @@
       "kind": "skill",
       "name": "issue-split",
       "description": "設計を独立マージ可能なPR単位に分割し、GitHub issue 化する"
+    },
+    {
+      "kind": "skill",
+      "name": "knowledge-proposal",
+      "description": "Use at the end of a successful headless aidd-autopilot run when its prompt asks for knowledge proposals: turns evidence in that run's artifacts into proposed additions to the repository's knowledge files (CLAUDE.md, AGENTS.md, docs/) and returns them as JSON. Never asks questions. Not for interactive sessions (incident-retro), aidd's own assets (retro), or removing knowledge (asset-audit)."
     },
     {
       "kind": "skill",

@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ALWAYS_HIGH_RISK_PATHS, matchesAnyPattern, matchesPattern, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
+import { ALWAYS_HIGH_RISK_PATHS, isKnowledgeFile, KNOWLEDGE_BUNDLE_FILE, matchesAnyPattern, matchesPattern, validateRunEvent, validateRunResult, type RunResult } from "@aidd-autopilot/contracts";
 import { GitCommandError, isAllowedBranch, isObjectId, runGit } from "./git.js";
 
 /**
@@ -98,6 +98,23 @@ export interface IngestOptions {
    * touched by any commit matches, so the review risk level does not depend on the agent stage's own report.
    */
   highRiskPaths?: readonly string[];
+  /**
+   * Knowledge settings pinned in the request (Issue #30). `paths` marks which work-branch paths are knowledge files.
+   * `proposal` is set only when the run may propose: it names the knowledge branch and its limits.
+   */
+  knowledge?: { paths: readonly string[]; proposal?: { branch: string; maxAddedLines: number; maxBytes: number } };
+}
+
+/** The knowledge part of the report. A rejected proposal never changes the run's own verdict. */
+export interface KnowledgeReport {
+  /** Work-branch paths that are knowledge files, so the work pull request can say it changes them. */
+  touched_paths: string[];
+  proposal?: {
+    verdict: "accept" | "reject";
+    reasons: string[];
+    tip: string | null;
+    files: Array<{ path: string; added_lines: number }>;
+  };
 }
 
 export interface IngestReport {
@@ -112,6 +129,7 @@ export interface IngestReport {
   /** High-risk path rules matched by a path any commit touched, in rule order. Empty without a bundle. */
   risk_path_matches: string[];
   limits: IngestLimits;
+  knowledge?: KnowledgeReport;
 }
 
 /** Caller error (bad options). No report is written. */
@@ -158,6 +176,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
   let counts = { files: 0, total_bytes: 0, commits: 0 };
   let riskPathMatches: string[] = [];
   let contents = new Map<string, Buffer>();
+  let knowledge: KnowledgeReport | undefined;
   const budget = new Budget(limits.wallClockMs);
   const scratch = await mkdtemp(join(options.scratchDirectory ?? tmpdir(), "aidd-ingest-"));
   try {
@@ -168,6 +187,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       counts = { ...verified.counts, commits: verified.commits };
       riskPathMatches = verified.riskPathMatches;
       contents = verified.contents;
+      knowledge = verified.knowledge;
       if (budget.expired()) reasons.push("timeout");
     } catch (error: unknown) {
       if (error instanceof Rejection) reasons.push(error.reason);
@@ -186,6 +206,7 @@ export async function ingestRun(options: IngestOptions): Promise<IngestReport> {
       counts,
       risk_path_matches: riskPathMatches,
       limits,
+      ...(knowledge === undefined ? {} : { knowledge }),
     };
     await mkdir(options.outputDirectory, { recursive: true, mode: 0o700 });
     if (report.verdict === "accept") {
@@ -204,6 +225,7 @@ interface Verified {
   commits: number;
   counts: { files: number; total_bytes: number };
   contents: Map<string, Buffer>;
+  knowledge?: KnowledgeReport;
   riskPathMatches: string[];
 }
 
@@ -273,7 +295,105 @@ async function verify(
   const splitDocument = runResult.status === "split_proposed" ? runResult.artifacts.doc_path ?? "" : undefined;
   const bundle = await verifyBundle(bundleBytes, options, limits, budget, scratch, reasons, splitDocument);
   if (reasons.length > 0) throw new Rejection(reasons[0]!);
-  return { status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents, riskPathMatches: bundle.riskPathMatches };
+  const knowledge = options.knowledge === undefined && !contents.has(KNOWLEDGE_BUNDLE_FILE) && runResult.artifacts.knowledge_branch === undefined
+    ? undefined
+    : {
+      touched_paths: [...bundle.touched].filter((path) => isKnowledgeFile(path, options.knowledge?.paths ?? [])).sort(),
+      ...await knowledgeProposal(contents.get(KNOWLEDGE_BUNDLE_FILE), runResult, options, budget, scratch),
+    };
+  return {
+    status: runResult.status, tip: bundle.tip, commits: bundle.commits, counts, contents, riskPathMatches: bundle.riskPathMatches,
+    ...(knowledge === undefined ? {} : { knowledge }),
+  };
+}
+
+/**
+ * Verifies the knowledge branch's thin bundle in the repository that already holds the work branch (and so the base
+ * commit). Every commit of `base..tip` may only add or modify regular `.md` knowledge files within the pinned paths,
+ * and the net change may only add as many lines and bytes as the settings allow. Any failure rejects the proposal only.
+ */
+async function knowledgeProposal(
+  bytes: Buffer | undefined,
+  runResult: RunResult,
+  options: IngestOptions,
+  budget: Budget,
+  scratch: string,
+): Promise<Pick<KnowledgeReport, "proposal">> {
+  const proposal = options.knowledge?.proposal;
+  const named = runResult.artifacts.knowledge_branch;
+  if (bytes === undefined && named === undefined) return {};
+  const rejected = (reason: string) => ({ proposal: { verdict: "reject" as const, reasons: [reason], tip: null, files: [] } });
+  if (bytes === undefined) return rejected("knowledge-bundle-missing");
+  if (runResult.status !== "succeeded" || proposal === undefined || named !== proposal.branch || !isAllowedBranch(proposal.branch)) {
+    return rejected("knowledge-unexpected");
+  }
+  const reasons: string[] = [];
+  const repository = join(scratch, "repository.git");
+  const git = (arguments_: string[], allowed: number[] = [0]) => gitStep(arguments_, repository, budget, allowed);
+  const ref = `refs/heads/${proposal.branch}`;
+  let tip: string | null = null;
+  const files: Array<{ path: string; added_lines: number }> = [];
+  try {
+    const bundlePath = join(scratch, KNOWLEDGE_BUNDLE_FILE);
+    await writeExclusive(bundlePath, bytes);
+    await git(["bundle", "verify", bundlePath]);
+    const heads = (await git(["bundle", "list-heads", bundlePath])).stdout.split("\n").filter((line) => line.length > 0)
+      .map((line) => line.split(" ")[1] ?? "");
+    if (heads.length !== 1 || heads[0] !== ref) throw new Rejection("knowledge-bundle-invalid");
+    // No detached auto maintenance, as for the work branch's fetch.
+    await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+      "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
+    tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
+    if (tip === options.base) throw new Rejection("knowledge-zero-commits");
+    if ((await git(["merge-base", "--is-ancestor", options.base, tip], [0, 1])).exitCode !== 0) throw new Rejection("knowledge-not-descendant");
+    const commits = (await git(["rev-list", "--reverse", `${options.base}..${tip}`])).stdout.split("\n").filter((line) => line.length > 0);
+    for (const commit of commits) {
+      // Every commit, not only the net diff: a file touched and restored later still enters the merged history.
+      const raw = (await git(["diff-tree", "-r", "-m", "--root", "--no-commit-id", "--no-renames", "--raw", "-z", commit])).stdout.split("\0");
+      for (let index = 0; index + 1 < raw.length; index += 1) {
+        const meta = raw[index] ?? "";
+        if (!meta.startsWith(":")) continue;
+        const [, newMode, , , status] = meta.split(" ");
+        index += 1;
+        const path = raw[index] ?? "";
+        const problem = gitPathProblem(path);
+        if (problem !== undefined) reasons.push(`knowledge-${problem}`);
+        else if (!isKnowledgeFile(path, options.knowledge?.paths ?? []) || matchesAnyPattern(path, DEFAULT_AUTO_EXEC_PATHS)) {
+          reasons.push(`knowledge-not-knowledge-file:${path}`);
+        }
+        if (status !== "A" && status !== "M") reasons.push(`knowledge-not-addition:${path}`);
+        else if (newMode !== "100644") reasons.push(`knowledge-mode:${path}`);
+      }
+      // Append only, in every commit: a modification may not remove a line, not even one a later commit restores.
+      const numstat = (await git(["diff-tree", "-r", "-m", "--root", "--no-commit-id", "--no-renames", "--numstat", commit])).stdout;
+      for (const line of numstat.split("\n").filter((entry) => entry.length > 0)) {
+        const [, deleted, path] = line.split("\t");
+        if (deleted !== "0") reasons.push(`knowledge-not-append:${path ?? ""}`);
+      }
+    }
+    // Net added lines from numstat; added bytes from the "+" lines inside the hunks of a zero-context diff.
+    let addedLines = 0;
+    for (const line of (await git(["diff", "--numstat", "--no-renames", options.base, tip])).stdout.split("\n").filter((entry) => entry.length > 0)) {
+      const [added, , path] = line.split("\t");
+      const count = Number(added);
+      if (!Number.isSafeInteger(count)) reasons.push("knowledge-binary");
+      else {
+        addedLines += count;
+        files.push({ path: path ?? "", added_lines: count });
+      }
+    }
+    const addedBytes = addedHunkBytes((await git(["diff", "--unified=0", "--no-color", "--no-renames", options.base, tip])).stdout);
+    if (addedLines > proposal.maxAddedLines) reasons.push("knowledge-too-many-lines");
+    if (addedBytes > proposal.maxBytes) reasons.push("knowledge-too-many-bytes");
+  } catch (error: unknown) {
+    if (error instanceof Rejection) reasons.push(error.reason === "bundle-invalid" ? "knowledge-bundle-invalid" : error.reason);
+    else throw error;
+  }
+  return {
+    proposal: reasons.length === 0
+      ? { verdict: "accept", reasons: [], tip, files }
+      : { verdict: "reject", reasons: unique(reasons), tip: null, files: [] },
+  };
 }
 
 async function readInput(
@@ -402,9 +522,27 @@ function validateEvents(bytes: Buffer, limits: IngestLimits, reasons: string[]):
   }
 }
 
+/**
+ * Bytes of the added lines of a unified diff, newline included. Only lines inside a hunk count, so an added line whose
+ * text starts with "++ " is counted, and a file header ("+++ b/...") never is: a header can only come before the
+ * first "@@" of its file.
+ */
+export function addedHunkBytes(diff: string): number {
+  let inHunk = false;
+  let bytes = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) inHunk = false;
+    else if (line.startsWith("@@")) inHunk = true;
+    else if (inHunk && line.startsWith("+")) bytes += Buffer.byteLength(line.slice(1), "utf8") + 1;
+  }
+  return bytes;
+}
+
 interface BundleVerification {
   tip: string;
   commits: number;
+  /** Every path any commit of `base..tip` touched. */
+  touched: Set<string>;
   riskPathMatches: string[];
 }
 
@@ -437,7 +575,10 @@ async function verifyBundle(
   // fsck on fetch refuses malformed trees (a `..` or `.git` entry) where git applies it: observed on git 2.54,
   // not on the runner image's git 2.39.5, which accepts such a bundle. gitPathProblem below is the rule that
   // holds in both, so it is the one that must not be weakened.
-  await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
+  // Recent git detaches auto maintenance after a fetch; it would still be writing in the scratch repository when
+  // that is removed. Nothing here needs it.
+  await git(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+    "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", bundlePath, `${ref}:${ref}`]);
 
   const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
   const baseExists = await git(["cat-file", "-e", `${options.base}^{commit}`], [0, 1, 128]);
@@ -500,7 +641,7 @@ async function verifyBundle(
   }
   const rules = [...new Set([...ALWAYS_HIGH_RISK_PATHS, ...(options.highRiskPaths ?? [])])];
   const riskPathMatches = rules.filter((rule) => [...touched].some((path) => matchesPattern(path, rule)));
-  return { tip, commits, riskPathMatches };
+  return { tip, commits, riskPathMatches, touched };
 }
 
 /** Runs git on the untrusted bundle. A timeout ends the whole run; any other failure rejects the bundle. */

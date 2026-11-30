@@ -41,6 +41,12 @@ describe("renderStatusReport header", () => {
     expect(text).toContain("Production dispatch requires egress allowlist mode");
   });
 
+  it("shows the open knowledge pull requests per repository only when knowledge proposals are on", () => {
+    expect(render([], { knowledgePullRequests: [{ repository: "o/a", open: 1 }, { repository: "o/b", open: undefined }] }))
+      .toContain("知見の PR (open): o/a 1 / o/b 取得できません");
+    expect(render([])).not.toContain("知見の PR");
+  });
+
   it("reports the local gates as passed and says the remote gates are not checked", () => {
     const text = render([]);
     expect(text).toContain("dispatch: 通過");

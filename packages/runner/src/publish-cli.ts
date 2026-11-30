@@ -11,10 +11,12 @@ import { PublishError, publishBranch, type PublishOptions } from "./publish.js";
 export const PUBLISH_EXIT = { published: 0, refused: 1, usage: 2, internal: 3 } as const;
 
 const USAGE = "Usage: aidd-publish --bundle <file> --branch <aidd/...> --expected-tip <sha> "
-  + "--remote <https://github.com/owner/repo.git> [--expected-remote-tip <sha>]\n"
+  + "--remote <https://github.com/owner/repo.git> [--expected-remote-tip <sha>] "
+  + "[--knowledge-bundle <file> --knowledge-branch <aidd/...> --knowledge-expected-tip <sha>] [--time-budget-ms n]\n"
   + "  stdin: one JSON line {\"schema\":\"aidd-runner-secrets/v1\",\"token\":...,\"expires_at\":...}\n";
 
-type PublishFlag = "bundle" | "branch" | "expectedTip" | "expectedRemoteTip" | "remote" | "testingLocalRemote" | "testingRemote";
+type PublishFlag = "bundle" | "branch" | "expectedTip" | "expectedRemoteTip" | "remote" | "testingLocalRemote" | "testingRemote"
+  | "knowledgeBundle" | "knowledgeBranch" | "knowledgeExpectedTip" | "timeBudgetMs";
 
 /**
  * `--testing-local-remote` and `--testing-remote` are only ever passed by the orchestrator's test
@@ -30,8 +32,13 @@ const FLAGS: Record<string, PublishFlag> = {
   "--remote": "remote",
   "--testing-local-remote": "testingLocalRemote",
   "--testing-remote": "testingRemote",
+  "--knowledge-bundle": "knowledgeBundle",
+  "--knowledge-branch": "knowledgeBranch",
+  "--knowledge-expected-tip": "knowledgeExpectedTip",
+  "--time-budget-ms": "timeBudgetMs",
 };
-const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["expectedRemoteTip", "testingLocalRemote", "testingRemote"]);
+const KNOWLEDGE_FLAGS: readonly PublishFlag[] = ["knowledgeBundle", "knowledgeBranch", "knowledgeExpectedTip"];
+const OPTIONAL_FLAGS: ReadonlySet<PublishFlag> = new Set(["expectedRemoteTip", "testingLocalRemote", "testingRemote", "timeBudgetMs", ...KNOWLEDGE_FLAGS]);
 
 /** Credential input limits. The line carries one short token and one timestamp. */
 const ENVELOPE_MAX_BYTES = 8 * 1024;
@@ -63,6 +70,9 @@ export async function runPublishCli(argv: readonly string[], stdin: Readable): P
   }
 
   const testing = testingOptions(flags);
+  const knowledge = flags.knowledgeBundle === undefined
+    ? undefined
+    : { bundlePath: flags.knowledgeBundle, branch: flags.knowledgeBranch!, expectedTip: flags.knowledgeExpectedTip! };
   try {
     const published = await publishBranch({
       bundlePath: flags.bundle,
@@ -71,9 +81,16 @@ export async function runPublishCli(argv: readonly string[], stdin: Readable): P
       ...(flags.expectedRemoteTip === undefined ? {} : { expectedRemoteTip: flags.expectedRemoteTip }),
       remote: flags.remote,
       credential,
+      ...(knowledge === undefined ? {} : { knowledge }),
+      ...(flags.timeBudgetMs === undefined ? {} : { timeBudgetMs: Number(flags.timeBudgetMs) }),
       ...(testing === undefined ? {} : { testing }),
     });
-    process.stdout.write(`${JSON.stringify({ status: "published", branch: published.branch, tip: published.tip })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      status: "published",
+      branch: published.branch,
+      tip: published.tip,
+      ...(published.knowledge === undefined ? {} : { knowledge: published.knowledge }),
+    })}\n`);
     return PUBLISH_EXIT.published;
   } catch (error: unknown) {
     if (error instanceof PublishError) {
@@ -113,6 +130,13 @@ function parseFlags(argv: readonly string[]): Partial<Record<PublishFlag, string
   for (const flag of Object.keys(FLAGS)) {
     const key = FLAGS[flag]!;
     if (!OPTIONAL_FLAGS.has(key) && values[key] === undefined) throw new Error(`${flag} is required`);
+  }
+  if (values.timeBudgetMs !== undefined && !/^[1-9][0-9]{0,8}$/.test(values.timeBudgetMs)) {
+    throw new Error("--time-budget-ms must be a positive integer");
+  }
+  const knowledgeGiven = KNOWLEDGE_FLAGS.filter((key) => values[key] !== undefined).length;
+  if (knowledgeGiven !== 0 && knowledgeGiven !== KNOWLEDGE_FLAGS.length) {
+    throw new Error("--knowledge-bundle, --knowledge-branch and --knowledge-expected-tip go together");
   }
   return values as Partial<Record<PublishFlag, string>> & Record<"bundle" | "branch" | "expectedTip" | "remote", string>;
 }

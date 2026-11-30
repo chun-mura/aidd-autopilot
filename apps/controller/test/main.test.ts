@@ -196,6 +196,12 @@ describe("controller configuration", () => {
     await expect(loadConfig(await configFile({ notifications: { webhook_url_file: "/private/webhook-url", events: [] } }))).rejects.toThrow("notifications.events");
   });
 
+  it("keeps knowledge proposals off unless knowledge_proposals is true", async () => {
+    await expect(loadConfig(await configFile())).resolves.toMatchObject({ knowledgeProposals: false });
+    await expect(loadConfig(await configFile({ knowledge_proposals: true }))).resolves.toMatchObject({ knowledgeProposals: true });
+    await expect(loadConfig(await configFile({ knowledge_proposals: "yes" }))).rejects.toThrow("knowledge_proposals must be a boolean");
+  });
+
   it("accepts stage-scoped egress allowlists and rejects other shapes", async () => {
     await expect(loadConfig(await configFile({ egress_allowlist: ["api.github.com"] }))).rejects.toThrow("egress_allowlist");
     await expect(loadConfig(await configFile({ egress_allowlist: { build: ["example.com"] } }))).rejects.toThrow("egress_allowlist");

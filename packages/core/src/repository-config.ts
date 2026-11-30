@@ -1,4 +1,4 @@
-import { validateRepositoryConfig, type RepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
+import { knowledgePathPatternProblem, validateRepositoryConfig, type RepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
 import { defaultFollowUpPolicy, type FollowUpPolicy } from "./follow-up.js";
 import type { HostBudgets, PeriodCaps } from "./budget.js";
 
@@ -23,6 +23,8 @@ export interface RepositoryConfigSource {
 /** The resolved deps-stage setup pinned into the run request. Present only when the repository declares `setup`. */
 export type RepositorySetup = NonNullable<RunRequest["setup"]>;
 
+/** The repository's resolved knowledge settings (Issue #30), before dispatch decides whether this run may propose. */
+export type RepositoryKnowledge = NonNullable<RunRequest["knowledge"]> & { max_open_pull_requests: number };
 /** The resolved harness verification pinned into the run request. Present only when the repository declares `verify`. */
 export type RepositoryVerify = NonNullable<RunRequest["verify"]>;
 
@@ -37,6 +39,8 @@ export type ResolvedRepositoryConfig = {
   max_concurrent_runs?: number;
   blob_sha: string | null;
   setup?: RepositorySetup;
+  /** Present only when the repository declares `knowledge`. */
+  knowledge?: RepositoryKnowledge;
   /** The follow-up policy narrowed by the repository. Absent when it declares none: the host policy applies. */
   follow_up?: FollowUpPolicy;
   verify?: RepositoryVerify;
@@ -59,6 +63,9 @@ const SIZES = ["S", "M", "L"] as const;
 /** The deps stage's host timeout. A repository's setup may shorten it, never lengthen it. */
 export const HOST_SETUP_TIMEOUT_SECONDS = 900;
 
+/** Knowledge defaults (Issue #30). The knowledge phase may spend at most this share of the host task budget. */
+export const KNOWLEDGE_DEFAULTS = { paths: ["CLAUDE.md", "AGENTS.md"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5, max_open_pull_requests: 1 } as const;
+export const KNOWLEDGE_MAX_USD_SHARE = 0.2;
 /** The host's per-command timeout for harness verification. A repository may shorten it, never lengthen it. */
 export const HOST_VERIFY_TIMEOUT_SECONDS = 900;
 
@@ -154,6 +161,7 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
     errors.push(`/limits/max_concurrent_runs ${maxConcurrentRuns} exceeds the host limit ${hostMaxConcurrentRuns}`);
   }
   const setup = resolveSetup(declared.setup, errors);
+  const knowledge = resolveKnowledge(declared.knowledge, hostLimits.max_usd, errors);
   const verify = resolveVerify(declared.verify, errors);
   const followUp = resolveFollowUp(declared.follow_up, input.hostFollowUp ?? defaultFollowUpPolicy(hostLimits.max_usd), errors);
   // Default shadow: the classification is shown in the pull request body, and no label is applied.
@@ -168,6 +176,7 @@ function resolveUnbounded(input: ResolveInput): RepositoryConfigResolution {
     limits,
     ...(maxConcurrentRuns === undefined ? {} : { max_concurrent_runs: maxConcurrentRuns }),
     blob_sha: file.blob_sha,
+    ...(knowledge === undefined ? {} : { knowledge }),
     ...(setup === undefined ? {} : { setup }),
     ...(verify === undefined ? {} : { verify }),
     ...(followUp === undefined ? {} : { follow_up: followUp }),
@@ -221,6 +230,30 @@ function resolveVerify(declared: RepositoryConfig["verify"], errors: string[]): 
     errors.push(`/verify/timeout_seconds ${timeout} exceeds the host limit ${HOST_VERIFY_TIMEOUT_SECONDS}`);
   }
   return { commands: [...declared.commands], timeout_seconds: timeout };
+}
+
+/**
+ * Knowledge files are documents the next run reads, never configuration it executes, so every path pattern is
+ * checked here. The phase budget is bounded by a share of the host task budget, which the repository cannot raise.
+ */
+function resolveKnowledge(declared: RepositoryConfig["knowledge"], hostMaxUsd: number, errors: string[]): RepositoryKnowledge | undefined {
+  if (declared === undefined) return undefined;
+  const paths = declared.paths ?? [...KNOWLEDGE_DEFAULTS.paths];
+  paths.forEach((pattern, index) => {
+    const problem = knowledgePathPatternProblem(pattern);
+    if (problem !== undefined) errors.push(`/knowledge/paths/${index} ${JSON.stringify(pattern)} ${problem}`);
+  });
+  const ceiling = hostMaxUsd * KNOWLEDGE_MAX_USD_SHARE;
+  const maxUsd = declared.max_usd ?? Math.min(KNOWLEDGE_DEFAULTS.max_usd, ceiling);
+  if (maxUsd > ceiling) errors.push(`/knowledge/max_usd ${maxUsd} exceeds ${KNOWLEDGE_MAX_USD_SHARE * 100}% of the host max_usd ${hostMaxUsd}`);
+  return {
+    enabled: declared.enabled ?? false,
+    paths,
+    max_added_lines: declared.max_added_lines ?? KNOWLEDGE_DEFAULTS.max_added_lines,
+    max_bytes: declared.max_bytes ?? KNOWLEDGE_DEFAULTS.max_bytes,
+    max_usd: maxUsd,
+    max_open_pull_requests: declared.max_open_pull_requests ?? KNOWLEDGE_DEFAULTS.max_open_pull_requests,
+  };
 }
 
 function resolveSetup(declared: RepositoryConfig["setup"], errors: string[]): RepositorySetup | undefined {

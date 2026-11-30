@@ -48,6 +48,7 @@ export type {
   PullRequestPolicySource,
   IssueContext,
   IssueSource,
+  KnowledgePullRequestSource,
   LaunchedRun,
   PullRequestInput,
   PullRequestLabeler,
@@ -70,8 +71,10 @@ export {
   type RepositoryConfigSource,
   type RepositoryReviewRisk,
   type RepositoryVerify,
+  type RepositoryKnowledge,
   type ResolvedRepositoryConfig,
 } from "./repository-config.js";
+export { KNOWLEDGE_LABEL } from "./knowledge-pull-request.js";
 export { isRiskLabel, RISK_LABELS, reviewRiskOutcome, type ReviewRiskOutcome, type RiskLabel } from "./review-risk.js";
 export {
   budgetCapReachedEvent,

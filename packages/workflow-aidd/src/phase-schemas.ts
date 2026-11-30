@@ -117,6 +117,29 @@ const reviewSchema: JsonSchema = {
   },
 };
 
+/** aidd:knowledge-proposal's output. Placement, evidence ids, and limits are checked by planKnowledge in knowledge.ts. */
+const knowledgeSchema: JsonSchema = {
+  type: "object",
+  required: ["proposals", "summary"],
+  properties: {
+    proposals: {
+      type: "array",
+      maxItems: 5,
+      items: {
+        type: "object",
+        required: ["path", "rationale", "evidence", "change"],
+        properties: {
+          path: nonEmptyString,
+          rationale: publishedText,
+          evidence: { type: "array", minItems: 1, items: { type: "string", pattern: findingIdPattern } },
+          change: { type: "string", not: { pattern: toolMarkupPattern } },
+        },
+      },
+    },
+    summary: { ...publishedText, maxLength: 2000, pattern: "\\S" },
+  },
+};
+
 /**
  * A follow-up's answer to each review finding. Every rationale is posted on the pull request, so it gets the
  * published-text check whatever the status; a fixed finding cites the commits that fixed it.
@@ -155,6 +178,7 @@ const phaseSchemas: Record<string, JsonSchema> = {
   implement: implementSchema,
   verify: verifySchema,
   review: reviewSchema,
+  knowledge: knowledgeSchema,
   // The contract schema itself: its guard (validateRiskAssessment) and the controller use the same one.
   risk: riskAssessmentSchema,
 };

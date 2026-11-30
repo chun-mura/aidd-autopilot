@@ -19,3 +19,5 @@ export {
   type WorkflowRequest,
   type WorkflowRunRequest,
 } from "./workflow.js";
+export { GitKnowledgeWriter } from "./git-knowledge-writer.js";
+export { applyKnowledgeChange, type KnowledgeWriter } from "./knowledge.js";

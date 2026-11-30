@@ -5,7 +5,7 @@ import { access, chmod, lstat, mkdir, open, readFile, readdir, realpath, rename,
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
+import { knowledgeBranchFor, validateRunRequest, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import {
   Controller,
   defaultFollowUpPolicy,
@@ -20,6 +20,7 @@ import {
   type RepositoryConfigLoader,
   type IssueContext,
   type IssueSource,
+  type KnowledgePullRequestSource,
   type PullRequestInput,
   type PullRequestLabeler,
   type RiskLabel,
@@ -144,6 +145,8 @@ interface ControllerSystem {
   shadow?: ShadowIssueSource;
   /** Absent when no notification is configured, and always in shadow mode (dry-run notifies no one). */
   notifier?: HoldingNotifier;
+  /** Asked by `status` for the open aidd:knowledge pull requests. Absent in shadow mode. */
+  knowledgePullRequests?: KnowledgePullRequestSource;
 }
 
 /**
@@ -366,6 +369,8 @@ export function composeController(config: ControllerConfig, shadowMode = false):
   const controller = new Controller({
     emergencyStop: () => activeEmergencyStopMessage(config.dataDirectory),
     ...(notifier === undefined ? {} : { notifier }),
+    // A shadow run never publishes, so it never proposes knowledge either.
+    ...(shadowMode ? {} : { knowledge: { enabled: config.knowledgeProposals === true, pullRequests: productionIssue } }),
     issue,
     // The same adapter (or its shadow stand-in, which writes nothing): labels go through the controller token only.
     pullRequestLabeler: shadow ?? productionIssue,
@@ -396,6 +401,7 @@ export function composeController(config: ControllerConfig, shadowMode = false):
     stateDirectory,
     ...(shadow === undefined ? {} : { shadow }),
     ...(notifier === undefined ? {} : { notifier }),
+    ...(shadowMode ? {} : { knowledgePullRequests: productionIssue }),
   };
 }
 
@@ -499,6 +505,9 @@ export async function runCli(arguments_: string[], dependencies: CliDependencies
           .map((ledger) => ({ repository: ledger.repository, number: ledger.number, reason: ledger.halted!.reason }));
         stdout.write(renderStatusReport({
           records: scan.records, now: now(), emergencyStop: stop, gate, haltedPullRequests, budgets: budgetUsages(config, scan.records, now()),
+          ...(config.knowledgeProposals === true && system.knowledgePullRequests !== undefined
+            ? { knowledgePullRequests: await openKnowledgePullRequests(system.knowledgePullRequests, config.repositories) }
+            : {}),
         }));
       }
       for (const failure of scan.unreadable) stderr.write(`${describeRunFailure(failure)}\n`);
@@ -698,6 +707,8 @@ export interface EmergencyStopRun {
   run_id: string;
   state: string;
   branch: string;
+  /** Set when the run could propose knowledge: that branch may have been pushed before the stop too (Issue #30). */
+  knowledge_branch?: string;
   pull_request_url?: string;
 }
 
@@ -828,6 +839,7 @@ async function runEmergencyStop(input: {
       run_id: record.run_id,
       state: record.state,
       branch: record.request?.workspace.branch ?? "",
+      ...(record.request?.knowledge?.enabled === true ? { knowledge_branch: knowledgeBranchFor(record.request.workspace.branch) } : {}),
       ...(record.pull_request_url === undefined ? {} : { pull_request_url: record.pull_request_url }),
     }));
   return {
@@ -1238,6 +1250,18 @@ function budgetUsages(config: ControllerConfig, records: readonly RunRecord[], n
 }
 
 /** Parses the optional `--json` flag of `status`. Returns undefined for anything else. */
+/** A repository GitHub could not be asked for is shown as unavailable; status still prints the rest. */
+async function openKnowledgePullRequests(
+  source: KnowledgePullRequestSource,
+  repositories: readonly string[],
+): Promise<Array<{ repository: string; open: number | undefined }>> {
+  const counts: Array<{ repository: string; open: number | undefined }> = [];
+  for (const repository of repositories) {
+    counts.push({ repository, open: await source.countOpenKnowledgePullRequests(repository).catch(() => undefined) });
+  }
+  return counts;
+}
+
 function parseStatus(arguments_: string[]): { json: boolean } | undefined {
   if (arguments_.length === 0) return { json: false };
   return arguments_.length === 1 && arguments_[0] === "--json" ? { json: true } : undefined;

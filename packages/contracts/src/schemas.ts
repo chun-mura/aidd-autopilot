@@ -11,6 +11,11 @@ const maxUsdBySize = {
   },
 } as const;
 
+/** knowledge.paths entries. Their form is checked by knowledgePathPatternProblem when the config is resolved. */
+const knowledgePaths = { type: "array", minItems: 1, maxItems: 20, items: { type: "string", minLength: 1, maxLength: 200 } } as const;
+const knowledgeMaxAddedLines = { type: "integer", minimum: 1, maximum: 200 } as const;
+const knowledgeMaxBytes = { type: "integer", minimum: 1, maximum: 16384 } as const;
+
 /** One deps-stage command. Control characters are refused: each command is passed as one argv entry. */
 const setupCommand = { type: "string", minLength: 1, maxLength: 1000, pattern: "^[^\\u0000-\\u001f\\u007f]+$" } as const;
 const MAX_SETUP_COMMANDS = 20;
@@ -142,6 +147,21 @@ export const runRequestSchema = {
         working_dir: nonEmptyString, branch: nonEmptyString, artifact_dir: nonEmptyString,
         /** Branch the workspace starts from and the pull request targets. Absent on requests written before base_branch existed. */
         base_branch: nonEmptyString,
+      },
+    },
+    /**
+     * Knowledge proposal settings pinned at dispatch (Issue #30). Absent when the repository declares no `knowledge`.
+     * `paths` also marks a work pull request that changes a knowledge file; `enabled` lets the run propose additions.
+     */
+    knowledge: {
+      type: "object", additionalProperties: false,
+      required: ["enabled", "paths", "max_added_lines", "max_bytes", "max_usd"],
+      properties: {
+        enabled: { type: "boolean" },
+        paths: knowledgePaths,
+        max_added_lines: knowledgeMaxAddedLines,
+        max_bytes: knowledgeMaxBytes,
+        max_usd: { type: "number", minimum: 0 },
       },
     },
     /** Resolved deps-stage setup. Absent when the repository declares none, which keeps the npm default. */
@@ -307,6 +327,18 @@ export const repositoryConfigSchema = {
         commands: { type: "array", maxItems: MAX_SETUP_COMMANDS, items: setupCommand },
         allow_install_scripts: { type: "boolean" },
         timeout_seconds: { type: "integer", minimum: 1 },
+      },
+    },
+    knowledge: {
+      type: "object", additionalProperties: false,
+      properties: {
+        enabled: { type: "boolean" },
+        paths: knowledgePaths,
+        max_added_lines: knowledgeMaxAddedLines,
+        max_bytes: knowledgeMaxBytes,
+        max_usd: { type: "number", minimum: 0 },
+        /** Open aidd:knowledge pull requests at which dispatch stops proposing more. */
+        max_open_pull_requests: { type: "integer", minimum: 1, maximum: 3 },
       },
     },
     verify: {

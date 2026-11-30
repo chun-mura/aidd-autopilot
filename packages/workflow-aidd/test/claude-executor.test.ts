@@ -1,3 +1,6 @@
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildClaudeArguments, ClaudeCodeExecutor, takeModelCredential } from "../src/claude-executor.js";
 
@@ -120,6 +123,15 @@ describe("ClaudeCodeExecutor cost accounting", () => {
     ]);
   });
 
+  it("gives the knowledge phase no tool that writes, runs a command, or starts an agent, and keeps project instructions loaded", () => {
+    const argv = buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25, jsonSchema: summarySchema, readOnly: true, knowledgeTools: true });
+    expect(argv[argv.indexOf("--tools") + 1]).toBe("Read,Glob,Grep,Skill");
+    expect(argv[argv.indexOf("--allowedTools") + 1]).toBe("Read,Glob,Grep");
+    // The next run reads merged knowledge through the project's CLAUDE.md: nothing may switch project settings off.
+    expect(argv).not.toContain("--setting-sources");
+    expect(buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25, jsonSchema: summarySchema })).not.toContain("--setting-sources");
+  });
+
   it("withholds Write, Edit, Skill, and Agent from a read-only phase", () => {
     const argv = buildClaudeArguments({ maxTurns: 7, maxBudgetUsd: 1.25, jsonSchema: summarySchema, readOnly: true });
 
@@ -218,5 +230,29 @@ describe("ClaudeCodeExecutor structured output", () => {
     const result = await executor.execute({ phase: "implement", prompt: "p", cwd: "/tmp", maxTurns: 1, maxBudgetUsd: 2, jsonSchema: summarySchema });
 
     expect(result).toMatchObject({ kind: "failure", failure: { kind: "execution" } });
+  });
+});
+
+describe("ClaudeCodeExecutor time limit", () => {
+  it("stops a claude process that outlives timeoutMs and reports an execution failure", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "aidd-claude-timeout-"));
+    const previousPath = process.env.PATH;
+    try {
+      await writeFile(join(directory, "claude"), "#!/bin/sh\nsleep 30\n");
+      await chmod(join(directory, "claude"), 0o755);
+      process.env.PATH = `${directory}:${previousPath ?? ""}`;
+      const started = Date.now();
+
+      const result = await new ClaudeCodeExecutor().execute({
+        phase: "knowledge", prompt: "p", cwd: directory, maxTurns: 1, maxBudgetUsd: 1, jsonSchema: summarySchema, timeoutMs: 200,
+      });
+
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(result).toMatchObject({ kind: "failure", failure: { kind: "execution" } });
+      expect(result.kind === "failure" && result.failure.message).toContain("stopped after 200 ms");
+    } finally {
+      process.env.PATH = previousPath;
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

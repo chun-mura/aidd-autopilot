@@ -1542,3 +1542,131 @@ describe("Controller notifications", () => {
     expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
   });
 });
+
+describe("knowledge proposals", () => {
+  const knowledgeConfig = { enabled: true, paths: ["CLAUDE.md"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5, max_open_pull_requests: 1 };
+  const withKnowledge = (artifacts: Record<string, string>) => {
+    const result = succeededResult({ branch: "aidd/issue-7", pr: { title: "x", body: "本文" } });
+    return { ...result, artifacts: { ...result.artifacts, ...artifacts } };
+  };
+  const proposed = {
+    knowledge_branch: "aidd/issue-7-knowledge",
+    knowledge_files: JSON.stringify([{ path: "CLAUDE.md", added_lines: 3 }]),
+    knowledge_summary: "lint の違いを足す @someone <!-- hidden -->",
+  };
+
+  class FakeKnowledge {
+    readonly calls: string[] = [];
+    readonly pullRequests: PullRequestInput[] = [];
+    readonly comments: Array<{ url: string; body: string; key: string }> = [];
+    constructor(private readonly options: { open?: number; publishError?: Error } = {}) {}
+    async countOpenKnowledgePullRequests(): Promise<number> { this.calls.push("count"); return this.options.open ?? 0; }
+    async publishKnowledgePullRequest(_task: TaskRef, input: PullRequestInput): Promise<string> {
+      this.calls.push("publishKnowledge");
+      if (this.options.publishError !== undefined) throw this.options.publishError;
+      this.pullRequests.push(input);
+      return "https://example.test/o/r/pull/2";
+    }
+    async commentOnPullRequest(_task: TaskRef, url: string, body: string, key: string): Promise<void> {
+      this.calls.push("comment");
+      this.comments.push({ url, body, key });
+    }
+  }
+
+  function knowledgePorts(result: unknown, options: { host?: boolean; open?: number; publishError?: Error; repository?: Partial<typeof knowledgeConfig> } = {}) {
+    const pullRequests = new FakeKnowledge(options);
+    const ports = {
+      ...makePorts(result),
+      repositoryConfig: (_repository: string): RepositoryConfigResolution => ({
+        ok: true, base_branch: "develop", limits: { max_usd: 4, max_wall_clock_seconds: 600, max_attempts: 2 }, blob_sha: "b",
+        knowledge: { ...knowledgeConfig, ...options.repository },
+      }),
+      knowledge: { enabled: options.host ?? true, pullRequests },
+    };
+    return { ports, pullRequests };
+  }
+
+  it("pins enabled knowledge settings into the request when the repository and host enable it and the cap is not reached", async () => {
+    const { ports } = knowledgePorts(withKnowledge({}));
+    await tick(new Controller(ports));
+    expect(ports.artifacts.requests[0]?.knowledge).toEqual({ enabled: true, paths: ["CLAUDE.md"], max_added_lines: 40, max_bytes: 4096, max_usd: 0.5 });
+  });
+
+  it.each([
+    ["the host disables it", { host: false }],
+    ["the repository disables it", { repository: { enabled: false } }],
+    ["the open knowledge pull requests reach the cap", { open: 1 }],
+  ])("pins knowledge disabled when %s", async (_name, options) => {
+    const { ports } = knowledgePorts(withKnowledge({}), options);
+    await tick(new Controller(ports));
+    expect(ports.artifacts.requests[0]?.knowledge).toMatchObject({ enabled: false, paths: ["CLAUDE.md"] });
+  });
+
+  it("opens the knowledge pull request after the work pull request and before done, with the fixed body", async () => {
+    const { ports, pullRequests } = knowledgePorts(withKnowledge(proposed));
+    await tick(new Controller(ports));
+    expect(ports.issue.calls).toEqual(["markRunning", "publishPullRequest", "markDone"]);
+    expect(pullRequests.calls).toEqual(["count", "publishKnowledge"]);
+    const input = pullRequests.pullRequests[0]!;
+    expect(input).toMatchObject({ branch: "aidd/issue-7-knowledge", base: "develop", title: "知見: #7", idempotency_key: "run-1:knowledge" });
+    expect(input.body.startsWith("この PR は次の run から読まれる指示を変えます。自動ではマージされません。")).toBe(true);
+    expect(input.body).toContain("- 作業の PR: https://example.test/o/r/pull/1");
+    expect(input.body).toContain("`CLAUDE.md` (+3 行)");
+    expect(input.body).toContain("> lint の違いを足す @\u200bsomeone &lt;!-- hidden -->");
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "succeeded", knowledge_pull_request: { url: "https://example.test/o/r/pull/2" } });
+  });
+
+  it("cuts the summary to 2000 characters", async () => {
+    const { ports, pullRequests } = knowledgePorts(withKnowledge({ ...proposed, knowledge_summary: "あ".repeat(2500) }));
+    await tick(new Controller(ports));
+    expect(pullRequests.pullRequests[0]!.body).toContain(`> ${"あ".repeat(2000)}`);
+    expect(pullRequests.pullRequests[0]!.body).not.toContain("あ".repeat(2001));
+  });
+
+  it("tells the work pull request once when the knowledge pull request fails, and still succeeds", async () => {
+    const { ports, pullRequests } = knowledgePorts(withKnowledge(proposed), { publishError: new Error("422") });
+    await tick(new Controller(ports));
+    expect(pullRequests.comments).toEqual([{ url: "https://example.test/o/r/pull/1", body: expect.stringContaining("aidd/issue-7-knowledge"), key: "run-1:knowledge-failed" }]);
+    expect(ports.store.records.get("run-1")).toMatchObject({ state: "succeeded", knowledge_pull_request: { error: expect.stringContaining("422") } });
+  });
+
+  it("opens no knowledge pull request for another branch name or a request with knowledge disabled, and reports missing files", async () => {
+    for (const [artifacts, options] of [
+      [{ ...proposed, knowledge_branch: "aidd/other" }, {}],
+      [proposed, { open: 1 }],
+    ] as const) {
+      const { ports, pullRequests } = knowledgePorts(withKnowledge(artifacts), options);
+      await tick(new Controller(ports));
+      expect(pullRequests.calls).not.toContain("publishKnowledge");
+      expect(ports.store.records.get("run-1")?.state).toBe("succeeded");
+    }
+    const { ports, pullRequests } = knowledgePorts(withKnowledge({ knowledge_branch: "aidd/issue-7-knowledge" }));
+    await tick(new Controller(ports));
+    expect(pullRequests.calls).toEqual(["count", "comment"]);
+  });
+
+  it("does not open the knowledge pull request under an emergency stop", async () => {
+    const { ports, pullRequests } = knowledgePorts(withKnowledge(proposed));
+    const stop = { on: false };
+    const issue = ports.issue;
+    const publish = issue.publishPullRequest.bind(issue);
+    // The stop lands right after the work pull request is opened.
+    issue.publishPullRequest = async (taskRef: TaskRef, input: PullRequestInput) => {
+      const url = await publish(taskRef, input);
+      stop.on = true;
+      return url;
+    };
+    await tick(new Controller({ ...ports, emergencyStop: async () => (stop.on ? "operator stop" : undefined) }));
+    expect(pullRequests.calls).not.toContain("publishKnowledge");
+    expect(ports.store.records.get("run-1")?.state).toBe("blocked");
+  });
+
+  it("adds the fixed notice to a work pull request that changes knowledge files", async () => {
+    const { ports } = knowledgePorts(withKnowledge({ knowledge_paths_touched: JSON.stringify(["CLAUDE.md", "docs/a.md"]) }), { host: false });
+    await tick(new Controller(ports));
+    expect(ports.issue.pullRequests[0]!.body).toContain("この PR は知識ファイル (`CLAUDE.md`, `docs/a.md`) を変更しています。次の run からの指示が変わります");
+    const { ports: plain } = knowledgePorts(withKnowledge({ knowledge_paths_touched: JSON.stringify([".claude/x.md", "src/a.ts"]) }));
+    await tick(new Controller(plain));
+    expect(plain.issue.pullRequests[0]!.body).not.toContain("知識ファイル");
+  });
+});
