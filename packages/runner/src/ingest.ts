@@ -47,6 +47,8 @@ export const DEFAULT_AUTO_EXEC_PATHS: readonly string[] = [
   "**/.envrc",
   ".vscode/**",
   ".devcontainer/**",
+  // The single-file form of the dev container definition; its lifecycle commands run when the container is built.
+  ".devcontainer.json",
   ".husky/**",
   // Local git hook managers: a hook installed on a developer's machine runs whatever these define on the next commit.
   ".githooks/**",

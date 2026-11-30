@@ -490,7 +490,7 @@ run の label が付いたものを全部削除し、残数が 0 であること
   自動実行されるパス・0 commit を拒否する。host は成果物を展開も実行もしない
 - 自動実行されるパスの既定は `packages/runner/src/ingest.ts` の `DEFAULT_AUTO_EXEC_PATHS`。CI・エディタ・git hook・
   Claude Code が人の確認の前に読み込んで実行するもの (`.github/workflows/**`・`.github/actions/**`・`.gitmodules`・
-  `**/.envrc`・`.vscode/**`・`.devcontainer/**`・`.husky/**`・`.githooks/**`・`.pre-commit-config.yaml`・`lefthook.yml`・
+  `**/.envrc`・`.vscode/**`・`.devcontainer/**`・`.devcontainer.json`・`.husky/**`・`.githooks/**`・`.pre-commit-config.yaml`・`lefthook.yml`・
   `.lefthook.yml`・`**/.claude/**`・`**/.mcp.json`) と `.aidd/autopilot.json` を含む。パターンは repository root からの
   path に当てる。`**/` で始まるものはどの深さでも当たる (`packages/x/.claude/settings.json` も拒否する)。サブディレクトリで
   起動した Claude Code や、そこへ入った direnv がその場所の設定を読み込むため。どの commit で触れても、後の commit で

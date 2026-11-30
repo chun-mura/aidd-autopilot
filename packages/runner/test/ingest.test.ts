@@ -413,6 +413,7 @@ describe("ingestRun", () => {
         ".pre-commit-config.yaml": "repos: []\n",
         "lefthook.yml": "x\n",
         ".lefthook.yml": "x\n",
+        ".devcontainer.json": "{}\n",
       },
     });
 
@@ -428,6 +429,7 @@ describe("ingestRun", () => {
       ".pre-commit-config.yaml",
       "lefthook.yml",
       ".lefthook.yml",
+      ".devcontainer.json",
     ]) {
       expect(reasons).toContain(`auto-exec-path:${path}`);
     }
