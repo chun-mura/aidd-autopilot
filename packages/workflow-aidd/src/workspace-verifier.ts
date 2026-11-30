@@ -1,5 +1,6 @@
 export interface WorkspaceVerifier {
-  inspectLocal(input: { cwd: string; branch: string }): Promise<{ branch: string; clean: boolean }>;
+  /** `head` is the commit the branch points at, so harness verification can tell whether a later phase committed. */
+  inspectLocal(input: { cwd: string; branch: string }): Promise<{ branch: string; clean: boolean; head: string }>;
   verifyDesignDocument(input: { cwd: string; branch: string; path: string }): Promise<boolean>;
   /** True when the base commit resolves and HEAD differs from it only by adding `path`. */
   verifyDesignDocumentOnlyChange(input: { cwd: string; base: string; path: string }): Promise<boolean>;

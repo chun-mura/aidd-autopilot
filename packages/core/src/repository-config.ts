@@ -21,6 +21,9 @@ export interface RepositoryConfigSource {
 /** The resolved deps-stage setup pinned into the run request. Present only when the repository declares `setup`. */
 export type RepositorySetup = NonNullable<RunRequest["setup"]>;
 
+/** The resolved harness verification pinned into the run request. Present only when the repository declares `verify`. */
+export type RepositoryVerify = NonNullable<RunRequest["verify"]>;
+
 export type ResolvedRepositoryConfig = {
   ok: true;
   base_branch: string;
@@ -29,6 +32,7 @@ export type ResolvedRepositoryConfig = {
   max_concurrent_runs?: number;
   blob_sha: string | null;
   setup?: RepositorySetup;
+  verify?: RepositoryVerify;
 };
 
 export type RepositoryConfigResolution =
@@ -44,6 +48,9 @@ const SIZES = ["S", "M", "L"] as const;
 
 /** The deps stage's host timeout. A repository's setup may shorten it, never lengthen it. */
 export const HOST_SETUP_TIMEOUT_SECONDS = 900;
+
+/** The host's per-command timeout for harness verification. A repository may shorten it, never lengthen it. */
+export const HOST_VERIFY_TIMEOUT_SECONDS = 900;
 
 /** The subset of `git check-ref-format --branch` rules that can be checked without git. */
 export function isValidBranchName(name: string): boolean {
@@ -132,15 +139,26 @@ function resolveUnbounded(input: {
     errors.push(`/limits/max_concurrent_runs ${maxConcurrentRuns} exceeds the host limit ${hostMaxConcurrentRuns}`);
   }
   const setup = resolveSetup(declared.setup, errors);
+  const verify = resolveVerify(declared.verify, errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
-  const base = {
-    ok: true as const,
+  return {
+    ok: true,
     base_branch: declared.base_branch ?? snapshot.default_branch,
     limits,
     ...(maxConcurrentRuns === undefined ? {} : { max_concurrent_runs: maxConcurrentRuns }),
     blob_sha: file.blob_sha,
+    ...(setup === undefined ? {} : { setup }),
+    ...(verify === undefined ? {} : { verify }),
   };
-  return setup === undefined ? base : { ...base, setup };
+}
+
+function resolveVerify(declared: RepositoryConfig["verify"], errors: string[]): RepositoryVerify | undefined {
+  if (declared === undefined) return undefined;
+  const timeout = declared.timeout_seconds ?? HOST_VERIFY_TIMEOUT_SECONDS;
+  if (timeout > HOST_VERIFY_TIMEOUT_SECONDS) {
+    errors.push(`/verify/timeout_seconds ${timeout} exceeds the host limit ${HOST_VERIFY_TIMEOUT_SECONDS}`);
+  }
+  return { commands: [...declared.commands], timeout_seconds: timeout };
 }
 
 function resolveSetup(declared: RepositoryConfig["setup"], errors: string[]): RepositorySetup | undefined {

@@ -6,6 +6,7 @@ import { BLOCK_REASONS, type BlockReasonCode, type NotificationEvent, type Notif
 import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type ResolvedRepositoryConfig } from "./repository-config.js";
 import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
+import { verificationSection } from "./verification-section.js";
 
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 15 * 60_000;
@@ -355,6 +356,7 @@ export class Controller {
       limits,
       workspace: repositoryConfig === undefined ? workspace : { ...workspace, base_branch: repositoryConfig.base_branch },
       ...(repositoryConfig?.setup === undefined ? {} : { setup: repositoryConfig.setup }),
+      ...(repositoryConfig?.verify === undefined ? {} : { verify: repositoryConfig.verify }),
     };
     const queued: RunRecord = {
       run_id: runId,
@@ -579,6 +581,13 @@ export class Controller {
         await this.blockWithNotice(record, "Run result branch does not match the requested workspace branch", "invalid_result");
         return;
       }
+      const verification = verificationSection(request.verify, result.artifacts.harness_verification);
+      if (!verification.ok) {
+        // The publish stage has already pushed the branch, so the notice names it for the operator.
+        await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; branch ${branch} was pushed and stays on the remote`);
+        return;
+      }
+      body = `${body}\n\n${verification.text}`;
       let pullRequestUrl = record.pull_request_url;
       let withPullRequest = record;
       if (pullRequestUrl === undefined) {

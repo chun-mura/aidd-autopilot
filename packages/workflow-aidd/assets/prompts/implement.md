@@ -1,2 +1,2 @@
-Use the Skill tool to run `superpowers:test-driven-development` and implement the issue on the requested branch. Keep scope minimal, run focused checks, and commit the changes. Return exactly:
+Use the Skill tool to run `superpowers:test-driven-development` and implement the issue on the requested branch. Keep scope minimal, run focused checks, and commit the changes. If the prompt lists "Declared check commands", the harness runs them after this phase and opens no pull request unless every one exits 0, so run them before you finish. Return exactly:
 {"summary":"Japanese PR-ready summary"}

@@ -3,6 +3,7 @@ export type {
   ArtifactDiagnosticReason,
   ArtifactFailureDiagnostics,
   ExecutionMetadata,
+  HarnessVerification,
   RepositoryConfig,
   RunEvent,
   RunRequest,
@@ -16,4 +17,4 @@ export {
   runRequestSchema,
   runResultSchema,
 } from "./schemas.js";
-export { validateRepositoryConfig, validateRunEvent, validateRunRequest, validateRunResult, type ValidationResult } from "./validate.js";
+export { validateHarnessVerification, validateRepositoryConfig, validateRunEvent, validateRunRequest, validateRunResult, type ValidationResult } from "./validate.js";

@@ -12,6 +12,15 @@ afterEach(async () => {
 });
 
 describe("GitWorkspaceVerifier", () => {
+  it("reports the branch, cleanliness, and the commit the branch points at", async () => {
+    const repository = await repositoryWithDesignDirectory();
+    const branch = (await git(repository, ["branch", "--show-current"])).trim();
+    const head = (await git(repository, ["rev-parse", "HEAD"])).trim();
+
+    await expect(new GitWorkspaceVerifier().inspectLocal({ cwd: repository, branch }))
+      .resolves.toEqual({ branch, clean: true, head });
+  });
+
   it("accepts a committed regular design document inside the repository", async () => {
     const repository = await repositoryWithDesignDirectory();
     const branch = await git(repository, ["branch", "--show-current"]);
