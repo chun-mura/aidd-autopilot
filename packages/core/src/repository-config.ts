@@ -1,4 +1,5 @@
 import { validateRepositoryConfig, type RepositoryConfig, type RunRequest } from "@aidd-autopilot/contracts";
+import { defaultFollowUpPolicy, type FollowUpPolicy } from "./follow-up.js";
 
 export const REPOSITORY_CONFIG_PATH = ".aidd/autopilot.json";
 
@@ -29,6 +30,8 @@ export type ResolvedRepositoryConfig = {
   max_concurrent_runs?: number;
   blob_sha: string | null;
   setup?: RepositorySetup;
+  /** The follow-up policy narrowed by the repository. Absent when it declares none: the host policy applies. */
+  follow_up?: FollowUpPolicy;
 };
 
 export type RepositoryConfigResolution =
@@ -61,6 +64,8 @@ export function isValidBranchName(name: string): boolean {
 export function resolveRepositoryConfig(input: {
   hostLimits: RunRequest["limits"];
   hostMaxConcurrentRuns: number;
+  /** The host follow-up policy. Defaults to defaultFollowUpPolicy(hostLimits.max_usd). */
+  hostFollowUp?: FollowUpPolicy;
   snapshot: RepositoryConfigSnapshot;
 }): RepositoryConfigResolution {
   const resolution = resolveUnbounded(input);
@@ -85,6 +90,7 @@ function truncateError(error: string): string {
 function resolveUnbounded(input: {
   hostLimits: RunRequest["limits"];
   hostMaxConcurrentRuns: number;
+  hostFollowUp?: FollowUpPolicy;
   snapshot: RepositoryConfigSnapshot;
 }): RepositoryConfigResolution {
   const { hostLimits, hostMaxConcurrentRuns, snapshot } = input;
@@ -132,15 +138,31 @@ function resolveUnbounded(input: {
     errors.push(`/limits/max_concurrent_runs ${maxConcurrentRuns} exceeds the host limit ${hostMaxConcurrentRuns}`);
   }
   const setup = resolveSetup(declared.setup, errors);
+  const followUp = resolveFollowUp(declared.follow_up, input.hostFollowUp ?? defaultFollowUpPolicy(hostLimits.max_usd), errors);
   if (errors.length > 0) return { ok: false, errors, blob_sha: file.blob_sha };
-  const base = {
+  return {
     ok: true as const,
     base_branch: declared.base_branch ?? snapshot.default_branch,
     limits,
     ...(maxConcurrentRuns === undefined ? {} : { max_concurrent_runs: maxConcurrentRuns }),
     blob_sha: file.blob_sha,
+    ...(setup === undefined ? {} : { setup }),
+    ...(followUp === undefined ? {} : { follow_up: followUp }),
   };
-  return setup === undefined ? base : { ...base, setup };
+}
+
+const FOLLOW_UP_LIMIT_KEYS = ["max_runs_per_pull_request", "max_usd_per_pull_request", "max_consecutive_failures"] as const;
+
+function resolveFollowUp(declared: RepositoryConfig["follow_up"], host: FollowUpPolicy, errors: string[]): FollowUpPolicy | undefined {
+  if (declared === undefined) return undefined;
+  const policy: FollowUpPolicy = { ...host, review: host.review && (declared.review ?? true) };
+  for (const key of FOLLOW_UP_LIMIT_KEYS) {
+    const value = declared[key];
+    if (value === undefined) continue;
+    if (value > host[key]) errors.push(`/follow_up/${key} ${value} exceeds the host limit ${host[key]}`);
+    else policy[key] = value;
+  }
+  return policy;
 }
 
 function resolveSetup(declared: RepositoryConfig["setup"], errors: string[]): RepositorySetup | undefined {
@@ -168,13 +190,19 @@ export class RepositoryConfigTable implements RepositoryConfigLoader {
     private readonly repositories: readonly string[],
     private readonly hostLimits: RunRequest["limits"],
     private readonly hostMaxConcurrentRuns: number,
+    private readonly hostFollowUp?: FollowUpPolicy,
   ) {}
 
   async load(): Promise<ReadonlyMap<string, RepositoryConfigResolution>> {
     const entries: Array<[string, RepositoryConfigResolution]> = [];
     for (const repository of this.repositories) {
       const snapshot = await this.source.read(repository);
-      entries.push([repository, resolveRepositoryConfig({ hostLimits: this.hostLimits, hostMaxConcurrentRuns: this.hostMaxConcurrentRuns, snapshot })]);
+      entries.push([repository, resolveRepositoryConfig({
+        hostLimits: this.hostLimits,
+        hostMaxConcurrentRuns: this.hostMaxConcurrentRuns,
+        ...(this.hostFollowUp === undefined ? {} : { hostFollowUp: this.hostFollowUp }),
+        snapshot,
+      })]);
     }
     this.loaded = new Map(entries);
     return this.loaded;

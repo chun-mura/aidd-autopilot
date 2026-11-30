@@ -25,7 +25,15 @@ function formatErrors(errors: ErrorObject[] | null | undefined): string[] {
   return (errors ?? []).map((error) => `${error.instancePath || "/"} ${error.message ?? "is invalid"}`);
 }
 
-export const validateRunRequest = (value: unknown): ValidationResult<RunRequest> => validate(validateRequest, value);
+export const validateRunRequest = (value: unknown): ValidationResult<RunRequest> => {
+  const result = validate(validateRequest, value);
+  if (!result.ok) return result;
+  // The section and the kind go together, so a run is never half follow-up.
+  if ((result.value.kind === "follow_up") !== (result.value.follow_up !== undefined)) {
+    return { ok: false, errors: ["/follow_up must be present exactly when /kind is follow_up"] };
+  }
+  return result;
+};
 export const validateRunResult = (value: unknown): ValidationResult<RunResult> => {
   const result = validate(validateResult, value);
   if (!result.ok) return result;

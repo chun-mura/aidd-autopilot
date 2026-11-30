@@ -180,3 +180,40 @@ describe("resolveRepositoryConfig setup", () => {
       .toMatchObject({ ok: true, setup: { timeout_seconds: 900 } });
   });
 });
+
+describe("resolveRepositoryConfig follow_up", () => {
+  const hostFollowUp = { review: true, max_runs_per_pull_request: 3, max_usd_per_pull_request: 10, max_consecutive_failures: 2, poll_interval_seconds: 300 };
+
+  it("leaves follow_up out when the repository declares none, so the host policy applies", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, hostFollowUp, snapshot: present({ schema_version: 1 }) }))
+      .not.toHaveProperty("follow_up");
+  });
+
+  it("narrows the host policy with the declared values", () => {
+    expect(resolveRepositoryConfig({
+      hostLimits, hostMaxConcurrentRuns, hostFollowUp,
+      snapshot: present({ schema_version: 1, follow_up: { review: false, max_runs_per_pull_request: 1, max_usd_per_pull_request: 4 } }),
+    })).toMatchObject({
+      ok: true,
+      follow_up: { review: false, max_runs_per_pull_request: 1, max_usd_per_pull_request: 4, max_consecutive_failures: 2, poll_interval_seconds: 300 },
+    });
+  });
+
+  it("rejects a value larger than the host's instead of clamping it", () => {
+    const resolution = resolveRepositoryConfig({
+      hostLimits, hostMaxConcurrentRuns, hostFollowUp,
+      snapshot: present({ schema_version: 1, follow_up: { max_runs_per_pull_request: 4, max_usd_per_pull_request: 10.5, max_consecutive_failures: 3 } }),
+    });
+    expect(resolution).toMatchObject({ ok: false });
+    expect(resolution.ok ? [] : resolution.errors).toEqual([
+      "/follow_up/max_runs_per_pull_request 4 exceeds the host limit 3",
+      "/follow_up/max_usd_per_pull_request 10.5 exceeds the host limit 10",
+      "/follow_up/max_consecutive_failures 3 exceeds the host limit 2",
+    ]);
+  });
+
+  it("defaults the host policy from the task budget when none is given", () => {
+    expect(resolveRepositoryConfig({ hostLimits, hostMaxConcurrentRuns, snapshot: present({ schema_version: 1, follow_up: { max_usd_per_pull_request: 10 } }) }))
+      .toMatchObject({ ok: true, follow_up: { max_runs_per_pull_request: 3, max_usd_per_pull_request: 10, max_consecutive_failures: 2 } });
+  });
+});
