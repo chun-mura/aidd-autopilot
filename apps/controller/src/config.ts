@@ -173,23 +173,31 @@ export async function loadConfig(path: string): Promise<ControllerConfig> {
   };
 }
 
-export function assertProductionReleaseConfig(config: ControllerConfig): void {
+export function assertAllowlistEgress(config: Pick<ControllerConfig, "egress">): void {
   if (config.egress !== "allowlist") throw new Error("Production dispatch requires egress allowlist mode");
+}
+
+export function assertImageDigests(config: Pick<ControllerConfig, "runnerImage" | "proxyImage">): void {
   if (!DIGEST_PINNED_IMAGE.test(config.runnerImage) || !DIGEST_PINNED_IMAGE.test(config.proxyImage)) {
     throw new Error("Production dispatch requires immutable runner and proxy image digests");
   }
-  if (!isAbsolute(config.containerRuntime)) throw new Error("Production dispatch requires an absolute container runtime");
-  // The output volume holds the bundle and the other artifacts at their caps. Checked here, not in the
-  // runner's constructor, so an undersized explicit output_size still lets status and reconcile run.
+}
+
+/**
+ * The output volume holds the bundle and the other artifacts at their caps. Checked at dispatch, not in the
+ * runner's constructor, so an undersized explicit output_size still lets status and reconcile run.
+ */
+export function assertOutputSize(config: Pick<ControllerConfig, "outputSize" | "maxBundleBytes" | "maxArtifactBytes">): void {
   const output = parseDockerSize(config.outputSize);
   const requiredOutputBytes = config.maxBundleBytes + config.maxArtifactBytes;
   if (output === undefined || output.bytes < requiredOutputBytes) {
     throw new Error(`Production dispatch refused: output_size (${config.outputSize}) must hold max_bundle_bytes plus max_artifact_bytes (${requiredOutputBytes} bytes); raise output_size or lower max_bundle_bytes or max_artifact_bytes`);
   }
-  for (const repository of config.repositories) {
-    if (config.repositoryModelDataPolicies[repository] === undefined) {
-      throw new Error(`Production dispatch refused: no model_data_policy for ${repository}`);
-    }
+}
+
+export function assertModelDataPolicy(config: Pick<ControllerConfig, "repositoryModelDataPolicies">, repository: string): void {
+  if (config.repositoryModelDataPolicies[repository] === undefined) {
+    throw new Error(`Production dispatch refused: no model_data_policy for ${repository}`);
   }
 }
 
@@ -213,8 +221,19 @@ function round(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-/** Checks at dispatch time, not only at config load, that the runtime binary still exists and is executable. */
+
+/** Dispatch fails closed on a bad key; recovery and cleanup run before this check and do not need it. */
+export async function assertGitHubAppKeyUsable(path: string): Promise<void> {
+  try {
+    await readGitHubAppPrivateKey(path);
+  } catch (error: unknown) {
+    throw new Error(`Production dispatch refused: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+/** Checks at dispatch time, not only at config load, that the runtime binary is absolute, still exists, and is executable. */
 export async function assertContainerRuntimeAvailable(path: string): Promise<void> {
+  if (!isAbsolute(path)) throw new Error("Production dispatch requires an absolute container runtime");
   try {
     await access(path, constants.X_OK);
   } catch (error: unknown) {
