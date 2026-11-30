@@ -147,7 +147,7 @@ describe("aiddWorkflow", () => {
       review: json({ findings: [], pr: { title: "T", body: "B" } }, 1),
     });
 
-    await aiddWorkflow({ ...request(executor), limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 } }, async () => undefined);
+    await aiddWorkflow({ ...request(executor), limits: { max_usd: 10, max_wall_clock_seconds: 600, max_attempts: 1 } }, async () => undefined);
 
     expect(executor.budgetCaps).toEqual([10, 9, 7, 6, 5]);
   });
@@ -358,7 +358,7 @@ describe("budget by size", () => {
   const triageOf = (size: "S" | "M" | "L", cost: number) =>
     json({ ambiguous: false, questions: [], size, needs_design: false, design_reason: "変更の理由", summary: "変更する" }, cost);
   const limits = (max_usd: number, max_usd_by_size?: Record<string, number>) => ({
-    max_usd, max_wall_clock_seconds: 60, max_attempts: 1, ...(max_usd_by_size === undefined ? {} : { max_usd_by_size }),
+    max_usd, max_wall_clock_seconds: 600, max_attempts: 1, ...(max_usd_by_size === undefined ? {} : { max_usd_by_size }),
   });
 
   it("caps the rest of the run at the triage size's budget minus what triage spent", async () => {
@@ -1145,7 +1145,7 @@ function request(executor: ModelExecutor, workspace: WorkspaceVerifier = new Scr
     task: { provider: "github", repository: "owner/repository", issue_number: 7 },
     issue_context: { title: "Task", body: "Body", comments: [] },
     workflow: { id: "aidd", version: "1" },
-    limits: { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 },
+    limits: { max_usd: 10, max_wall_clock_seconds: 600, max_attempts: 1 },
     workspace: { branch: "aidd/issue-7", working_dir: "/work/repository" },
     executor,
     workspaceVerifier: workspace,
@@ -1368,7 +1368,8 @@ describe("aiddWorkflow harness verification", () => {
     };
     const commands = new ScriptedCommands({ "npm run lint": [0], "npm test": [0] });
 
-    const result = await aiddWorkflow({ ...harnessRequest(slow, commands), now: () => new Date(clock) }, async () => undefined);
+    const limits = { max_usd: 10, max_wall_clock_seconds: 60, max_attempts: 1 };
+    const result = await aiddWorkflow({ ...harnessRequest(slow, commands), limits, now: () => new Date(clock) }, async () => undefined);
 
     expect(result).toMatchObject({ status: "blocked", artifacts: { failure_code: "verification_wall_clock_exhausted" } });
     expect(commands.calls).toEqual([]);
@@ -1518,12 +1519,12 @@ describe("aiddWorkflow review risk", () => {
     expect(readOnly.review).toBeUndefined();
   });
 
-  it("skips the risk phase when too little wall-clock time is left, and records risk_skipped_time", async () => {
+  it("skips the risk phase when less than 60 s is left before the deadline, and records risk_skipped_time", async () => {
     let clock = Date.parse("2026-08-01T00:00:00.000Z");
     const executor = successfulSExecutor();
     const slowReview: ModelExecutor = {
       async execute(input) {
-        if (input.phase === "review") clock += 20_000; // 60 s limit, 30 s margin: 10 s left after review
+        if (input.phase === "review") clock += 511_000; // 600 s limit, 30 s margin: 59 s left after review
         return executor.execute(input);
       },
     };
@@ -1533,6 +1534,40 @@ describe("aiddWorkflow review risk", () => {
     expect(result.status).toBe("succeeded");
     expect(executor.phases).not.toContain("risk");
     expect(result.artifacts.review_risk_error).toBe("risk_skipped_time");
+  });
+
+  it("bounds the risk phase by the deadline less its margin", async () => {
+    const executor = successfulSExecutor();
+    const timeouts: Record<string, number | undefined> = {};
+    const recording: ModelExecutor = {
+      async execute(input) {
+        timeouts[input.phase] = input.timeoutMs;
+        return executor.execute(input);
+      },
+    };
+
+    await aiddWorkflow(riskRequest(recording, ["src/feature.ts"]), async () => undefined);
+
+    // Fixed clock: deadline 570 s away, the risk phase stopped 15 s before it.
+    expect(timeouts.risk).toBe(555_000);
+    expect(timeouts.review).toBeUndefined();
+  });
+
+  it("records risk_time_exhausted when the model is stopped at the risk phase limit", async () => {
+    let clock = Date.parse("2026-08-01T00:00:00.000Z");
+    const executor = successfulSExecutor();
+    const stoppedAtLimit: ModelExecutor = {
+      async execute(input) {
+        if (input.phase !== "risk") return executor.execute(input);
+        clock += input.timeoutMs!;
+        return { kind: "failure", failure: { kind: "execution", message: "stopped" } };
+      },
+    };
+
+    const result = await aiddWorkflow({ ...riskRequest(stoppedAtLimit, ["src/feature.ts"]), now: () => new Date(clock) }, async () => undefined);
+
+    expect(result.status).toBe("succeeded");
+    expect(result.artifacts.review_risk_error).toBe("risk_time_exhausted");
   });
 
   it("records changed_paths_unavailable when the changed paths cannot be listed", async () => {
