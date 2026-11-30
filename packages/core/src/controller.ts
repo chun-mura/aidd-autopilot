@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { validateRunResult, type RunRequest, type RunResult } from "@aidd-autopilot/contracts";
 import { isPermanentFailure, MAX_TRANSIENT_FAILURES } from "./failure.js";
 import type { IssueSource, RunArtifacts, RunnerLauncher, SplitMessages, SplitTrigger, TaskRef } from "./ports.js";
+import { BLOCK_REASONS, type BlockReasonCode, type NotificationEvent, type Notifier } from "./notifications.js";
 import { REPOSITORY_CONFIG_PATH, type RepositoryConfigResolution, type ResolvedRepositoryConfig } from "./repository-config.js";
 import type { ModelDataPolicy, RunRecord, RunStore, WorkflowRef } from "./run-record.js";
 import { transition } from "./state.js";
@@ -44,6 +45,12 @@ export interface ControllerDependencies {
    * arrives at any point ends the run as blocked instead of publishing it.
    */
   emergencyStop?: () => Promise<string | undefined>;
+  /**
+   * Told about needs-info, blocks, and created pull requests. Each event is sent after GitHub accepted the
+   * change and before the transition is saved, so a transition repeated after a crash repeats the same event
+   * id. A notifier failure never stops or changes the transition.
+   */
+  notifier?: Notifier;
   createRunId?: () => string;
   now?: () => Date;
 }
@@ -163,20 +170,22 @@ export class Controller {
       // Errors quote repository text: keep it in a code fence so it cannot mention users or render links.
       const errorText = repositoryConfig.errors.map((error) => error.replace(/`{3,}/g, "`")).join("\n");
       const errorDigest = createHash("sha256").update(errorText).digest("hex").slice(0, 12);
-      await this.dependencies.issue.markBlocked(
+      await this.blockIssue(
         task,
         `Repository configuration ${REPOSITORY_CONFIG_PATH} on the default branch is invalid. Fix it on the default branch, then requeue.\n\n\`\`\`text\n${errorText}\n\`\`\``,
         `repository-config:${task.repository}:${task.issue_number}:${repositoryConfig.blob_sha ?? "none"}:${errorDigest}`,
+        "repository_config_invalid",
       );
       return undefined;
     }
     const context = await this.dependencies.issue.fetchContext(task);
     if (resumed) {
       if (await this.dependencies.issue.questionRoundCount(task) >= 2) {
-        await this.dependencies.issue.markBlocked(
+        await this.blockIssue(
           task,
           "Question round limit exhausted; clarify the requirements before requeueing",
           `question-limit:${task.repository}:${task.issue_number}`,
+          "question_limit",
         );
         return undefined;
       }
@@ -193,15 +202,50 @@ export class Controller {
   private async blockSizeConflicts(): Promise<void> {
     for (const conflict of await this.dependencies.issue.listSizeConflicts()) {
       try {
-        await this.dependencies.issue.markBlocked(
+        await this.blockIssue(
           conflict,
           SIZE_CONFLICT_MESSAGE,
           `size-conflict:${conflict.repository}:${conflict.issue_number}`,
+          "size_conflict",
         );
       } catch {
         // Intentionally silent: the Issue stays queued and the next tick retries it.
       }
     }
+  }
+
+  /** Blocks an Issue that has no run, then notifies it under the block's own idempotency key. */
+  private async blockIssue(task: TaskRef, message: string, idempotencyKey: string, code: BlockReasonCode): Promise<void> {
+    await this.dependencies.issue.markBlocked(task, message, idempotencyKey);
+    await this.notify({
+      type: "blocked",
+      id: `issue:${idempotencyKey}`,
+      occurred_at: this.now().toISOString(),
+      ...notificationIssue(task),
+      reason_code: code,
+      reason: BLOCK_REASONS[code],
+    });
+  }
+
+  /** Best effort: a notifier that throws is ignored, so a transition never depends on the notification. */
+  private async notify(event: NotificationEvent): Promise<void> {
+    try {
+      await this.dependencies.notifier?.notify(event);
+    } catch {
+      // Intentionally ignored: the adapter records its own failures; the run transition must go on.
+    }
+  }
+
+  private async notifyRunBlocked(record: RunRecord, task: TaskRef, code: BlockReasonCode): Promise<void> {
+    await this.notify({
+      type: "blocked",
+      id: `${record.run_id}:blocked`,
+      occurred_at: this.now().toISOString(),
+      ...notificationIssue(task),
+      run_id: record.run_id,
+      reason_code: code,
+      reason: BLOCK_REASONS[code],
+    });
   }
 
   /**
@@ -223,7 +267,7 @@ export class Controller {
     // The intent is durable before any container is touched. The in-flight collect fails once its
     // containers are removed, and that failure must find the stop's notice here, not block the run
     // with its own message first.
-    const intent: RunRecord = { ...loaded, pending_notice: { kind: "blocked", message: reason, origin: "emergency_stop" } };
+    const intent: RunRecord = { ...loaded, pending_notice: { kind: "blocked", message: reason, code: "emergency_stop", origin: "emergency_stop" } };
     await this.dependencies.store.save(intent);
     await this.deliverBlock(intent);
   }
@@ -242,7 +286,7 @@ export class Controller {
     }
     const taskLimits = record.task_limits ?? record.request.limits;
     if (record.attempt >= taskLimits.max_attempts) {
-      await this.blockWithNotice(record, retryExhaustedMessage(record));
+      await this.blockWithNotice(record, retryExhaustedMessage(record), "retry_exhausted");
       return;
     }
     if (record.next_attempt_at !== undefined && this.now().getTime() < Date.parse(record.next_attempt_at)) return;
@@ -252,7 +296,7 @@ export class Controller {
     const elapsedSeconds = Math.max(0, Math.floor((this.now().getTime() - startedAt) / 1000));
     const remainingSeconds = taskLimits.max_wall_clock_seconds - elapsedSeconds;
     if (remainingUsd <= 0 || remainingSeconds <= 0) {
-      await this.blockWithNotice(record, "Task budget or wall-clock limit exhausted");
+      await this.blockWithNotice(record, "Task budget or wall-clock limit exhausted", "task_limit_exhausted");
       return;
     }
     const executionId = this.createRunId();
@@ -351,11 +395,11 @@ export class Controller {
     try {
       launched = await this.dependencies.runner.launch(requestPath);
     } catch (error: unknown) {
-      await this.blockWithNotice(starting, errorMessage("Runner launch failed", error));
+      await this.blockWithNotice(starting, errorMessage("Runner launch failed", error), "launch_failed");
       return;
     }
     if (launched.run_id !== (starting.request?.run_id ?? starting.run_id)) {
-      await this.blockWithNotice(starting, `Runner launched unexpected run_id ${launched.run_id}`);
+      await this.blockWithNotice(starting, `Runner launched unexpected run_id ${launched.run_id}`, "launch_failed");
       return;
     }
     const running: RunRecord = {
@@ -412,11 +456,11 @@ export class Controller {
       return;
     }
     if (isPermanentFailure(error)) {
-      await this.blockWithNotice(counted, errorMessage("Run cannot continue", error));
+      await this.blockWithNotice(counted, errorMessage("Run cannot continue", error), "reconcile_failed");
       return;
     }
     if (counted.transient_failures! >= MAX_TRANSIENT_FAILURES) {
-      await this.blockWithNotice(counted, errorMessage(`Run failed ${counted.transient_failures} times during reconciliation`, error));
+      await this.blockWithNotice(counted, errorMessage(`Run failed ${counted.transient_failures} times during reconciliation`, error), "reconcile_failed");
       return;
     }
     await this.dependencies.store.save(counted);
@@ -433,7 +477,7 @@ export class Controller {
     }
 
     if (loaded.state === "starting") {
-      await this.blockWithNotice(loaded, "Runner launch was not durably recorded");
+      await this.blockWithNotice(loaded, "Runner launch was not durably recorded", "launch_failed");
       return;
     }
 
@@ -458,7 +502,7 @@ export class Controller {
         await this.dependencies.runner.collect({ run_id: request.run_id });
       } catch (error: unknown) {
         if (!isUnreadableResultError(error)) throw error;
-        await this.blockWithNotice(record, errorMessage("Runner result is unreadable", error));
+        await this.blockWithNotice(record, errorMessage("Runner result is unreadable", error), "invalid_result");
         return;
       }
         // An emergency stop may have ended this run while collect was waiting. Its result must not publish.
@@ -473,22 +517,22 @@ export class Controller {
       try {
         untrusted = await this.dependencies.artifacts.readResult(request.run_id);
       } catch (error: unknown) {
-        await this.blockWithNotice(record, errorMessage("Runner artifact authentication failed", error));
+        await this.blockWithNotice(record, errorMessage("Runner artifact authentication failed", error), "invalid_result");
         return;
       }
       const validation = validateRunResult(untrusted);
       if (!validation.ok) {
-        await this.blockWithNotice(record, `Invalid run result: ${validation.errors.join(", ")}`);
+        await this.blockWithNotice(record, `Invalid run result: ${validation.errors.join(", ")}`, "invalid_result");
         return;
       }
       if (validation.value.run_id !== request.run_id) {
-        await this.blockWithNotice(record, `Invalid run result: expected run_id ${request.run_id}`);
+        await this.blockWithNotice(record, `Invalid run result: expected run_id ${request.run_id}`, "invalid_result");
         return;
       }
       const resultCost = resultCostUsd(validation.value);
       if (isRetryableFailure(validation.value)
         && resultCost === undefined) {
-        await this.blockWithNotice(record, "Invalid retryable result: total_cost is required");
+        await this.blockWithNotice(record, "Invalid retryable result: total_cost is required", "invalid_result");
         return;
       }
 
@@ -530,17 +574,17 @@ export class Controller {
         title = requiredArtifact(result, "pr_title");
         body = requiredArtifact(result, "pr_body");
       } catch (error: unknown) {
-        await this.blockWithNotice(record, errorMessage("Invalid run result", error));
+        await this.blockWithNotice(record, errorMessage("Invalid run result", error), "invalid_result");
         return;
       }
       if (branch !== request.workspace.branch) {
-        await this.blockWithNotice(record, "Run result branch does not match the requested workspace branch");
+        await this.blockWithNotice(record, "Run result branch does not match the requested workspace branch", "invalid_result");
         return;
       }
       const verification = verificationSection(request.verify, result.artifacts.harness_verification);
       if (!verification.ok) {
         // The publish stage has already pushed the branch, so the notice names it for the operator.
-        await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; branch ${branch} was pushed and stays on the remote`);
+        await this.blockWithNotice(record, `Harness verification did not pass: ${verification.reason}; branch ${branch} was pushed and stays on the remote`, "verification_failed");
         return;
       }
       body = `${body}\n\n${verification.text}`;
@@ -558,6 +602,14 @@ export class Controller {
           title,
           body,
           idempotency_key: record.run_id,
+        });
+        await this.notify({
+          type: "pull_request_created",
+          id: `${record.run_id}:pull_request_created`,
+          occurred_at: this.now().toISOString(),
+          ...notificationIssue(task),
+          run_id: record.run_id,
+          pull_request_url: pullRequestUrl,
         });
         withPullRequest = { ...record, pull_request_url: pullRequestUrl };
         await this.dependencies.store.save(withPullRequest);
@@ -586,10 +638,17 @@ export class Controller {
       try {
         questions = parseQuestions(requiredArtifact(result, "questions"));
       } catch (error: unknown) {
-        await this.blockWithNotice(record, errorMessage("Invalid run result", error));
+        await this.blockWithNotice(record, errorMessage("Invalid run result", error), "invalid_result");
         return;
       }
       await this.dependencies.issue.markNeedsInfo(task, questions, record.run_id);
+      await this.notify({
+        type: "needs_info",
+        id: `${record.run_id}:needs_info`,
+        occurred_at: this.now().toISOString(),
+        ...notificationIssue(task),
+        run_id: record.run_id,
+      });
       await this.dependencies.store.save(transition(record, {
         type: "result_received",
         status: "needs_info",
@@ -608,6 +667,8 @@ export class Controller {
 
     const message = result.artifacts.message ?? `Runner finished with status ${result.status}`;
     await this.dependencies.issue.markBlocked(task, message, record.run_id);
+    // The runner's message is model output; the notification carries only the code's fixed text.
+    await this.notifyRunBlocked(record, task, result.status === "blocked" ? "workflow_blocked" : "workflow_failed");
     await this.dependencies.store.save(transition(record, {
       type: "result_received",
       status: result.status,
@@ -624,7 +685,7 @@ export class Controller {
     const proposal = splitProposal(result, request.workspace.branch);
     if (typeof proposal === "string") {
       // Only the failed check's name: the artifacts are model output and never reach the comment.
-      await this.blockWithNotice(record, `Invalid split proposal: ${proposal}`);
+      await this.blockWithNotice(record, `Invalid split proposal: ${proposal}`, "invalid_result");
       return;
     }
     let pullRequestUrl = record.pull_request_url;
@@ -658,6 +719,14 @@ export class Controller {
       split_trigger: proposal.split_trigger,
     });
     await this.dependencies.issue.markSplitProposed(task, comment, record.run_id);
+    await this.notify({
+      type: "split_proposed",
+      id: `${record.run_id}:split_proposed`,
+      occurred_at: this.now().toISOString(),
+      ...notificationIssue(task),
+      run_id: record.run_id,
+      pull_request_url: pullRequestUrl,
+    });
     await this.dependencies.store.save(transition(withPullRequest, {
       type: "result_received",
       status: "split_proposed",
@@ -668,8 +737,8 @@ export class Controller {
    * Persists the intent to block before calling GitHub, so a failed notice is retried by reconcile
    * instead of being lost, then delivers it.
    */
-  private async blockWithNotice(record: RunRecord, message: string): Promise<void> {
-    const pending: RunRecord = { ...record, pending_notice: { kind: "blocked", message } };
+  private async blockWithNotice(record: RunRecord, message: string, code: BlockReasonCode): Promise<void> {
+    const pending: RunRecord = { ...record, pending_notice: { kind: "blocked", message, code } };
     await this.dependencies.store.save(pending);
     await this.deliverBlock(pending);
   }
@@ -697,6 +766,7 @@ export class Controller {
       }
       notificationError = errorMessage("GitHub rejected the blocked notice", error);
     }
+    await this.notifyRunBlocked(record, request.task, notice.code ?? (notice.origin === "emergency_stop" ? "emergency_stop" : "reconcile_failed"));
     const { pending_notice: _delivered, ...rest } = record;
     const terminal: RunRecord = {
       ...rest,
@@ -776,6 +846,10 @@ function parseQuestions(value: string): string[] {
 
 function errorMessage(prefix: string, error: unknown): string {
   return error instanceof Error ? `${prefix}: ${error.message}` : prefix;
+}
+
+function notificationIssue(task: TaskRef): { repository: string; issue_number: number } {
+  return { repository: task.repository, issue_number: task.issue_number };
 }
 
 function issueKey(task: TaskRef): string {

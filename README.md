@@ -17,7 +17,7 @@ triage → 設計 → 実装 → 検証を実行し、pull request を作る。�
 - [前提](#前提)
 - [セットアップ](#セットアップ)
 - [使い方](#使い方)
-- [運用](#運用) (緊急停止・解除・image の検証・集計レポート・保持期間・認証情報の失効)
+- [運用](#運用) (緊急停止・解除・通知・image の検証・集計レポート・保持期間・認証情報の失効)
 - [設定項目 (config.json)](#設定項目-configjson)
 - [リポジトリ設定 (.aidd/autopilot.json)](#リポジトリ設定-aiddautopilotjson)
 - [実行の境界 (staged runner)](#実行の境界-staged-runner)
@@ -298,6 +298,42 @@ bin/aidd-autopilot controller resume
 - lock を取って検査したあと、同じ marker (`id`) であることを確かめてから削除する。
   検査の途中で別の停止が書かれた場合は拒否する
 
+### 通知 (Webhook)
+
+config.json に `notifications` を書くと、controller (host) が次のイベントを Webhook に POST する。
+Slack の Incoming Webhook にそのまま送れる JSON (`text`) に、構造化した `event` を添える。
+
+| イベント | いつ | 冪等の id |
+|---|---|---|
+| `needs_info` | run が質問を Issue に書いた | `<run_id>:needs_info` |
+| `blocked` | run または Issue が blocked になった (GitHub に通知が届いた後。GitHub が恒久的に拒否した場合も送る)。`reason_code` と、コードごとに決まった短い理由を付ける | `<run_id>:blocked`、run の無い Issue は `issue:<冪等キー>` |
+| `pull_request_created` | PR を作った | `<run_id>:pull_request_created` |
+| `split_proposed` | 分割を提案した (`pull_request_url` は設計書 PR)。設計書 PR では `pull_request_created` は送らない | `<run_id>:split_proposed` |
+| `emergency_stop` | `controller stop` が停止の処理を終えた。marker を書けなかったときも `marker_write_failed: true` を付けて送る (dispatch が止まっていない恐れがある) | `emergency_stop:<marker の id>` |
+| `emergency_resume` | `controller resume` が marker を消した | `emergency_resume:<marker の id>` |
+| `budget_cap_reached` | 期間の予算上限に達した (#28 が送る) | #28 が決める |
+
+`reason_code`: `workflow_blocked`・`workflow_failed` (workflow が止まった・失敗した)、`retry_exhausted`、`task_limit_exhausted`、
+`launch_failed`、`invalid_result`、`verification_failed` (ハーネスの検証が通らなかった)、`reconcile_failed`、`emergency_stop`、`question_limit`、`size_conflict`、`repository_config_invalid`。
+
+- 送る内容: repository、Issue と PR の番号・URL、状態、`reason_code`、controller が書いた固定の理由、run id、時刻。
+  Issue の本文・コメント・コード・PR の本文・モデルの出力・Issue に書いた block の文言・`stop --reason` の理由は送らない
+- Webhook の URL は秘密として扱う。config.json には書かず、`notifications.webhook_url_file` が指す owner-only のファイル
+  (controller の利用者が所有し、mode 0600 か 0400 の通常ファイル。symlink 不可) に1行で置く。`https` だけを受け付ける
+  (`http` は loopback だけ)。読み込みは送信のときで、ログ・RunRecord・成果物・エラーに URL を出さない。redirect は追わない
+- 配送は best effort。1回の試行は5秒で打ち切り、失敗したら1回だけ再試行する。それでも失敗したら
+  `data_directory/notifications/failures.jsonl` に時刻・event id・種類・エラーコード (`timeout`・`network`・`http_<status>`・`url_file_invalid`・`internal`)
+  だけを追記する。通知の失敗で run の遷移は止まらず、変わらない
+- 送れた id は `data_directory/notifications/sent/` に記録する。crash の後に同じ遷移がやり直されても二重に通知しない。
+  送れなかった id は、同じ遷移がやり直されたときに再送される
+- 通知は遷移を保存する直前に送る。Webhook が応答しないと、その遷移が最大で約10秒遅れる (tick と worker)
+- `controller stop` の間は通知を溜め、全 pass (container の削除と run の終了) の後に `emergency_stop` と一緒に並列で送る。
+  Webhook が遅くても停止は待たない。送信を待つのは合計15秒までで、残りは各試行の timeout で終わる
+- `prune` は cutoff より古い `sent/` の記録と `failures.jsonl` の行を消す
+- `dry-run` (shadow) は通知しない
+- 外部送信: Webhook の宛先には上記のメタデータ (リポジトリ名・Issue 番号・PR の URL など) が渡る。
+  送るのは controller (host) で、コンテナの egress allowlist は関係しない。宛先を決めるときは、このメタデータの外部送信として扱う
+
 ### image の検証 (`controller verify-images`)
 
 ```bash
@@ -367,6 +403,7 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 - 全 execution (retry を含む) の artifact と workspace の directory、run lock の file と worker のログを削除し、最後に RunRecord を削除する。
   途中で失敗しても RunRecord が残るので、次の prune が続きを行う。tick lock を取って行う
 - 残すもの: 未完了の run、pending notice のある run、停止 marker、読めない RunRecord
+- 通知の記録 (`notifications/sent/` と `failures.jsonl`) も cutoff より古いものを消す (出力の `notifications`)
 - 件数を JSON で出す。`--dry-run` は削除せずに候補を出す。2回目の実行は何も削除しない
 - 削除した run は `report` に出なくなる。先に `report` を取る (前節)
 
@@ -411,6 +448,8 @@ bin/aidd-autopilot controller prune --older-than <日数> [--dry-run]
 | max_usd_per_task | 10 | タスクあたりのトークン予算 (USD) |
 | max_attempts | 2 | runner の総試行回数。既定値は初回 + rate-limit 再試行1回 |
 | max_concurrent_runs | 1 | 同時に枠を使える run の数 (全リポジトリ合計)。2 以上のとき、dispatch のたびに、この数 × 1 run の上限 (stage の `container_cpus`・`container_memory` + proxy 1 CPU・256 MiB + holder 2つ 0.1 CPU・64 MiB ずつ) が `docker info` の CPU 数・メモリを超えないことを確かめ、超えれば dispatch を拒否する。1 のときは検査しない (`--cpus`・`--memory` は上限で予約ではないため、今まで1件を動かせていたホストを止めない)。同時に使う予算の上限は この数 × `max_usd_per_task` になる |
+| notifications.webhook_url_file | (なし) | Webhook の URL を1行で置いたファイルの絶対パス。書くと通知が有効になる。controller の利用者が所有し、mode 0600 か 0400 の通常ファイル (symlink 不可)。読み込み時は絶対パスだけを確かめ、中身は送信のときに検査する。詳細は [通知 (Webhook)](#通知-webhook) |
+| notifications.events | 全イベント | 送るイベントの配列 (`needs_info`・`blocked`・`pull_request_created`・`split_proposed`・`emergency_stop`・`emergency_resume`・`budget_cap_reached`)。書くと、その種類だけを送る |
 
 ## リポジトリ設定 (.aidd/autopilot.json)
 
