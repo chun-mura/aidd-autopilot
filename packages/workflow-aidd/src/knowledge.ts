@@ -75,6 +75,8 @@ export async function planKnowledge(input: {
     if (!contents.has(proposal.path)) {
       const base = await input.readBaseFile(proposal.path);
       if (base.kind === "unsupported") return { skipped: "unsupported_file" };
+      // Appending to a file without a final newline changes its last line, which ingest refuses as not append-only.
+      if (base.kind === "file" && base.text.length > 0 && !base.text.endsWith("\n")) return { skipped: "no_final_newline" };
       contents.set(proposal.path, base.kind === "file" ? base.text : undefined);
     }
     contents.set(proposal.path, applyKnowledgeChange(contents.get(proposal.path), proposal.change));

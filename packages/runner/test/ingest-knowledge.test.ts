@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { afterEach, describe, expect, it } from "vitest";
-import { ingestRun, type IngestOptions } from "../src/ingest.js";
+import { addedHunkBytes, ingestRun, type IngestOptions } from "../src/ingest.js";
 import { parseIngestArguments } from "../src/ingest-cli.js";
 import { removeDirectories } from "./support/git-fixture.js";
 import { FIXTURE_BRANCH, FIXTURE_KNOWLEDGE_BRANCH, produceRun, type BranchStep } from "./support/ingest-fixture.js";
@@ -50,6 +50,27 @@ describe("ingest of a knowledge proposal", () => {
     expect(report.verdict).toBe("accept");
     expect(report.knowledge?.proposal).toMatchObject({ verdict: "reject", tip: null });
     expect(report.knowledge?.proposal?.reasons).toContain(reason);
+  });
+
+  it("counts added lines whose text starts with '++ ' toward the byte limit", async () => {
+    // Each line is "+++ " plus 60 bytes in the diff; skipping lines that look like a file header would count nothing.
+    const { report } = await ingest([{ path: "CLAUDE.md", contents: `${Array.from({ length: 4 }, () => `++ ${"x".repeat(57)}`).join("\n")}\n` }]);
+    expect(report.knowledge?.proposal?.reasons).toContain("knowledge-too-many-bytes");
+    expect(addedHunkBytes("diff --git a/x b/x\n+++ b/x\n@@ -0,0 +1 @@\n+++ y\n")).toBe(5);
+  });
+
+  it.each<[string, BranchStep[]]>([
+    ["a modification that removes an existing rule", [{ path: "CLAUDE.md", contents: "# T\n- new\n" }]],
+    ["a removal that a later commit restores", [{ path: "CLAUDE.md", contents: "# T\n" }, { path: "CLAUDE.md", contents: "# T\n- keep\n- new\n" }]],
+  ])("rejects %s as not append-only", async (_name, steps) => {
+    const { report } = await ingest(steps, { baseFiles: { "CLAUDE.md": "# T\n- keep\n" } });
+    expect(report.verdict).toBe("accept");
+    expect(report.knowledge?.proposal?.reasons).toContain("knowledge-not-append:CLAUDE.md");
+  });
+
+  it("accepts lines inserted into an existing file", async () => {
+    const { report } = await ingest([{ path: "CLAUDE.md", contents: "# T\n- keep\n- new\n\n## 他\n- x\n" }], { baseFiles: { "CLAUDE.md": "# T\n- keep\n\n## 他\n- x\n" } });
+    expect(report.knowledge?.proposal).toMatchObject({ verdict: "accept", files: [{ path: "CLAUDE.md", added_lines: 1 }] });
   });
 
   it("rejects a knowledge bundle the run may not have: knowledge disabled, a blocked run, or another branch name", async () => {

@@ -71,6 +71,10 @@ describe("planKnowledge", () => {
     await expect(plan([proposal({ change: `## h\n${"- x\n".repeat(7)}- y` })])).resolves.toHaveProperty("files");
   });
 
+  it("skips a base file without a final newline, which no append could leave untouched", async () => {
+    await expect(plan([proposal()], { "CLAUDE.md": { kind: "file", text: "# T" } })).resolves.toEqual({ skipped: "no_final_newline" });
+  });
+
   it("refuses a base file that is not a regular text file", async () => {
     await expect(plan([proposal()], { "CLAUDE.md": { kind: "unsupported" } })).resolves.toEqual({ skipped: "unsupported_file" });
   });

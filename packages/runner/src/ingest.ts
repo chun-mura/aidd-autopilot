@@ -345,8 +345,14 @@ async function knowledgeProposal(
         if (status !== "A" && status !== "M") reasons.push(`knowledge-not-addition:${path}`);
         else if (newMode !== "100644") reasons.push(`knowledge-mode:${path}`);
       }
+      // Append only, in every commit: a modification may not remove a line, not even one a later commit restores.
+      const numstat = (await git(["diff-tree", "-r", "-m", "--root", "--no-commit-id", "--no-renames", "--numstat", commit])).stdout;
+      for (const line of numstat.split("\n").filter((entry) => entry.length > 0)) {
+        const [, deleted, path] = line.split("\t");
+        if (deleted !== "0") reasons.push(`knowledge-not-append:${path ?? ""}`);
+      }
     }
-    // Net added lines from numstat; added bytes from the "+" lines of a zero-context diff.
+    // Net added lines from numstat; added bytes from the "+" lines inside the hunks of a zero-context diff.
     let addedLines = 0;
     for (const line of (await git(["diff", "--numstat", "--no-renames", options.base, tip])).stdout.split("\n").filter((entry) => entry.length > 0)) {
       const [added, , path] = line.split("\t");
@@ -357,9 +363,7 @@ async function knowledgeProposal(
         files.push({ path: path ?? "", added_lines: count });
       }
     }
-    const addedBytes = (await git(["diff", "--unified=0", "--no-color", "--no-renames", options.base, tip])).stdout.split("\n")
-      .filter((line) => line.startsWith("+") && !line.startsWith("+++ "))
-      .reduce((sum, line) => sum + Buffer.byteLength(line.slice(1), "utf8") + 1, 0);
+    const addedBytes = addedHunkBytes((await git(["diff", "--unified=0", "--no-color", "--no-renames", options.base, tip])).stdout);
     if (addedLines > proposal.maxAddedLines) reasons.push("knowledge-too-many-lines");
     if (addedBytes > proposal.maxBytes) reasons.push("knowledge-too-many-bytes");
   } catch (error: unknown) {
@@ -497,6 +501,22 @@ function validateEvents(bytes: Buffer, limits: IngestLimits, reasons: string[]):
       return;
     }
   }
+}
+
+/**
+ * Bytes of the added lines of a unified diff, newline included. Only lines inside a hunk count, so an added line whose
+ * text starts with "++ " is counted, and a file header ("+++ b/...") never is: a header can only come before the
+ * first "@@" of its file.
+ */
+export function addedHunkBytes(diff: string): number {
+  let inHunk = false;
+  let bytes = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) inHunk = false;
+    else if (line.startsWith("@@")) inHunk = true;
+    else if (inHunk && line.startsWith("+")) bytes += Buffer.byteLength(line.slice(1), "utf8") + 1;
+  }
+  return bytes;
 }
 
 interface BundleVerification {
