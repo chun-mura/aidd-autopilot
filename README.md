@@ -1,5 +1,14 @@
 # aidd-autopilot
 
+> [!WARNING]
+> **退役した (2026-12-05)。このリポジトリは保守しておらず、archive する。新しく使い始めないこと。**
+>
+> Issue のラベルから実装を動かす流れは、Anthropic が保守している [claude-code-action](https://github.com/anthropics/claude-code-action) に aidd plugin を入れる形に置き換えた。手順と制約は aidd の [利用側プロジェクトの設定](https://github.com/chun-mura/aidd/blob/main/docs/guides/project-setup.md) にある。置き換えで無くなるもの (squid による egress の許可リスト、1タスクあたりの USD 予算と緊急停止、follow-up への自動の追従) と、その補い方も同じ guide に書いた。経緯は chun-mura/aidd#344 と chun-mura/aidd#348。
+>
+> aidd 0.136.0 で `skills/autonomous-review/` を削除した。risk フェーズはその SKILL.md から高リスク領域を読むので、0.136.0 以降の aidd とは組み合わせて動かない。
+>
+> 以下は退役前の説明で、更新していない。
+
 GitHub Issue に `aidd:run` ラベルを付けると、隔離された Docker の stage 群が
 triage → 設計 → 実装 → 検証を実行し、pull request を作る。マージするかどうかは人間が決める。
 
