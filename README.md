@@ -3,9 +3,16 @@
 > [!WARNING]
 > **退役した (2026-12-05)。このリポジトリは保守しておらず、archive する。新しく使い始めないこと。**
 >
-> Issue のラベルから実装を動かす流れは、Anthropic が保守している [claude-code-action](https://github.com/anthropics/claude-code-action) に aidd plugin を入れる形に置き換えた。手順と制約は aidd の [利用側プロジェクトの設定](https://github.com/chun-mura/aidd/blob/main/docs/guides/project-setup.md) にある。置き換えで無くなるもの (squid による egress の許可リスト、1タスクあたりの USD 予算と緊急停止、follow-up への自動の追従) と、その補い方も同じ guide に書いた。経緯は chun-mura/aidd#344 と chun-mura/aidd#348。
+> Issue のラベルから実装を動かす流れは、Anthropic が保守している [claude-code-action](https://github.com/anthropics/claude-code-action) に aidd plugin を入れる形に置き換えた。手順と制約は aidd の [利用側プロジェクトの設定](https://github.com/chun-mura/aidd/blob/main/docs/guides/project-setup.md#issue-のラベルから実装を動かす-任意) にある。置き換え先では PR は人が Issue のリンクから作る。コンテナの隔離、squid による egress の許可リスト、1タスクあたりの USD 予算と緊急停止、follow-up への自動の追従は無いので、private のリポジトリで、Issue とコメントを書く人を全員信頼できる場合だけ使う。経緯は chun-mura/aidd#344 と chun-mura/aidd#348。
 >
-> aidd 0.136.0 で `skills/autonomous-review/` を削除した。risk フェーズはその SKILL.md から高リスク領域を読むので、0.136.0 以降の aidd とは組み合わせて動かない。
+> **image に vendor した aidd の pin (`image/vendor/LOCK.json`、0.122.0) を上げないこと。** aidd は 0.136.0 で `skills/autonomous-review/` を、0.139.0 で `skills/knowledge-proposal/` を削除した。pin を上げると、risk フェーズが `risk_criteria_unavailable` で失敗し、knowledge フェーズも呼ぶ skill を失う。
+>
+> **既に動かしている場合の片付け**:
+>
+> 1. `bin/aidd-autopilot controller stop --reason "retired"` で進行中の run を止める
+> 2. watcher を外す。macOS は `launchctl unload ~/Library/LaunchAgents/com.aidd-autopilot.watcher.plist` の後にその plist を消す。Linux は `systemctl --user disable --now aidd-autopilot-watcher.timer`
+> 3. 対象リポジトリから GitHub App を uninstall し、`~/.aidd-autopilot/` (App の秘密鍵と `config.json` を含む) を消す
+> 4. 不要なら、対象リポジトリの `aidd:*` ラベルと `.aidd/autopilot.json` を消す
 >
 > 以下は退役前の説明で、更新していない。
 
